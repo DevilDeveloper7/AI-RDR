@@ -11,8 +11,23 @@ the time-sensitive case").
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
+from ..host_controller import HostController
+from ..pathpredict import (
+    IncidentTrackerStore,
+    PathPredictWriter,
+    advance_incident_and_predict,
+    incident_key,
+)
+from ..risk_fusion import (
+    ARM_NOTIFIABLE_TIERS,
+    NullThreatIntelClient,
+    ThreatIntelClient,
+    TriggerSender,
+    fuse,
+    send_trigger_if_needed,
+)
 from .checkpoint import CheckpointStore
 from .event_source import RawEvent, WazuhEventSource
 from .normalize import (
@@ -34,6 +49,11 @@ def run_once(
     writer: EventWriter,
     *,
     checkpoint_key: str = DEFAULT_CHECKPOINT_KEY,
+    threat_intel_client: Optional[ThreatIntelClient] = None,
+    trigger_sender: Optional[TriggerSender] = None,
+    pathpredict_writer: Optional[PathPredictWriter] = None,
+    incident_tracker_store: Optional[IncidentTrackerStore] = None,
+    host_controller: Optional[HostController] = None,
 ) -> Dict[str, Any]:
     """One poll-normalize-write-advance pass.
 
@@ -63,6 +83,28 @@ def run_once(
          see checkpoint.py's docstring for the same-timestamp tiebreak
          limitation this simple watermark accepts.
 
+    `pathpredict_writer`/`incident_tracker_store`/`host_controller` (task
+    3.4b; planning/pathpredict-deployment-spec.md Part 1) are all optional
+    and all-or-nothing in effect: omitted (every existing caller/test before
+    this task), this is a complete no-op, identical to prior behavior. When
+    all three are provided, for each entity in this same Risk Fusion loop
+    whose `fused["risk_tier"]` lands in `ARM_NOTIFIABLE_TIERS`, this
+    collects the group's file-path-bearing `RawEvent`s (sorted by
+    timestamp), loads/advances that incident's persisted
+    `backend.pathpredict.IncidentState` via `advance_incident_and_predict()`
+    (the live incremental hit/miss recording - see that function's own
+    docstring for the exact contract), writes the resulting prediction via
+    `pathpredict_writer`, and persists the updated state via
+    `incident_tracker_store`. Display-only: `backup_file()` is never called
+    anywhere in this path (spec's own explicit scope boundary) - an entity
+    is skipped for PathPredict this poll (but every other step above still
+    runs normally) if it has no file-path events this poll, or if its
+    `file_mod_rate` isn't a usable positive number yet (no ETA can be
+    computed without one - the same "don't call build_prediction with an
+    input it would legitimately raise on, just avoid calling it" guard the
+    spec itself calls for on the empty-touched case, applied here too,
+    disclosed as this task's own addition, not spec-literal).
+
     Returns a small summary dict, useful for tests and for whatever caller
     eventually wraps this in a timer/loop.
     """
@@ -86,6 +128,8 @@ def run_once(
             "fs_events_written": 0,
             "normalized_events_written": 0,
             "ml_detections_written": 0,
+            "triggers_sent": 0,
+            "pathpredict_predictions_written": 0,
             "checkpoint": since,
         }
 
@@ -116,9 +160,94 @@ def run_once(
         normalized_events_written += 1
 
     ml_detections_written = 0
+    detections: List[Dict[str, Any]] = []
     for detection in score_events(raw_events):
         writer.write_ml_detection(detection)
+        detections.append(detection)
         ml_detections_written += 1
+
+    triggers_sent = 0
+    pathpredict_predictions_written = 0
+    if trigger_sender is not None:
+        client = threat_intel_client or NullThreatIntelClient()
+
+        # Same (host_id, process_id) grouping score_events()/windowing.py
+        # uses internally (pipeline.py's own step-4 docstring above) - NOT
+        # the correlation_id buckets built for the ML event_mask above,
+        # which group by (host_id, time window) instead. Rebuilt here
+        # rather than threaded out of score_events() because this grouping
+        # is needed only for the Honey-File flag / indicator extraction
+        # below, not for anything score_events() itself returns.
+        by_host_process: Dict[Tuple[str, Optional[int]], List[RawEvent]] = defaultdict(list)
+        for raw in raw_events:
+            by_host_process[(raw.host_id, raw.process_id)].append(raw)
+
+        for detection in detections:
+            group = by_host_process.get((detection.get("host_id"), detection.get("process_id")), [])
+            honey_file_triggered = any(raw.honey_file_triggered for raw in group)
+
+            ips = {raw.src_ip for raw in group if raw.src_ip} | {raw.dest_ip for raw in group if raw.dest_ip}
+            threat_intel_result = None
+            for ip in ips:
+                result = client.lookup({"ip": ip})
+                threat_intel_result = result
+                if result.matched:
+                    break
+
+            fused = fuse(detection, threat_intel_result, honey_file_triggered=honey_file_triggered)
+            if send_trigger_if_needed(fused, trigger_sender) is not None:
+                triggers_sent += 1
+
+            # task 3.4b: PathPredict wiring - display-only, never calls
+            # backup_file() (see this function's own docstring above). Runs
+            # in this same loop/gate (fused["risk_tier"] in
+            # ARM_NOTIFIABLE_TIERS), matching the spec's explicit "same loop
+            # Risk Fusion's own trigger logic already runs in" instruction.
+            if (
+                pathpredict_writer is not None
+                and incident_tracker_store is not None
+                and host_controller is not None
+                and fused["risk_tier"] in ARM_NOTIFIABLE_TIERS
+            ):
+                host_id = detection.get("host_id")
+                process_id = detection.get("process_id")
+                file_events = sorted(
+                    (raw for raw in group if raw.file_path), key=lambda raw: raw.timestamp
+                )
+                file_mod_rate = detection.get("file_mod_rate")
+
+                # Step 1's explicit guard: nothing to predict on yet this
+                # poll - never call build_prediction()/advance_incident_and_
+                # predict() with an empty touched sequence (see
+                # build_prediction()'s own ValueError-by-design). Also skip
+                # (this task's own disclosed addition, not spec-literal) when
+                # file_mod_rate isn't a usable positive number yet - no ETA
+                # can be computed without one, same reasoning as the
+                # empty-touched guard, applied so a single malformed window
+                # can never crash the rest of this poll's trigger-sending.
+                if file_events and file_mod_rate is not None and file_mod_rate > 0:
+                    key = incident_key(host_id, process_id)
+                    state = incident_tracker_store.get(key)
+                    # "new this poll" = not already in the PERSISTED
+                    # touched_so_far as loaded above (fixed for this
+                    # membership check - advance_incident_and_predict() is
+                    # the one that grows touched_so_far incrementally while
+                    # processing these new touches in arrival order).
+                    persisted_touched = set(state.touched_so_far) if state is not None else set()
+                    new_touches = [
+                        raw.file_path for raw in file_events if raw.file_path not in persisted_touched
+                    ]
+
+                    prediction, updated_state = advance_incident_and_predict(
+                        host_controller,
+                        host_id,
+                        new_touches,
+                        state,
+                        file_mod_rate=file_mod_rate,
+                    )
+                    pathpredict_writer.write_prediction(host_id, process_id, prediction)
+                    incident_tracker_store.put(key, updated_state)
+                    pathpredict_predictions_written += 1
 
     new_checkpoint = max(raw.timestamp for raw in raw_events)
     if since is not None:
@@ -131,5 +260,7 @@ def run_once(
         "fs_events_written": fs_events_written,
         "normalized_events_written": normalized_events_written,
         "ml_detections_written": ml_detections_written,
+        "triggers_sent": triggers_sent,
+        "pathpredict_predictions_written": pathpredict_predictions_written,
         "checkpoint": new_checkpoint,
     }

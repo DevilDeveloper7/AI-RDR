@@ -38,6 +38,8 @@ from __future__ import annotations
 
 import fnmatch
 import time
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -404,3 +406,411 @@ def build_prediction(
         "topk": tracker.topk,
         "targets": targets,
     }
+
+
+# ---------------------------------------------------------------------------
+# Task 3.4b (planning/pathpredict-deployment-spec.md Part 1 #2/#3): the two
+# persistence seams the live wiring in backend/irdp/pipeline.py needs.
+# `run_once()` is deliberately single-pass, called fresh every poll - without
+# persistence, IncidentConfidenceTracker's in-memory state (and the
+# touched-so-far history needed to tell which touches in a given poll are
+# genuinely new) would reset every poll, defeating the whole "live,
+# per-incident, self-correcting" design (spec S4.2).
+#
+# Both ABCs below mirror ThreatIntelCache's exact pattern (backend/
+# risk_fusion.py, task 4.3): one ABC, one in-memory fake for tests, one real
+# OpenSearch implementation - and the never-raise discipline is built in from
+# the start here, rather than retrofitted the way task 4.3b had to fix
+# OpenSearchThreatIntelCache's unguarded raise_for_status() after the fact.
+# Neither real class here is exercised against live OpenSearch in this
+# phase; constructing either opens no network connection, only get()/put()/
+# write_prediction() need a reachable indexer.
+# ---------------------------------------------------------------------------
+
+
+def incident_key(host_id: str, process_id: Optional[int]) -> str:
+    """f"{host_id}:{process_id}" - the same (host_id, process_id) -> key
+    convention backend/risk_fusion.py's fuse() already uses for its own
+    `entity` field, reused here rather than re-picked, and shared by both
+    IncidentTrackerStore (the state doc's _id) and PathPredictWriter (the
+    prediction doc's _id)."""
+    return f"{host_id}:{process_id}"
+
+
+@dataclass
+class IncidentState:
+    """Everything an incident's live PathPredict wiring needs to survive
+    across `run_once()`'s single-pass invocations - richer than
+    `IncidentConfidenceTracker`'s own two-int state because the wiring needs
+    the full touch history to know which touches in a given poll are *new*,
+    not just the running hit-rate.
+
+    matched / total_predictions_made - mirror IncidentConfidenceTracker's own
+        two counters exactly (same semantics, see that class's docstring).
+    touched_so_far - full paths, arrival order, every touch recorded for this
+        incident across every poll so far.
+    """
+
+    matched: int = 0
+    total_predictions_made: int = 0
+    touched_so_far: List[str] = field(default_factory=list)
+
+
+class IncidentTrackerStore(ABC):
+    """Abstract persistence for `IncidentState`, keyed by `incident_key()`.
+
+    **Never-raise contract (load-bearing, not advisory - same wording as
+    `ThreatIntelCache`'s own docstring, deliberately applied here from the
+    start)**: both `get()` and `put()` must never raise for an ordinary
+    backend failure - connection error, timeout, a non-2xx/404 response, or
+    an unparseable body. `get()` must return `None` in those cases, which
+    callers treat identically to "no state yet persisted" (i.e. a cold
+    start - `matched=0`, `total_predictions_made=0`, `touched_so_far=[]`).
+    `put()` must silently no-op in those cases - losing a tracker-state
+    write is low-stakes (the incident just re-learns its own hit-rate a
+    little slower next poll), so it must never be allowed to propagate and
+    take down a caller's whole `run_once()` pass."""
+
+    @abstractmethod
+    def get(self, incident_key: str) -> Optional[IncidentState]:
+        """Return the persisted `IncidentState` for `incident_key`, or `None`
+        on a miss - including a never-before-seen incident or an ordinary
+        backend failure (connection error, timeout, non-2xx/404 response,
+        unparseable body), which must all behave exactly like a miss (never
+        raise)."""
+
+    @abstractmethod
+    def put(self, incident_key: str, state: IncidentState) -> None:
+        """Persist `state` for `incident_key`, overwriting whatever was
+        stored before. Must silently no-op (not raise) on an ordinary
+        backend failure."""
+
+
+class InMemoryIncidentTrackerStore(IncidentTrackerStore):
+    """Default store for tests - no filesystem/network access, state lives
+    only as long as the Python object does. Mirrors `InMemoryThreatIntelCache`
+    /`InMemoryCheckpointStore` exactly (dict-backed, nothing fancier needed at
+    this scale) - and, unlike those two, is also the thing that proves real
+    multi-poll continuity in tests: the same instance passed into two
+    sequential `run_once()`-style calls genuinely carries state between them."""
+
+    def __init__(self) -> None:
+        self._data: Dict[str, IncidentState] = {}
+
+    def get(self, incident_key: str) -> Optional[IncidentState]:
+        return self._data.get(incident_key)
+
+    def put(self, incident_key: str, state: IncidentState) -> None:
+        self._data[incident_key] = state
+
+
+class OpenSearchIncidentTrackerStore(IncidentTrackerStore):
+    """Real implementation, backed by a dedicated OpenSearch index
+    (`ai-rdr-pathpredict-incident-state` by default) - one document per
+    incident, `_id` = `incident_key`, overwritten in place on every `put()`,
+    matching `OpenSearchThreatIntelCache`'s own get/put-by-id semantics
+    exactly (deliberately a single, non-rotating index for the same reason:
+    `get()` must be able to find a document written in a *previous* poll by
+    a stable id, which a daily-rotating index would silently defeat).
+
+    Never exercised against live OpenSearch in this phase, same disclosed-
+    not-proven status as every other `OpenSearch*` class in this codebase.
+    Built with the never-raise discipline from the start (see
+    `IncidentTrackerStore`'s own docstring) - mirrors
+    `OpenSearchThreatIntelCache`'s now-fixed get()/put() exactly: no
+    `raise_for_status()`, explicit `requests.exceptions.Timeout`/
+    `RequestException` handling, explicit non-2xx/404 handling, explicit
+    unparseable-body handling.
+    """
+
+    def __init__(
+        self,
+        host: str,
+        username: str,
+        password: str,
+        port: int = 9200,
+        index: str = "ai-rdr-pathpredict-incident-state",
+        verify_ssl: bool = False,
+        timeout: float = 10.0,
+    ) -> None:
+        self.host = host
+        self.username = username
+        self.password = password
+        self.port = port
+        self.index = index
+        self.verify_ssl = verify_ssl
+        self.timeout = timeout
+
+    def _url(self, path: str) -> str:
+        return f"https://{self.host}:{self.port}/{path}"
+
+    def get(self, incident_key: str) -> Optional[IncidentState]:
+        import requests  # lazy import - see RealXForceClient's own convention
+
+        try:
+            resp = requests.get(
+                self._url(f"{self.index}/_doc/{incident_key}"),
+                auth=(self.username, self.password),
+                verify=self.verify_ssl,
+                timeout=self.timeout,
+            )
+        except requests.exceptions.Timeout:
+            return None  # degraded mode - treat exactly like a miss
+        except requests.exceptions.RequestException:
+            return None
+
+        if resp.status_code == 404:
+            return None
+        if resp.status_code >= 400:
+            # Any other non-2xx response (403, 500, etc.) - a backend
+            # failure, not a crash. No raise_for_status() here.
+            return None
+
+        try:
+            doc = resp.json()["_source"]
+            return IncidentState(
+                matched=int(doc.get("matched", 0)),
+                total_predictions_made=int(doc.get("total_predictions_made", 0)),
+                touched_so_far=list(doc.get("touched_so_far") or []),
+            )
+        except (ValueError, KeyError, TypeError):
+            # 2xx but an unparseable/unexpected body shape - still a
+            # failure, not a crash.
+            return None
+
+    def put(self, incident_key: str, state: IncidentState) -> None:
+        import requests  # lazy import - see RealXForceClient's own convention
+
+        doc = {
+            "matched": state.matched,
+            "total_predictions_made": state.total_predictions_made,
+            "touched_so_far": list(state.touched_so_far),
+        }
+        try:
+            resp = requests.put(
+                self._url(f"{self.index}/_doc/{incident_key}"),
+                auth=(self.username, self.password),
+                verify=self.verify_ssl,
+                timeout=self.timeout,
+                json=doc,
+            )
+        except requests.exceptions.Timeout:
+            return  # silently no-op - losing a tracker-state write is low-stakes
+        except requests.exceptions.RequestException:
+            return
+
+        if resp.status_code >= 400:
+            return
+
+
+class PathPredictWriter(ABC):
+    """Abstract sink for `build_prediction()`'s output - there's no
+    dashboard yet to read PathPredict's output live, and no SDD-defined
+    index for it either (same "not in the SDD" situation `OpenSearchActionStore`
+    (backend/arm.py) already hit for `ai-rdr-arm-action-state` - a disclosed
+    judgment call, not an oversight).
+
+    **Never-raise contract (load-bearing, not advisory)**: `write_prediction()`
+    must never raise for an ordinary backend failure - same reasoning as
+    `TriggerSender`'s own non-criticality (backend/risk_fusion.py), except
+    this is lower-stakes still: display-only, nothing downstream depends on
+    it succeeding yet. A write failure here must never crash `run_once()` or
+    mask the real response/trigger side of the pipeline."""
+
+    @abstractmethod
+    def write_prediction(
+        self, host_id: str, process_id: Optional[int], prediction: Dict[str, Any]
+    ) -> None:
+        """Write `prediction` (`build_prediction()`'s own `{lead, topk,
+        targets}` dict) for this `(host_id, process_id)` incident,
+        denormalized with `host_id`/`process_id`/a timestamp before writing.
+        Must silently no-op (not raise) on an ordinary backend failure."""
+
+
+class InMemoryPathPredictWriter(PathPredictWriter):
+    """Default writer for tests - no filesystem/network access. Keeps one
+    document per incident (keyed by `incident_key()`, overwritten on every
+    write - matching the real implementation's own "current live state, not
+    a log" semantics), so tests can assert on exactly what was last written
+    for a given incident."""
+
+    def __init__(self) -> None:
+        self.written: Dict[str, Dict[str, Any]] = {}
+
+    def write_prediction(
+        self, host_id: str, process_id: Optional[int], prediction: Dict[str, Any]
+    ) -> None:
+        doc = dict(prediction)
+        doc["host_id"] = host_id
+        doc["process_id"] = process_id
+        doc["@timestamp"] = now_iso()
+        self.written[incident_key(host_id, process_id)] = doc
+
+
+class OpenSearchPathPredictWriter(PathPredictWriter):
+    """Real implementation, backed by a new, dedicated index
+    (`ai-rdr-pathpredict-predictions` by default) - one document per
+    incident, `_id` = `incident_key()`, overwritten each time (this is "the
+    incident's current live prediction state," not an append-only log: a log
+    of every poll's full target list would grow unboundedly and nothing
+    needs the history, the dashboard, when it exists, only needs "what does
+    PathPredict think right now").
+
+    Never exercised against live OpenSearch in this phase. Never-raise from
+    the start, mirroring `OpenSearchThreatIntelCache`'s now-fixed `put()`
+    exactly - no `raise_for_status()`, explicit `Timeout`/`RequestException`
+    handling, explicit non-2xx handling. A write failure here must never
+    crash `run_once()` or mask the real response/trigger side of the
+    pipeline - same reasoning as `TriggerSender`'s own non-criticality,
+    except lower-stakes still (display-only, nothing downstream depends on
+    it succeeding yet)."""
+
+    def __init__(
+        self,
+        host: str,
+        username: str,
+        password: str,
+        port: int = 9200,
+        index: str = "ai-rdr-pathpredict-predictions",
+        verify_ssl: bool = False,
+        timeout: float = 10.0,
+    ) -> None:
+        self.host = host
+        self.username = username
+        self.password = password
+        self.port = port
+        self.index = index
+        self.verify_ssl = verify_ssl
+        self.timeout = timeout
+
+    def _url(self, path: str) -> str:
+        return f"https://{self.host}:{self.port}/{path}"
+
+    def write_prediction(
+        self, host_id: str, process_id: Optional[int], prediction: Dict[str, Any]
+    ) -> None:
+        import requests  # lazy import - see RealXForceClient's own convention
+
+        doc = dict(prediction)
+        doc["host_id"] = host_id
+        doc["process_id"] = process_id
+        doc["@timestamp"] = now_iso()
+
+        try:
+            resp = requests.put(
+                self._url(f"{self.index}/_doc/{incident_key(host_id, process_id)}"),
+                auth=(self.username, self.password),
+                verify=self.verify_ssl,
+                timeout=self.timeout,
+                json=doc,
+            )
+        except requests.exceptions.Timeout:
+            return  # silently no-op - a lost display-only write is low-stakes
+        except requests.exceptions.RequestException:
+            return
+
+        if resp.status_code >= 400:
+            return
+
+
+# ---------------------------------------------------------------------------
+# Task 3.4b Part 1 #4's "subtle part" - the live, per-poll incremental
+# hit/miss recording the deployment spec calls out as the one thing in this
+# wiring that needs to be gotten right and tested carefully. Lives here, not
+# duplicated inline in backend/irdp/pipeline.py's run_once(), so it's
+# directly unit-testable against FakeHostController with no IRDP/RawEvent
+# machinery involved at all, and so run_once()'s own diff stays a thin
+# wiring layer (new params + a loop + calling this).
+# ---------------------------------------------------------------------------
+
+
+def advance_incident_and_predict(
+    controller: HostController,
+    host: str,
+    new_touches: Sequence[str],
+    state: Optional[IncidentState],
+    file_mod_rate: float,
+    decay: float = DEFAULT_DECAY,
+    allow_list_path: Optional[Path] = None,
+    get_action_state: Optional[Callable[[str], str]] = None,
+    lead: Optional[int] = None,
+) -> Tuple[Dict[str, Any], IncidentState]:
+    """The spec's "subtle part": given this poll's genuinely-new touches
+    (already filtered by the caller to exclude anything already present in
+    the PERSISTED `touched_so_far` - i.e. `state.touched_so_far` as loaded,
+    before this call - in arrival order) and this incident's previously-
+    persisted `state` (`None`/missing on cold start), record each new
+    touch's hit/miss against what PathPredict's top-of-list (`k=0`)
+    prediction would genuinely have been immediately BEFORE that touch
+    arrived - using the incrementally-growing `touched_so_far` built up so
+    far inside this same call, exactly like `IncidentConfidenceTracker
+    .record_touch()`'s own contract expects - then appends the touch before
+    moving to the next one, so each successive comparison uses the right
+    incremental state. This is what makes `topk` a genuine live accuracy
+    readout rather than a number computed after the fact against
+    information PathPredict didn't actually have at prediction time.
+
+    The very first touch of a cold-start incident (empty `touched_so_far`,
+    no active directory yet to rank) has no prior prediction to compare
+    against at all - `predicted_top` is `None` for that one touch, which
+    `record_touch()` already treats as "no match" by its own contract
+    (never a crash, never a fabricated prediction).
+
+    After all new touches are recorded, calls `build_prediction()` once
+    more with the final `touched_so_far` and the entity's real
+    `file_mod_rate` for this poll's actual display output, using
+    `controller` for the live `list_directory()` call(s).
+
+    Returns `(prediction, updated_state)` - this function has no
+    persistence side effects of its own; callers (`run_once()`) write
+    `prediction` via a `PathPredictWriter` and persist `updated_state` via
+    an `IncidentTrackerStore` themselves. Never calls `backup_file()` -
+    display-only, per the spec's own explicit scope boundary.
+    """
+    state = state or IncidentState()
+    touched_so_far: List[str] = list(state.touched_so_far)
+    tracker = IncidentConfidenceTracker()
+    tracker.matched = state.matched
+    tracker.total_predictions_made = state.total_predictions_made
+
+    for path in new_touches:
+        predicted_top: Optional[str] = None
+        if touched_so_far:
+            # "What the top-of-list prediction would have been" immediately
+            # before this touch - the file_mod_rate passed here is
+            # irrelevant to WHICH path ranks first (only eta_str() reads
+            # file_mod_rate, and we only look at targets[0]["path"] below),
+            # so a harmless placeholder (1.0) is used rather than the real
+            # entity rate, keeping this intermediate call independent of
+            # whether the real file_mod_rate is even known yet.
+            prior = build_prediction(
+                controller,
+                host,
+                touched_so_far,
+                file_mod_rate=1.0,
+                tracker=tracker,
+                decay=decay,
+                allow_list_path=allow_list_path,
+            )
+            if prior["targets"]:
+                predicted_top = prior["targets"][0]["path"]
+        tracker.record_touch(predicted_top, path)
+        touched_so_far.append(path)
+
+    prediction = build_prediction(
+        controller,
+        host,
+        touched_so_far,
+        file_mod_rate=file_mod_rate,
+        tracker=tracker,
+        decay=decay,
+        allow_list_path=allow_list_path,
+        get_action_state=get_action_state,
+        lead=lead,
+    )
+    updated_state = IncidentState(
+        matched=tracker.matched,
+        total_predictions_made=tracker.total_predictions_made,
+        touched_so_far=touched_so_far,
+    )
+    return prediction, updated_state

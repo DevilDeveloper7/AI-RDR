@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import threading
 import time
 from abc import ABC, abstractmethod
 from typing import Dict, List, Optional
@@ -206,30 +207,87 @@ class SSHHostController(HostController):
         self.blocklist_file = blocklist_file
         self.backup_dir = backup_dir
 
+        # Per-host connection cache (planning/ssh-connection-reuse-spec.md):
+        # a fresh paramiko connection on every _exec() call was hammering
+        # fail2ban on rapid-fire activity (e.g. PathPredict's per-touch-event
+        # list_directory() calls). One instance may talk to multiple hosts
+        # (airdr-target for both ARM and PathPredict, potentially others),
+        # so this is keyed by host, not a single connection. Guarded by
+        # `_lock` since backend/app.py is a multi-threaded Flask app - the
+        # lookup/reconnect/exec_command sequence must be serialized per
+        # instance so two concurrent requests can't race on the same cached
+        # client.
+        self._connections: Dict[str, "paramiko.SSHClient"] = {}
+        self._lock = threading.Lock()
+
+    def _connect(self, host: str, timeout: float):
+        import paramiko
+
+        client = paramiko.SSHClient()
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        client.connect(
+            hostname=host,
+            port=self.port,
+            username=self.ssh_user,
+            key_filename=self.ssh_key_path,
+            timeout=timeout,
+        )
+        return client
+
     def _exec(self, host: str, command: str, timeout: float = 15.0) -> str:
         import paramiko  # imported lazily so this module stays importable
         # even if paramiko somehow isn't installed in a given environment.
 
-        client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        try:
-            client.connect(
-                hostname=host,
-                port=self.port,
-                username=self.ssh_user,
-                key_filename=self.ssh_key_path,
-                timeout=timeout,
+        # Connection-level failures (dead/stale transport, network blip) are
+        # transparently retried once on a fresh connection; a command-level
+        # failure (real non-zero exit status) must propagate exactly as
+        # before, unretried - see the spec's "never on a command-level
+        # failure" requirement.
+        connection_errors = (paramiko.SSHException, EOFError, OSError)
+
+        with self._lock:
+            client = self._connections.get(host)
+            if client is None:
+                client = self._connect(host, timeout)
+                self._connections[host] = client
+
+            try:
+                return self._run(client, host, command, timeout)
+            except connection_errors:
+                # Stale/dead connection - drop it, reconnect once, retry the
+                # same command on the fresh connection. If this second
+                # attempt also fails (connection-level or command-level),
+                # let it raise normally; we only get one retry.
+                try:
+                    client.close()
+                except Exception:
+                    pass
+                client = self._connect(host, timeout)
+                self._connections[host] = client
+                return self._run(client, host, command, timeout)
+
+    @staticmethod
+    def _run(client, host: str, command: str, timeout: float) -> str:
+        _stdin, stdout, stderr = client.exec_command(command, timeout=timeout)
+        exit_status = stdout.channel.recv_exit_status()
+        err = stderr.read().decode(errors="replace")
+        if exit_status != 0:
+            raise RuntimeError(
+                f"SSH command failed (exit {exit_status}) on {host}: {command!r}: {err}"
             )
-            _stdin, stdout, stderr = client.exec_command(command, timeout=timeout)
-            exit_status = stdout.channel.recv_exit_status()
-            err = stderr.read().decode(errors="replace")
-            if exit_status != 0:
-                raise RuntimeError(
-                    f"SSH command failed (exit {exit_status}) on {host}: {command!r}: {err}"
-                )
-            return stdout.read().decode(errors="replace")
-        finally:
-            client.close()
+        return stdout.read().decode(errors="replace")
+
+    def close_all(self) -> None:
+        """Close and clear every cached connection. Not required by any
+        current caller, but cheap cleanup for tests/shutdown - matches this
+        module's general tidiness about not leaking resources."""
+        with self._lock:
+            for client in self._connections.values():
+                try:
+                    client.close()
+                except Exception:
+                    pass
+            self._connections.clear()
 
     # ---- forward actions ----
     def isolate(self, host: str) -> None:

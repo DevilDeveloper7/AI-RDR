@@ -328,6 +328,7 @@ def score_windows(windows: pl.DataFrame, *, threshold: float = DEFAULT_THRESHOLD
     for i in range(len(pdf)):
         anomaly_score = float(scores[i])
         encryption_rate = pdf.iloc[i]["encryption_rate"]
+        file_mod_rate = pdf.iloc[i]["file_mod_rate"]
         process_id = pdf.iloc[i]["process_id"]
         results.append(
             {
@@ -347,6 +348,16 @@ def score_windows(windows: pl.DataFrame, *, threshold: float = DEFAULT_THRESHOLD
                 "host_id": pdf.iloc[i]["sample_id"],
                 "process_id": None if pd.isna(process_id) else int(process_id),
                 "window_index": int(pdf.iloc[i]["window_index"]),
+                # file_mod_rate (files/minute - pipeline/features/windowing.py's
+                # `_n_filemod / minutes`) - already computed in `windows` as a
+                # model input feature, but previously dropped before this
+                # ai-rdr-ml-detections-*-shaped dict was returned. Same
+                # denormalization rationale as host_id/process_id/window_index
+                # just above: PathPredict (backend/pathpredict.py's
+                # eta_seconds()/build_prediction()) is now exactly the kind of
+                # downstream consumer that needs this entity's own windowed
+                # rate directly, not re-derived.
+                "file_mod_rate": None if pd.isna(file_mod_rate) else float(file_mod_rate),
             }
         )
     return results

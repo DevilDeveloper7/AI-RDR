@@ -13,6 +13,13 @@ RawEvents and filters by the same `timestamp > since_checkpoint` rule a real
 WazuhEventSource would apply; FakeEventWriter just appends every document it
 was asked to write into 3 lists, one per ai-rdr-* shape, for tests to
 inspect.
+
+FakeThreatIntelClient / FakeTriggerSender - the same in-memory-recording
+pattern for Risk Fusion (backend/risk_fusion.py; task 4.4):
+FakeThreatIntelClient returns a pre-seeded `ThreatIntelResult` (default:
+no match) and records every `indicators` dict it was asked to look up;
+FakeTriggerSender just records every `fuse()`-result dict it was asked to
+send, like FakeHostController's "just record the call" pattern.
 """
 
 from __future__ import annotations
@@ -22,6 +29,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from backend.host_controller import HostController
 from backend.irdp.event_source import RawEvent, WazuhEventSource
 from backend.irdp.writer import EventWriter
+from backend.risk_fusion import ThreatIntelClient, ThreatIntelResult, TriggerSender
 
 
 class FakeHostController(HostController):
@@ -144,3 +152,32 @@ class FakeEventWriter(EventWriter):
 
     def write_ml_detection(self, doc: Dict[str, Any]) -> None:
         self.ml_detections.append(doc)
+
+
+class FakeThreatIntelClient(ThreatIntelClient):
+    """In-memory ThreatIntelClient for Risk Fusion tests. Returns whatever
+    `ThreatIntelResult` it was seeded with (default: `matched=False`, i.e. a
+    clean/no-op lookup) on every call, and records each `indicators` dict it
+    was asked to look up so tests can assert on what a caller actually
+    submitted."""
+
+    def __init__(self, result: Optional[ThreatIntelResult] = None) -> None:
+        self.result = result if result is not None else ThreatIntelResult(matched=False, source="fake")
+        self.calls: List[Dict[str, Any]] = []
+
+    def lookup(self, indicators: Dict[str, Any]) -> ThreatIntelResult:
+        self.calls.append(indicators)
+        return self.result
+
+
+class FakeTriggerSender(TriggerSender):
+    """In-memory TriggerSender for Risk Fusion tests - records every `fuse()`
+    result dict it was asked to send, matching FakeHostController's/
+    FakeEventWriter's "just record the call" pattern."""
+
+    def __init__(self) -> None:
+        self.sent: List[Dict[str, Any]] = []
+
+    def send(self, fused: Dict[str, Any]) -> Dict[str, Any]:
+        self.sent.append(fused)
+        return {"status": "fake_sent", "risk_tier": fused["risk_tier"]}

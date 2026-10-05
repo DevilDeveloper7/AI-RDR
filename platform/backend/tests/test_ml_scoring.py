@@ -159,6 +159,30 @@ def test_full_pipeline_single_window_real_score():
     assert r["host_id"] == "host-1"
     assert r["process_id"] == 999
     assert r["window_index"] == 0
+    # task 3.4b: PathPredict (backend/pathpredict.py's eta_seconds()/
+    # build_prediction()) needs this entity's own windowed file_mod_rate
+    # directly - must be present and numeric, not silently dropped the way
+    # it was before this field was added to score_windows()'s output dict.
+    assert isinstance(r["file_mod_rate"], float)
+    assert r["file_mod_rate"] >= 0.0
+
+
+def test_score_windows_includes_file_mod_rate_matching_source_feature():
+    """score_windows()'s returned file_mod_rate must be the same value
+    already present in the windowed feature DataFrame it scores (pulled from
+    the same `pdf` row every other feature already comes from), not a
+    recomputed/derived one - and score_events() (the full adapter) must pass
+    it through unchanged."""
+    events = _burst_events(8, span_sec=10.0)
+    windows = build_live_windows(events)
+    assert windows.shape[0] == 1
+    expected = windows.select("file_mod_rate").to_pandas().iloc[0]["file_mod_rate"]
+
+    windows_result = score_windows(windows)
+    assert windows_result[0]["file_mod_rate"] == pytest.approx(float(expected))
+
+    events_result = score_events(events)
+    assert events_result[0]["file_mod_rate"] == pytest.approx(float(expected))
 
 
 def test_busy_vs_quiet_real_model_behavior():

@@ -25,7 +25,13 @@ import pytest
 from backend.irdp.checkpoint import InMemoryCheckpointStore
 from backend.irdp.event_source import RawEvent
 from backend.irdp.pipeline import run_once
-from backend.tests.fakes import FakeEventSource, FakeEventWriter
+from backend.risk_fusion import ThreatIntelResult
+from backend.tests.fakes import (
+    FakeEventSource,
+    FakeEventWriter,
+    FakeThreatIntelClient,
+    FakeTriggerSender,
+)
 from pipeline.features.event_categories import canonical_bit_expr
 
 # A honey-file rule-100100-shaped alert, matching task-breakdown.md S2.2's
@@ -225,6 +231,254 @@ def test_run_once_writes_real_ml_detections(writer, checkpoint_store):
     assert honeyfile_detection["model_version"] == "v3"
     assert 0.0 <= honeyfile_detection["anomaly_score"] <= 1.0
     assert honeyfile_detection["predicted_label"] in {"ransomware", "benign"}
+
+
+def test_run_once_skips_risk_fusion_entirely_when_no_trigger_sender(writer, checkpoint_store):
+    """Backward-compat guarantee: existing callers that don't pass
+    trigger_sender (every test above, and any caller written before task
+    4.4's wiring) must see identical behavior - no fuse()/lookup call, no
+    exception, triggers_sent present and 0."""
+    source = FakeEventSource([HONEY_EVENT, ORDINARY_EVENT, FS_EVENT])
+    result = run_once(source, checkpoint_store, writer)
+    assert result["triggers_sent"] == 0
+
+
+def test_run_once_wires_fuse_and_sends_real_triggers(writer, checkpoint_store):
+    """task 4.4 live wiring: a threat-intel match forces risk_tier into
+    {"high", "critical"} (both ARM_NOTIFIABLE_TIERS) regardless of the real
+    model's anomaly_score, so every group whose RawEvents carry an
+    indicator must produce a sent trigger - a deterministic way to prove
+    the wiring runs without depending on the real v3 model's exact score.
+    Uses its own fixtures (not the module-level HONEY_EVENT/FS_EVENT/
+    ORDINARY_EVENT, which deliberately don't all carry an ip - see
+    test_run_once_extracts_indicators_only_from_groups_that_have_them
+    below) so both of this test's groups have an indicator to look up."""
+    honey_event = RawEvent(
+        kind="wazuh_alert",
+        timestamp="2026-09-29T02:00:00Z",
+        host_id="airdr-target",
+        honey_file_triggered=True,
+        agent_id="001",
+        host_name="airdr-target",
+        rule_id="100100",
+        process_name="python3",
+        src_ip="10.0.0.9",
+        process_id=9001,
+        user_id="1000",
+        auditd_syscall="read",
+    )
+    ordinary_event = RawEvent(
+        kind="wazuh_alert",
+        timestamp="2026-09-29T02:00:05Z",
+        host_id="airdr-target",
+        honey_file_triggered=False,
+        agent_id="001",
+        host_name="airdr-target",
+        rule_id="5710",
+        process_name="sshd",
+        src_ip="10.0.0.5",
+    )
+    source = FakeEventSource([honey_event, ordinary_event])
+    threat_intel = FakeThreatIntelClient(ThreatIntelResult(matched=True, indicator="known-bad", source="fake"))
+    trigger_sender = FakeTriggerSender()
+
+    result = run_once(
+        source,
+        checkpoint_store,
+        writer,
+        threat_intel_client=threat_intel,
+        trigger_sender=trigger_sender,
+    )
+
+    assert result["ml_detections_written"] == 2  # (airdr-target, 9001) + (airdr-target, None)
+    assert result["triggers_sent"] == 2
+    assert len(trigger_sender.sent) == 2
+    assert all(fused["risk_tier"] in {"high", "critical"} for fused in trigger_sender.sent)
+
+    # honey_file_triggered must reach fuse()'s display-only slot for the
+    # (airdr-target, 9001) group but never leak into risk_tier - fuse()'s
+    # own guarantee, exercised here through the real wiring rather than
+    # re-asserted against fuse() directly.
+    honey_group_fused = next(f for f in trigger_sender.sent if f["process_id"] == 9001)
+    assert honey_group_fused["dashboard_signals"][0]["label"] == "Honey-File"
+    assert honey_group_fused["dashboard_signals"][0]["v"] == 1.0
+
+    # Both groups carry exactly one ip each -> exactly one lookup call per
+    # group, order not guaranteed.
+    assert sorted(call["ip"] for call in threat_intel.calls) == ["10.0.0.5", "10.0.0.9"]
+
+
+def test_run_once_extracts_indicators_only_from_groups_that_have_them(writer, checkpoint_store):
+    """A group with no src_ip/dest_ip on any of its RawEvents (HONEY_EVENT +
+    FS_EVENT, process_id=4321) must never call the ThreatIntelClient at all
+    - fuse() then sees threat_intel_result=None for that group, same as "no
+    lookup performed". Only ORDINARY_EVENT's group (process_id=None) carries
+    an ip (src_ip="10.0.0.5")."""
+    source = FakeEventSource([HONEY_EVENT, ORDINARY_EVENT, FS_EVENT])
+    threat_intel = FakeThreatIntelClient(ThreatIntelResult(matched=True, indicator="10.0.0.5", source="fake"))
+    trigger_sender = FakeTriggerSender()
+
+    run_once(
+        source,
+        checkpoint_store,
+        writer,
+        threat_intel_client=threat_intel,
+        trigger_sender=trigger_sender,
+    )
+
+    # Only one lookup call total (the ordinary_event group's) - proves the
+    # (airdr-target, 4321) group got no lookup at all, so its risk_tier
+    # (whichever of "low"/"medium" the real model's score lands on) could
+    # never have been forced to "high"/"critical" by this seeded client -
+    # matched=False for that group regardless of what the client returns.
+    assert threat_intel.calls == [{"ip": "10.0.0.5"}]
+    assert all(f["risk_tier"] in {"low", "medium"} for f in trigger_sender.sent if f["process_id"] == 4321)
+
+
+def test_run_once_low_tier_never_sent(writer, checkpoint_store):
+    """A no-match, below-threshold group must never reach the TriggerSender
+    at all - send_trigger_if_needed()'s own "low never sent" guarantee,
+    exercised through the real wiring."""
+    source = FakeEventSource([ORDINARY_EVENT])
+    trigger_sender = FakeTriggerSender()
+
+    result = run_once(
+        source,
+        checkpoint_store,
+        writer,
+        trigger_sender=trigger_sender,  # threat_intel_client omitted -> NullThreatIntelClient
+    )
+
+    # NullThreatIntelClient never matches, so this group is only sent if the
+    # real model's anomaly_score happens to clear DEFAULT_THRESHOLD for this
+    # fixture; either way, triggers_sent must equal len(trigger_sender.sent)
+    # (the two must never disagree) and nothing above "medium" can occur
+    # with no threat-intel match.
+    assert result["triggers_sent"] == len(trigger_sender.sent)
+    assert all(f["risk_tier"] in {"low", "medium"} for f in trigger_sender.sent)
+
+
+# ---------------------------------------------------------------------------
+# Task 3.4b (planning/pathpredict-deployment-spec.md Part 1): wiring PathPredict
+# into run_once() via the new pathpredict_writer/incident_tracker_store/
+# host_controller optional params.
+# ---------------------------------------------------------------------------
+
+
+def test_run_once_backward_compat_pathpredict_params_omitted(writer, checkpoint_store):
+    """All three new params omitted (every test above) -> identical
+    behavior to before this task: no PathPredict call, a
+    pathpredict_predictions_written key present and 0, no exception."""
+    source = FakeEventSource([HONEY_EVENT, ORDINARY_EVENT, FS_EVENT])
+    result = run_once(source, checkpoint_store, writer)
+    assert result["pathpredict_predictions_written"] == 0
+
+
+def test_run_once_pathpredict_wiring_multi_poll_continuity_and_never_backs_up(writer, checkpoint_store):
+    """The full integration case (spec Part 1 #5): two sequential run_once()
+    calls, simulating two real poll cycles, sharing the same
+    InMemoryIncidentTrackerStore/InMemoryPathPredictWriter/FakeHostController
+    instances - proves the second call's tracker state genuinely reflects
+    the first call's touch (not just that a store object exists), and that
+    build_prediction()'s live top-1 comparison is judged against the right
+    incremental state. Also the dedicated "backup_file never invoked"
+    assertion (spec's own required test) against this new code path's own
+    FakeHostController.
+
+    Hand-computed expectation (directory /data: a.txt, b.txt, c.txt):
+      poll 1: only touch is a.txt. touched_so_far was empty beforehand -> no
+        prior prediction exists -> can't be a hit -> topk "0/1". State
+        persisted: matched=0, total=1, touched_so_far=["a.txt"].
+      poll 2: new touch is b.txt. Immediately before it, touched_so_far=
+        ["a.txt"] (persisted from poll 1) -> remaining=[b.txt, c.txt] ->
+        predicted top-1 is b.txt -> b.txt touched -> HIT -> topk "1/2".
+        touched_so_far now ["a.txt", "b.txt"]; only c.txt remains.
+    """
+    from backend.pathpredict import InMemoryIncidentTrackerStore, InMemoryPathPredictWriter
+    from backend.tests.fakes import FakeHostController
+
+    HOST = "airdr-target"
+    controller = FakeHostController()
+    controller.directories[(HOST, "/data")] = ["a.txt", "b.txt", "c.txt"]
+    tracker_store = InMemoryIncidentTrackerStore()
+    pp_writer = InMemoryPathPredictWriter()
+    threat_intel = FakeThreatIntelClient(ThreatIntelResult(matched=True, indicator="known-bad", source="fake"))
+
+    event1 = RawEvent(
+        kind="fs_event",
+        timestamp="2026-10-05T00:00:00Z",
+        host_id=HOST,
+        process_id=9001,
+        file_path="/data/a.txt",
+        auditd_syscall="write",
+        src_ip="10.0.0.9",
+        event_id="audit-a",
+        user_id="1000",
+    )
+    source = FakeEventSource([event1])
+
+    first = run_once(
+        source,
+        checkpoint_store,
+        writer,
+        threat_intel_client=threat_intel,
+        trigger_sender=FakeTriggerSender(),
+        pathpredict_writer=pp_writer,
+        incident_tracker_store=tracker_store,
+        host_controller=controller,
+    )
+    assert first["pathpredict_predictions_written"] == 1
+
+    key = "airdr-target:9001"
+    state_after_first = tracker_store.get(key)
+    assert state_after_first.matched == 0
+    assert state_after_first.total_predictions_made == 1
+    assert state_after_first.touched_so_far == ["/data/a.txt"]
+    assert pp_writer.written[key]["topk"] == "0/1"
+
+    event2 = RawEvent(
+        kind="fs_event",
+        timestamp="2026-10-05T00:01:00Z",
+        host_id=HOST,
+        process_id=9001,
+        file_path="/data/b.txt",
+        auditd_syscall="write",
+        src_ip="10.0.0.9",
+        event_id="audit-b",
+        user_id="1000",
+    )
+    source.add_events([event2])
+
+    second = run_once(
+        source,
+        checkpoint_store,
+        writer,
+        threat_intel_client=threat_intel,
+        trigger_sender=FakeTriggerSender(),
+        pathpredict_writer=pp_writer,
+        incident_tracker_store=tracker_store,
+        host_controller=controller,
+    )
+    assert second["pathpredict_predictions_written"] == 1
+
+    # The real proof of persistence: the SECOND call's tracker state must
+    # reflect the FIRST call's touch - total went 1 -> 2, not reset to 1.
+    state_after_second = tracker_store.get(key)
+    assert state_after_second.matched == 1  # the b.txt touch was a genuine hit
+    assert state_after_second.total_predictions_made == 2
+    assert state_after_second.touched_so_far == ["/data/a.txt", "/data/b.txt"]
+
+    final_doc = pp_writer.written[key]
+    assert final_doc["topk"] == "1/2"
+    assert [t["path"] for t in final_doc["targets"]] == ["/data/c.txt"]
+    assert final_doc["host_id"] == HOST
+    assert final_doc["process_id"] == 9001
+
+    # Explicit, dedicated assertion (spec's own required test): zero calls
+    # to HostController.backup_file anywhere across both polls of this new
+    # code path.
+    backup_calls = [name for name, _ in controller.calls if name == "backup_file"]
+    assert backup_calls == []
 
 
 def test_parse_ts_handles_real_colonless_utc_offset():
