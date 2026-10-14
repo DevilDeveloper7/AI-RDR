@@ -1,0 +1,431 @@
+{
+  "version": "v4",
+  "trained_at_utc": "2026-10-14T22:29:26.516588+00:00",
+  "window_params": {
+    "window_sec": 30,
+    "window_group_cols": [
+      "sample_id",
+      "process_id"
+    ]
+  },
+  "dataset_metadata": {
+    "sources": {
+      "elfen": {
+        "path": "data/features/elfen_features.parquet",
+        "rows": 183,
+        "sha256_16": "681a120b496fbd55"
+      },
+      "lifecycle": {
+        "path": "data/features/lifecycle_features.parquet",
+        "rows": 6907,
+        "sha256_16": "0c6297592a4562af"
+      },
+      "en2025": {
+        "path": "data/features/en2025_features.parquet",
+        "rows": 16454,
+        "sha256_16": "f7f1eafe3a457f63"
+      },
+      "lidds2019": {
+        "path": "data/features/lidds2019_features.parquet",
+        "rows_total": 139109,
+        "rows_training_eligible_benign": 84576,
+        "rows_validation_exploit": 54533,
+        "sha256_16": "78da16aaac8515b7"
+      },
+      "lidds2021": {
+        "path": "data/features/lidds2021_features.parquet",
+        "rows_total": 19940,
+        "rows_training_eligible_benign": 14423,
+        "rows_validation_exploit": 5517,
+        "sha256_16": "68d4b4744afe9bca"
+      },
+      "lidds_exploit": {
+        "rows": 60050,
+        "role": "validation_only",
+        "note": "concatenation of lidds2019+lidds2021 training_eligible=false rows"
+      },
+      "fleet_siem_homelab": {
+        "path": "data/features/fleet_siem_homelab_features.parquet",
+        "rows": 1435285,
+        "sha256_16": "28e75c0845bf907a"
+      },
+      "linux_apt_2024": {
+        "path": "data/features/linux_apt_2024_features.parquet",
+        "rows": 2040,
+        "sha256_16": "2b717509f818cb06",
+        "role": "validation_only"
+      }
+    },
+    "split": {
+      "test_size": 0.2,
+      "random_state": 42,
+      "per_source_train_test_counts": {
+        "elfen": {
+          "train": 146,
+          "test": 37
+        },
+        "lifecycle": {
+          "train": 5525,
+          "test": 1382
+        },
+        "en2025": {
+          "train": 13163,
+          "test": 3291
+        },
+        "lidds2019": {
+          "train": 162,
+          "test": 41
+        },
+        "lidds2021": {
+          "train": 28,
+          "test": 7
+        },
+        "fleet_siem_homelab": {
+          "train": 1001,
+          "test": 251
+        }
+      }
+    },
+    "class_imbalance_fix": {
+      "tracker": "planning/class-imbalance-fix-progress.md",
+      "method": "subsample_lidds_benign: bound LID-DS-2019/2021 benign rows' share of the pooled training pool via random (fixed random_state), proportional-across-sources subsampling, upstream of both compute_scale_pos_weight and RF's class_weight=balanced; excluded rows kept as a reported evaluation slice, not discarded. Fixed at v3's already-chosen share for this (v4) run, not re-swept \u2014 see models/registry/v3/metadata.json for that sweep.",
+      "chosen_share": 0.01,
+      "achieved_share": 0.009507070384277382,
+      "lidds_kept_counts": {
+        "lidds2019": 203,
+        "lidds2021": 35
+      },
+      "lidds_excess_counts": {
+        "lidds2019": 84373,
+        "lidds2021": 14388
+      }
+    },
+    "fleet_siem_benign_fix": {
+      "tracker": "planning/fleet-siem-benign-data-progress.md",
+      "method": "subsample_fleet_siem_benign: bound fleet_siem_homelab benign rows' share of the LID-DS-fixed pooled training pool via random (fixed random_state) subsampling, upstream of both compute_scale_pos_weight and RF's class_weight=balanced, applied after subsample_lidds_benign; excluded rows kept as a reported evaluation slice, not discarded",
+      "candidate_shares_swept": [
+        0.01,
+        0.02,
+        0.05,
+        0.1,
+        0.15,
+        0.2,
+        0.25,
+        0.4,
+        0.5
+      ],
+      "chosen_share": 0.05,
+      "achieved_share": 0.05001198370216506,
+      "fleet_siem_kept": 1252,
+      "fleet_siem_excess": 1434033,
+      "sweep_summary": [
+        {
+          "target_fleet_siem_benign_share": 0.01,
+          "achieved_fleet_siem_benign_share": 0.00999084172841562,
+          "apt_fpr": 0.36617647058823527,
+          "en2025_benign_fpr": 0.05740181268882175,
+          "lifecycle_recall": 0.894356005788712,
+          "lidds_exploit_fpr": 0.08741049125728559,
+          "lidds_excess_benign_fpr": 0.19355818592359333,
+          "fleet_siem_excess_benign_fpr": 0.0064938730144350875
+        },
+        {
+          "target_fleet_siem_benign_share": 0.02,
+          "achieved_fleet_siem_benign_share": 0.019985989203445007,
+          "apt_fpr": 0.32303921568627453,
+          "en2025_benign_fpr": 0.055891238670694864,
+          "lifecycle_recall": 0.8972503617945007,
+          "lidds_exploit_fpr": 0.09170691090757702,
+          "lidds_excess_benign_fpr": 0.20087888944016363,
+          "fleet_siem_excess_benign_fpr": 0.0016239197100641205
+        },
+        {
+          "target_fleet_siem_benign_share": 0.05,
+          "achieved_fleet_siem_benign_share": 0.05001198370216506,
+          "apt_fpr": 0.18333333333333332,
+          "en2025_benign_fpr": 0.06646525679758308,
+          "lifecycle_recall": 0.9008683068017366,
+          "lidds_exploit_fpr": 0.09761865112406327,
+          "lidds_excess_benign_fpr": 0.21169287471775297,
+          "fleet_siem_excess_benign_fpr": 0.001617814931734486
+        },
+        {
+          "target_fleet_siem_benign_share": 0.1,
+          "achieved_fleet_siem_benign_share": 0.09998486224644262,
+          "apt_fpr": 0.36470588235294116,
+          "en2025_benign_fpr": 0.1148036253776435,
+          "lifecycle_recall": 0.9768451519536903,
+          "lidds_exploit_fpr": 0.11095753538717736,
+          "lidds_excess_benign_fpr": 0.25527283036826276,
+          "fleet_siem_excess_benign_fpr": 0.0016179885707744359
+        },
+        {
+          "target_fleet_siem_benign_share": 0.15,
+          "achieved_fleet_siem_benign_share": 0.15000536116372995,
+          "apt_fpr": 0.3642156862745098,
+          "en2025_benign_fpr": 0.14350453172205438,
+          "lifecycle_recall": 0.9855282199710564,
+          "lidds_exploit_fpr": 0.11890091590341383,
+          "lidds_excess_benign_fpr": 0.2597989084760179,
+          "fleet_siem_excess_benign_fpr": 0.0016183491161969076
+        },
+        {
+          "target_fleet_siem_benign_share": 0.2,
+          "achieved_fleet_siem_benign_share": 0.20001345532831,
+          "apt_fpr": 0.3627450980392157,
+          "en2025_benign_fpr": 0.1661631419939577,
+          "lifecycle_recall": 0.9862518089725036,
+          "lidds_exploit_fpr": 0.11845129059117403,
+          "lidds_excess_benign_fpr": 0.2631504338757202,
+          "fleet_siem_excess_benign_fpr": 0.0016175309006470824
+        },
+        {
+          "target_fleet_siem_benign_share": 0.25,
+          "achieved_fleet_siem_benign_share": 0.2499921158030843,
+          "apt_fpr": 0.3593137254901961,
+          "en2025_benign_fpr": 0.2084592145015106,
+          "lifecycle_recall": 0.9884225759768451,
+          "lidds_exploit_fpr": 0.1190008326394671,
+          "lidds_excess_benign_fpr": 0.2662083210984093,
+          "fleet_siem_excess_benign_fpr": 0.0016162728621691264
+        },
+        {
+          "target_fleet_siem_benign_share": 0.4,
+          "achieved_fleet_siem_benign_share": 0.40000504579054924,
+          "apt_fpr": 0.3607843137254902,
+          "en2025_benign_fpr": 0.40483383685800606,
+          "lifecycle_recall": 1.0,
+          "lidds_exploit_fpr": 0.13598667776852622,
+          "lidds_excess_benign_fpr": 0.2939520660989662,
+          "fleet_siem_excess_benign_fpr": 0.0016133236580881058
+        },
+        {
+          "target_fleet_siem_benign_share": 0.5,
+          "achieved_fleet_siem_benign_share": 0.5,
+          "apt_fpr": 0.3656862745098039,
+          "en2025_benign_fpr": 0.43655589123867067,
+          "lifecycle_recall": 1.0,
+          "lidds_exploit_fpr": 0.14456286427976686,
+          "lidds_excess_benign_fpr": 0.29946031328155853,
+          "fleet_siem_excess_benign_fpr": 0.0016131740421380613
+        }
+      ]
+    },
+    "evaluation": {
+      "overall_pooled_test": {
+        "n": 5009,
+        "n_positive": 4048,
+        "n_negative": 961,
+        "confusion_matrix": {
+          "tn": 906,
+          "fp": 55,
+          "fn": 855,
+          "tp": 3193
+        },
+        "precision": 0.9830665024630542,
+        "recall": 0.7887845849802372,
+        "f1": 0.8752741228070176,
+        "false_positive_rate": 0.05723204994797086,
+        "threshold": 0.65
+      },
+      "per_source_test": {
+        "elfen": {
+          "n": 37,
+          "n_positive": 37,
+          "n_negative": 0,
+          "confusion_matrix": {
+            "tn": 0,
+            "fp": 0,
+            "fn": 0,
+            "tp": 37
+          },
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "false_positive_rate": null,
+          "threshold": 0.65
+        },
+        "lifecycle": {
+          "n": 1382,
+          "n_positive": 1382,
+          "n_negative": 0,
+          "confusion_matrix": {
+            "tn": 0,
+            "fp": 0,
+            "fn": 137,
+            "tp": 1245
+          },
+          "precision": 1.0,
+          "recall": 0.9008683068017366,
+          "f1": 0.9478492577084127,
+          "false_positive_rate": null,
+          "threshold": 0.65
+        },
+        "en2025": {
+          "n": 3291,
+          "n_positive": 2629,
+          "n_negative": 662,
+          "confusion_matrix": {
+            "tn": 618,
+            "fp": 44,
+            "fn": 718,
+            "tp": 1911
+          },
+          "precision": 0.9774936061381074,
+          "recall": 0.7268923545074173,
+          "f1": 0.8337696335078534,
+          "false_positive_rate": 0.06646525679758308,
+          "threshold": 0.65
+        },
+        "lidds2019": {
+          "n": 41,
+          "n_positive": 0,
+          "n_negative": 41,
+          "confusion_matrix": {
+            "tn": 35,
+            "fp": 6,
+            "fn": 0,
+            "tp": 0
+          },
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "false_positive_rate": 0.14634146341463414,
+          "threshold": 0.65
+        },
+        "lidds2021": {
+          "n": 7,
+          "n_positive": 0,
+          "n_negative": 7,
+          "confusion_matrix": {
+            "tn": 2,
+            "fp": 5,
+            "fn": 0,
+            "tp": 0
+          },
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "false_positive_rate": 0.7142857142857143,
+          "threshold": 0.65
+        },
+        "fleet_siem_homelab": {
+          "n": 251,
+          "n_positive": 0,
+          "n_negative": 251,
+          "confusion_matrix": {
+            "tn": 251,
+            "fp": 0,
+            "fn": 0,
+            "tp": 0
+          },
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "false_positive_rate": 0.0,
+          "threshold": 0.65
+        }
+      },
+      "linux_apt_2024_validation_fpr": 0.18333333333333332,
+      "linux_apt_2024_validation_n": 2040,
+      "lidds_exploit_validation_fpr": 0.09761865112406327,
+      "lidds_exploit_validation_n": 60050,
+      "lidds_excess_benign_validation_fpr": 0.21169287471775297,
+      "lidds_excess_benign_validation_n": 98761,
+      "fleet_siem_excess_benign_validation_fpr": 0.001617814931734486,
+      "fleet_siem_excess_benign_validation_n": 1434033,
+      "rf_feature_importance": [
+        [
+          "n_events",
+          0.34251716123147036
+        ],
+        [
+          "event_mask",
+          0.3069446569390175
+        ],
+        [
+          "unique_extensions_touched",
+          0.18555192709551985
+        ],
+        [
+          "file_mod_rate",
+          0.05407007287077494
+        ],
+        [
+          "entropy_score",
+          0.0523257253509293
+        ],
+        [
+          "write_read_ratio",
+          0.030394566517770144
+        ],
+        [
+          "encryption_rate",
+          0.0192753770603653
+        ],
+        [
+          "rename_rate",
+          0.008920512934152677
+        ]
+      ],
+      "xgb_feature_importance": [
+        [
+          "event_mask",
+          0.2365080565214157
+        ],
+        [
+          "unique_extensions_touched",
+          0.22588440775871277
+        ],
+        [
+          "n_events",
+          0.15354497730731964
+        ],
+        [
+          "file_mod_rate",
+          0.10919123888015747
+        ],
+        [
+          "entropy_score",
+          0.08620768785476685
+        ],
+        [
+          "write_read_ratio",
+          0.07500126212835312
+        ],
+        [
+          "encryption_rate",
+          0.059788092970848083
+        ],
+        [
+          "rename_rate",
+          0.05387420952320099
+        ]
+      ]
+    }
+  },
+  "hyperparameters": {
+    "rf_params": {
+      "n_estimators": 100,
+      "class_weight": "balanced",
+      "random_state": 42,
+      "n_jobs": -1
+    },
+    "xgb_params": {
+      "n_estimators": 200,
+      "learning_rate": 0.05,
+      "max_depth": 6,
+      "random_state": 42,
+      "n_jobs": -1,
+      "eval_metric": "logloss",
+      "tree_method": "hist",
+      "scale_pos_weight": 0.23733316856154227
+    }
+  },
+  "library_versions": {
+    "scikit_learn": "1.9.1",
+    "xgboost": "3.4.1",
+    "joblib": "1.6.0",
+    "python": "3.14.8"
+  }
+}

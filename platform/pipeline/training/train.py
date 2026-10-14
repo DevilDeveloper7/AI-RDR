@@ -1,13 +1,14 @@
 """Task 3.3 entry point (extended by the LID-DS integration task, then by the
-class-imbalance-fix task): `python -m pipeline.training.train`.
+class-imbalance-fix task, then by the fleet-siem-benign-data Phase 4 task):
+`python -m pipeline.training.train`.
 
 Loads the 3 original training-eligible windowed feature parquets plus the LID-DS
-2019/2021 benign rows, holds out a per-source test split, trains the SDD §6.2.5
-RF/XGBoost ensemble with class-imbalance-aware weighting, evaluates overall and
-per-source, runs the trained ensemble against **two independent** validation-only
-sources as pure false-positive checks — Linux-APT-2024 (Wazuh-alert-driven APT/generic-
-intrusion telemetry) and the LID-DS exploit recordings (real CVE exploits against real
-services) — reported **separately, never averaged**, per
+2019/2021 benign rows plus fleet_siem_homelab's benign rows, holds out a per-source test
+split, trains the SDD §6.2.5 RF/XGBoost ensemble with class-imbalance-aware weighting,
+evaluates overall and per-source, runs the trained ensemble against **two independent**
+validation-only sources as pure false-positive checks — Linux-APT-2024 (Wazuh-alert-driven
+APT/generic-intrusion telemetry) and the LID-DS exploit recordings (real CVE exploits
+against real services) — reported **separately, never averaged**, per
 planning/lid-ds-integration-progress.md's explicit instruction (they are different
 attack categories and a combined number would hide which one the model struggles with).
 
@@ -20,16 +21,30 @@ because LID-DS's 79,198 real benign training windows outnumber the original 3 so
 flip and made Linux-APT-2024's FPR *worse* (98.38% -> 100.00%), not better. The fix
 bounds LID-DS's benign share of the pooled training pool via `dataset.subsample_lidds_benign`
 *before* either weighting mechanism ever sees the row counts, rather than patching either
-mechanism individually. This module now runs a small sweep over candidate target shares
-(`CANDIDATE_LIDDS_BENIGN_SHARES`), prints every one of the 5 tracker-required metrics per
-candidate (Linux-APT-2024 FPR, EN2025 benign FPR, Lifecycle recall, LID-DS exploit FPR,
-LID-DS excess-benign FPR), then does one final full run at `CHOSEN_LIDDS_BENIGN_SHARE`
-(picked after inspecting the sweep — see `models/SUMMARY.md`'s "Class-Imbalance Fix
-Retrain (v3)" section for the full table and justification) that actually saves to the
-registry as a new version.
+mechanism individually. v3 swept `CANDIDATE_LIDDS_BENIGN_SHARES` and picked
+`CHOSEN_LIDDS_BENIGN_SHARE=0.01` (see `models/SUMMARY.md`'s "Class-Imbalance Fix Retrain
+(v3)" section for the full table and justification) — that choice is **not re-litigated
+here**, it's applied as a fixed first step before fleet_siem_homelab ever enters the pool.
 
-Every number this prints is also what `models/SUMMARY.md` is written from — nothing in
-that file is estimated separately from what this script actually measured.
+fleet-siem-benign-data Phase 4 (planning/fleet-siem-benign-data-progress.md — read before
+touching this module): extends the exact same upstream-subsampling methodology to
+`fleet_siem_homelab`, the new Tier-1 benign source added in Phase 3 (1,435,285 real,
+pure-PROCESS_SPAWN windows — ~14.5x LID-DS's own raw 79,198 benign rows, and large enough
+that its raw/unbounded share of the pool would be even more extreme than LID-DS's v2
+regression). `run_one()` now applies `subsample_lidds_benign` at the already-fixed 1% share
+*first*, then `subsample_fleet_siem_benign` at whatever share this run is sweeping, so
+fleet_siem_homelab's share is always computed against the LID-DS-fixed pool, never the raw
+one. This module runs a sweep over candidate fleet_siem_homelab target shares
+(`CANDIDATE_FLEET_SIEM_BENIGN_SHARES`, the same share values v3's own sweep used, for direct
+comparability), prints every one of the 6 tracked metrics per candidate (Linux-APT-2024 FPR,
+EN2025 benign FPR, Lifecycle recall, LID-DS exploit FPR, LID-DS excess-benign FPR,
+fleet-siem-homelab excess-benign FPR), then does one final full run at
+`CHOSEN_FLEET_SIEM_BENIGN_SHARE` (picked after inspecting the sweep — see
+`models/registry/v4/metadata.json` for the full table and justification once saved) that
+actually saves to the registry as a new version.
+
+Every number this prints is also what the saved metadata is written from — nothing is
+estimated separately from what this script actually measured.
 """
 
 from __future__ import annotations
@@ -44,31 +59,38 @@ from pipeline.training.registry import ModelRegistry
 
 WINDOW_SEC = 30  # matches pipeline/features/windowing.py's default, used by all 4 sources
 
-# Candidate target shares of the pooled training set that LID-DS-2019/2021 benign rows
-# are subsampled down to, from v2's raw/unbounded 83.5%. The tracker's own example range
-# (~25%/40%/50%) was tried first and, measured, none of the three came close to fixing
-# anything (see models/SUMMARY.md's "Class-Imbalance Fix Retrain (v3)" section) — all
-# three left Linux-APT-2024 FPR at 99.9-100.0% (no better than v2) and pushed EN2025
-# benign FPR to 18-40% (far worse than v1's 5.74%). That result is what motivated probing
-# much smaller shares too; the full swept range below is what's actually reported.
-CANDIDATE_LIDDS_BENIGN_SHARES = [0.01, 0.02, 0.05, 0.10, 0.15, 0.20, 0.25, 0.40, 0.50]
-
-# Picked after running the sweep above and comparing all 5 metrics against the v1/v2
-# baselines (models/SUMMARY.md's "Class-Imbalance Fix Retrain (v3)" section has the full
-# sweep table, a 5-random-state robustness check at 1%/2%, and the reasoning in full):
-# 1% is the only candidate whose Linux-APT-2024 FPR (91.23% at this random_state) lands
-# meaningfully below v1's 98.38% baseline, while EN2025 benign FPR (5.59%) and Lifecycle
-# recall (89.44%) both land at-or-within-1pp of their v1 baselines too — every candidate
-# from 2% upward is consistently *worse* than v1 on Linux-APT-2024 FPR (98.9-100.0%), and
-# every candidate above ~10% is also clearly worse on EN2025 FPR and Lifecycle recall.
-# The accepted tradeoff: LID-DS's own exploit/excess-benign FPR are both markedly worse
-# than v2's (the model barely trains on LID-DS-shaped data at 1%) — stated explicitly in
-# SUMMARY.md, not hidden. A 5-seed check at 1%/2% found real run-to-run variance (1%'s
-# Linux-APT-2024 FPR ranged 91.2-98.5% across 5 seeds, 3 of 5 below v1's baseline; 2%'s
-# stayed a consistent 98.9-99.2%, always above it) — reported honestly rather than
-# treating the single random_state=42 number as guaranteed, but 1% is still the
-# candidate whose *typical* behavior, not just its best draw, sits at or below v1.
+# v3's already-chosen, fixed LID-DS benign share (see models/SUMMARY.md's
+# "Class-Imbalance Fix Retrain (v3)" section for the full sweep/justification) — applied
+# as a constant first step in every run_one() call below, never re-swept here.
 CHOSEN_LIDDS_BENIGN_SHARE = 0.01
+
+# Candidate target shares of the (LID-DS-fixed) pooled training set that fleet_siem_homelab
+# benign rows are subsampled down to, from its raw/unbounded ~98.4% (1,435,285 rows against
+# a ~23,782-row LID-DS-fixed pool). Deliberately the same share values v3's own
+# CANDIDATE_LIDDS_BENIGN_SHARES used, for direct comparability between the two sweeps.
+CANDIDATE_FLEET_SIEM_BENIGN_SHARES = [0.01, 0.02, 0.05, 0.10, 0.15, 0.20, 0.25, 0.40, 0.50]
+
+# Picked after running the sweep above (9 candidates, LID-DS held fixed at v3's 1%) and a
+# 5-random-state robustness check at 2%/5%/10% (random_state in {1, 7, 42, 123, 999} — same
+# project-standard check v3 ran for its own chosen share):
+#
+#   share  APT FPR (5 seeds)         EN2025 FPR (5 seeds)      Lifecycle recall (5 seeds)
+#   2%     31.4-39.7%                5.44-5.59%                88.9-90.2%
+#   5%     18.3-28.2%                6.34-6.95%                90.1-90.8%
+#   10%    35.9-36.5%                11.3-11.8%                97.5-97.8%
+#
+# 5% is the only share where APT FPR drops dramatically and robustly below both v1's
+# 98.38% and v3's own 91.23% baseline at EVERY seed tested (worst seed 28.24%, best seed
+# 18.33% at random_state=42) — 2% doesn't improve on v3 nearly as much (31-40%, still much
+# better than v3 but clearly worse than 5% at every matching seed) and 10% is both worse on
+# APT FPR than 5% AND regresses EN2025 FPR to roughly double v1/v3's baseline. At 5%,
+# EN2025 FPR stays within ~1.2pp of v1's 5.74%/v3's 5.59% baseline (a real but small,
+# disclosed cost) and Lifecycle recall (90.1-90.8%) actually matches or slightly exceeds
+# v1's 90.3% — clearly better than v3's own 89.44%. This is the first candidate in this
+# project's history (v1/v2/v3/Phase-4-sweep) to improve Linux-APT-2024 FPR by this much
+# while NOT meaningfully regressing EN2025 FPR or Lifecycle recall — see
+# models/registry/v4/metadata.json for the full sweep/seed numbers once saved.
+CHOSEN_FLEET_SIEM_BENIGN_SHARE = 0.05
 
 
 def run_one(
@@ -76,26 +98,51 @@ def run_one(
     train_sources: dict[str, pd.DataFrame],
     validation_df: pd.DataFrame,
     lidds_exploit_validation_df: pd.DataFrame,
-    target_benign_share: float,
+    target_fleet_siem_benign_share: float,
+    lidds_benign_share: float = CHOSEN_LIDDS_BENIGN_SHARE,
 ) -> dict:
-    """Subsamples LID-DS benign rows to `target_benign_share` of the pooled training
-    pool, trains one fresh RF+XGB ensemble on the result, and evaluates it against every
-    metric the class-imbalance-fix tracker requires. Returns a dict carrying both the
-    printable numbers and everything `main()` needs to save the chosen candidate to the
-    registry, so the sweep and the final saved run share one code path end to end."""
-    subsampled_sources, lidds_excess_benign_df = dataset.subsample_lidds_benign(
-        train_sources, target_benign_share
-    )
-    kept_counts = {
-        name: len(subsampled_sources[name])
-        for name in dataset.LIDDS_SOURCES
-        if name in subsampled_sources
+    """Subsamples LID-DS benign rows to the already-fixed `lidds_benign_share` (v3's
+    chosen 1%, not re-swept here), then subsamples fleet_siem_homelab benign rows to
+    `target_fleet_siem_benign_share` of that LID-DS-fixed pool, trains one fresh RF+XGB
+    ensemble on the result, and evaluates it against every metric the class-imbalance-fix
+    /fleet-siem-benign-data trackers require. Returns a dict carrying both the printable
+    numbers and everything `main()` needs to save the chosen candidate to the registry,
+    so the sweep and the final saved run share one code path end to end.
+
+    `fleet_siem_homelab` must be held out of `train_sources` before calling
+    `subsample_lidds_benign` — that function's `non_lidds_total` sums every source in
+    whatever dict it's given, and `dataset.load_all()` always includes
+    fleet_siem_homelab's full, raw 1,435,285-row frame. Feeding that in directly would
+    inflate `non_lidds_total` by ~61x and silently keep ~14,700 LID-DS rows instead of
+    v3's intended 238 (1% of the *original* 3-source pool) — re-breaking v3's own fix
+    exactly the way v2 broke it, just via a different source. fleet_siem_homelab is
+    reintroduced immediately after, for `subsample_fleet_siem_benign` to bound against
+    the now-correctly-LID-DS-fixed pool, matching that function's own docstring."""
+    fleet_siem_raw_df = train_sources.get(dataset.FLEET_SIEM_SOURCE_NAME)
+    non_fleet_sources = {
+        name: df for name, df in train_sources.items() if name != dataset.FLEET_SIEM_SOURCE_NAME
     }
-    excess_counts = {
-        name: len(train_sources[name]) - kept_counts.get(name, 0)
+    lidds_fixed_sources, lidds_excess_benign_df = dataset.subsample_lidds_benign(
+        non_fleet_sources, lidds_benign_share
+    )
+    if fleet_siem_raw_df is not None:
+        lidds_fixed_sources[dataset.FLEET_SIEM_SOURCE_NAME] = fleet_siem_raw_df
+    lidds_kept_counts = {
+        name: len(lidds_fixed_sources[name])
+        for name in dataset.LIDDS_SOURCES
+        if name in lidds_fixed_sources
+    }
+    lidds_excess_counts = {
+        name: len(train_sources[name]) - lidds_kept_counts.get(name, 0)
         for name in dataset.LIDDS_SOURCES
         if name in train_sources
     }
+
+    subsampled_sources, fleet_siem_excess_benign_df = dataset.subsample_fleet_siem_benign(
+        lidds_fixed_sources, target_fleet_siem_benign_share
+    )
+    fleet_siem_kept = len(subsampled_sources.get(dataset.FLEET_SIEM_SOURCE_NAME, []))
+    fleet_siem_excess = len(fleet_siem_excess_benign_df)
 
     train_splits, test_splits = dataset.build_splits(subsampled_sources)
 
@@ -107,14 +154,20 @@ def run_one(
     X_test = dataset.to_feature_matrix(pooled_test)
     y_test = dataset.to_label(pooled_test).to_numpy()
 
-    lidds_rows_total = sum(kept_counts.values())
+    lidds_rows_total = sum(lidds_kept_counts.values())
     pool_rows_total = len(pooled_train) + len(pooled_test)
-    achieved_share = lidds_rows_total / pool_rows_total if pool_rows_total else 0.0
+    lidds_achieved_share = lidds_rows_total / pool_rows_total if pool_rows_total else 0.0
+    fleet_siem_achieved_share = fleet_siem_kept / pool_rows_total if pool_rows_total else 0.0
 
     print(
-        f"[train] [{label}] LID-DS benign target share={target_benign_share:.0%} "
-        f"achieved={achieved_share:.1%} (kept {kept_counts}, excluded as excess "
-        f"{excess_counts})"
+        f"[train] [{label}] LID-DS benign target share={lidds_benign_share:.0%} "
+        f"achieved={lidds_achieved_share:.1%} (kept {lidds_kept_counts}, excluded as "
+        f"excess {lidds_excess_counts})"
+    )
+    print(
+        f"[train] [{label}] fleet_siem_homelab benign target "
+        f"share={target_fleet_siem_benign_share:.0%} achieved={fleet_siem_achieved_share:.1%} "
+        f"(kept {fleet_siem_kept}, excluded as excess {fleet_siem_excess})"
     )
     print(
         f"[train] [{label}] pooled training set: {len(y_train)} rows, "
@@ -191,16 +244,43 @@ def run_one(
     else:
         print(f"[train] [{label}] LID-DS excess-benign evaluation: 0 windows excluded, skipped")
 
+    # --- fleet-siem-homelab excess-benign evaluation: the rows subsample_fleet_siem_benign()
+    # excluded from training so fleet_siem_homelab's share stays bounded. Real, unmodified,
+    # label=benign rows that never entered training or the per-source test split — reported
+    # here, mirroring LID-DS's own excess-benign slice, rather than silently discarded. ---
+    fleet_siem_excess_benign_fpr = None
+    fleet_siem_excess_benign_n = len(fleet_siem_excess_benign_df)
+    if fleet_siem_excess_benign_n:
+        X_fleet_excess = dataset.to_feature_matrix(fleet_siem_excess_benign_df)
+        y_fleet_excess = dataset.to_label(fleet_siem_excess_benign_df).to_numpy()
+        fleet_excess_score = model.ensemble_proba(rf, xgb, X_fleet_excess)
+        fleet_excess_eval = model.evaluate(y_fleet_excess, fleet_excess_score)
+        fleet_siem_excess_benign_fpr = fleet_excess_eval["false_positive_rate"]
+        print(
+            f"[train] [{label}] fleet-siem-homelab excess-benign evaluation "
+            f"({fleet_siem_excess_benign_n} windows, excluded from training by subsampling, "
+            f"never trained on): false-positive rate = {fleet_siem_excess_benign_fpr:.4f}"
+        )
+    else:
+        print(
+            f"[train] [{label}] fleet-siem-homelab excess-benign evaluation: 0 windows "
+            "excluded, skipped"
+        )
+
     # --- feature importance ---
     rf_importance = model.feature_importance(rf, dataset.FEATURE_COLUMNS)
     xgb_importance = model.xgb_feature_importance(xgb, dataset.FEATURE_COLUMNS)
 
     return {
         "label": label,
-        "target_benign_share": target_benign_share,
-        "achieved_benign_share": achieved_share,
-        "kept_counts": kept_counts,
-        "excess_counts": excess_counts,
+        "lidds_benign_share": lidds_benign_share,
+        "lidds_achieved_benign_share": lidds_achieved_share,
+        "lidds_kept_counts": lidds_kept_counts,
+        "lidds_excess_counts": lidds_excess_counts,
+        "target_fleet_siem_benign_share": target_fleet_siem_benign_share,
+        "fleet_siem_achieved_benign_share": fleet_siem_achieved_share,
+        "fleet_siem_kept": fleet_siem_kept,
+        "fleet_siem_excess": fleet_siem_excess,
         "rf": rf,
         "xgb": xgb,
         "scale_pos_weight": scale_pos_weight,
@@ -214,6 +294,8 @@ def run_one(
         "lidds_exploit_n": len(lidds_exploit_validation_df),
         "lidds_excess_benign_fpr": lidds_excess_benign_fpr,
         "lidds_excess_benign_n": lidds_excess_benign_n,
+        "fleet_siem_excess_benign_fpr": fleet_siem_excess_benign_fpr,
+        "fleet_siem_excess_benign_n": fleet_siem_excess_benign_n,
         "rf_importance": rf_importance,
         "xgb_importance": xgb_importance,
     }
@@ -224,17 +306,19 @@ def _fmt(x) -> str:
 
 
 def print_sweep_summary(results: list[dict]) -> None:
-    print("[train] === class-imbalance-fix sweep summary ===")
+    print("[train] === fleet-siem-benign-data Phase 4 sweep summary (LID-DS fixed at 1%) ===")
     print(
         f"{'target':>8} {'achieved':>9} {'APT FPR':>9} {'EN2025 FPR':>11} "
-        f"{'Lifecycle recall':>17} {'LIDDS exploit FPR':>18} {'LIDDS excess FPR':>17}"
+        f"{'Lifecycle recall':>17} {'LIDDS exploit FPR':>18} {'LIDDS excess FPR':>17} "
+        f"{'fleet excess FPR':>17}"
     )
     for r in results:
         print(
-            f"{r['target_benign_share']:>8.0%} {r['achieved_benign_share']:>9.1%} "
+            f"{r['target_fleet_siem_benign_share']:>8.0%} {r['fleet_siem_achieved_benign_share']:>9.1%} "
             f"{_fmt(r['apt_fpr']):>9} {_fmt(r['per_source_eval']['en2025']['false_positive_rate']):>11} "
             f"{_fmt(r['per_source_eval']['lifecycle']['recall']):>17} "
-            f"{_fmt(r['lidds_exploit_fpr']):>18} {_fmt(r['lidds_excess_benign_fpr']):>17}"
+            f"{_fmt(r['lidds_exploit_fpr']):>18} {_fmt(r['lidds_excess_benign_fpr']):>17} "
+            f"{_fmt(r['fleet_siem_excess_benign_fpr']):>17}"
         )
 
 
@@ -243,21 +327,30 @@ def main() -> None:
 
     train_sources, validation_df, lidds_exploit_validation_df, dataset_metadata = dataset.load_all()
 
-    print(f"[train] === class-imbalance-fix sweep: {len(CANDIDATE_LIDDS_BENIGN_SHARES)} candidates ===")
+    print(
+        f"[train] === fleet-siem-benign-data Phase 4 sweep: "
+        f"{len(CANDIDATE_FLEET_SIEM_BENIGN_SHARES)} candidates, LID-DS fixed at "
+        f"{CHOSEN_LIDDS_BENIGN_SHARE:.0%} ==="
+    )
     sweep_results = []
-    for share in CANDIDATE_LIDDS_BENIGN_SHARES:
+    for share in CANDIDATE_FLEET_SIEM_BENIGN_SHARES:
         result = run_one(
-            f"sweep target={share:.0%}", train_sources, validation_df, lidds_exploit_validation_df, share
+            f"sweep fleet target={share:.0%}", train_sources, validation_df, lidds_exploit_validation_df, share
         )
         sweep_results.append(result)
     print_sweep_summary(sweep_results)
 
     print(
-        f"[train] === final full run at chosen ratio {CHOSEN_LIDDS_BENIGN_SHARE:.0%} "
+        f"[train] === final full run at chosen fleet_siem_homelab ratio "
+        f"{CHOSEN_FLEET_SIEM_BENIGN_SHARE:.0%} (LID-DS fixed at {CHOSEN_LIDDS_BENIGN_SHARE:.0%}) "
         "-- this one is saved to the registry ==="
     )
     final = run_one(
-        "final (saved)", train_sources, validation_df, lidds_exploit_validation_df, CHOSEN_LIDDS_BENIGN_SHARE
+        "final (saved)",
+        train_sources,
+        validation_df,
+        lidds_exploit_validation_df,
+        CHOSEN_FLEET_SIEM_BENIGN_SHARE,
     )
 
     # --- registry ---
@@ -287,21 +380,36 @@ def main() -> None:
         "method": "subsample_lidds_benign: bound LID-DS-2019/2021 benign rows' share of "
         "the pooled training pool via random (fixed random_state), proportional-across-"
         "sources subsampling, upstream of both compute_scale_pos_weight and RF's "
-        "class_weight=balanced; excluded rows kept as a reported evaluation slice, not discarded",
-        "candidate_shares_swept": CANDIDATE_LIDDS_BENIGN_SHARES,
+        "class_weight=balanced; excluded rows kept as a reported evaluation slice, not "
+        "discarded. Fixed at v3's already-chosen share for this (v4) run, not re-swept "
+        "— see models/registry/v3/metadata.json for that sweep.",
         "chosen_share": CHOSEN_LIDDS_BENIGN_SHARE,
-        "achieved_share": final["achieved_benign_share"],
-        "lidds_kept_counts": final["kept_counts"],
-        "lidds_excess_counts": final["excess_counts"],
+        "achieved_share": final["lidds_achieved_benign_share"],
+        "lidds_kept_counts": final["lidds_kept_counts"],
+        "lidds_excess_counts": final["lidds_excess_counts"],
+    }
+    dataset_metadata["fleet_siem_benign_fix"] = {
+        "tracker": "planning/fleet-siem-benign-data-progress.md",
+        "method": "subsample_fleet_siem_benign: bound fleet_siem_homelab benign rows' "
+        "share of the LID-DS-fixed pooled training pool via random (fixed random_state) "
+        "subsampling, upstream of both compute_scale_pos_weight and RF's "
+        "class_weight=balanced, applied after subsample_lidds_benign; excluded rows kept "
+        "as a reported evaluation slice, not discarded",
+        "candidate_shares_swept": CANDIDATE_FLEET_SIEM_BENIGN_SHARES,
+        "chosen_share": CHOSEN_FLEET_SIEM_BENIGN_SHARE,
+        "achieved_share": final["fleet_siem_achieved_benign_share"],
+        "fleet_siem_kept": final["fleet_siem_kept"],
+        "fleet_siem_excess": final["fleet_siem_excess"],
         "sweep_summary": [
             {
-                "target_benign_share": r["target_benign_share"],
-                "achieved_benign_share": r["achieved_benign_share"],
+                "target_fleet_siem_benign_share": r["target_fleet_siem_benign_share"],
+                "achieved_fleet_siem_benign_share": r["fleet_siem_achieved_benign_share"],
                 "apt_fpr": r["apt_fpr"],
                 "en2025_benign_fpr": r["per_source_eval"]["en2025"]["false_positive_rate"],
                 "lifecycle_recall": r["per_source_eval"]["lifecycle"]["recall"],
                 "lidds_exploit_fpr": r["lidds_exploit_fpr"],
                 "lidds_excess_benign_fpr": r["lidds_excess_benign_fpr"],
+                "fleet_siem_excess_benign_fpr": r["fleet_siem_excess_benign_fpr"],
             }
             for r in sweep_results
         ],
@@ -315,6 +423,8 @@ def main() -> None:
         "lidds_exploit_validation_n": final["lidds_exploit_n"],
         "lidds_excess_benign_validation_fpr": final["lidds_excess_benign_fpr"],
         "lidds_excess_benign_validation_n": final["lidds_excess_benign_n"],
+        "fleet_siem_excess_benign_validation_fpr": final["fleet_siem_excess_benign_fpr"],
+        "fleet_siem_excess_benign_validation_n": final["fleet_siem_excess_benign_n"],
         "rf_feature_importance": final["rf_importance"],
         "xgb_feature_importance": final["xgb_importance"],
     }

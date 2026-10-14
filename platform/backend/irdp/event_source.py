@@ -27,6 +27,31 @@ from typing import List, Optional
 # REQ-1.1's bypass-everything-else path.
 HONEY_FILE_RULE_IDS = frozenset({"100100", "100103"})
 
+# Real bug found and fixed live on airdr-detect (2026-10-15, during PathPredict's
+# live validation - pathpredict-deployment-spec.md Part 2): Wazuh's auditd decoder
+# exposes `data.audit.syscall` as the RAW NUMERIC syscall ID (e.g. "82"), not a
+# resolved name like "rename" - confirmed directly against a real alert's full_log
+# ("syscall=82" on arch=c000003e, i.e. x86_64). The classification logic below was
+# written assuming a resolved name, so every real live event's syscall_name was a
+# bare digit string that could never match "write"/"rename"/"unlink"/"delete" as a
+# substring - every single honeyfile-watched event silently fell through to the
+# broad "read" fallback below regardless of its real operation, which meant
+# file_mod_rate/encryption_rate were structurally stuck at 0 for ALL real live
+# traffic, not just PathPredict's own test. Only the handful of operations this
+# project's own auditd rules/mock harness actually exercise are mapped - not a
+# general-purpose syscall table.
+_X86_64_SYSCALL_NUM_TO_NAME = {
+    "0": "read",
+    "17": "pread64",
+    "1": "write",
+    "18": "pwrite64",
+    "82": "rename",
+    "264": "renameat",
+    "316": "renameat2",
+    "87": "unlink",
+    "263": "unlinkat",
+}
+
 
 @dataclass(frozen=True)
 class RawEvent:
@@ -187,7 +212,13 @@ class RealWazuhEventSource(WazuhEventSource):
         mitre_technique = mitre_ids[0] if mitre_ids else None
 
         auditd_syscall = None
-        syscall_name = (audit.get("syscall") or "").lower()
+        raw_syscall = (audit.get("syscall") or "").lower()
+        # Resolve a raw numeric syscall ID to its name first (see
+        # _X86_64_SYSCALL_NUM_TO_NAME's own comment) - falls back to using
+        # raw_syscall as-is for any value that isn't a bare digit string, so
+        # this still works unchanged if some other source ever provides an
+        # already-resolved name directly.
+        syscall_name = _X86_64_SYSCALL_NUM_TO_NAME.get(raw_syscall, raw_syscall)
         if "read" in syscall_name or audit.get("key") == "airdr_honeyfile_access" and not audit.get("file", {}).get("name", "").endswith("~"):
             auditd_syscall = "read"
         if any(w in syscall_name for w in ("write", "pwrite")):

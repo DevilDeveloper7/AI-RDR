@@ -56,6 +56,18 @@ LIDDS_SOURCES = {
 }
 LIDDS_VALIDATION_SOURCE_NAME = "lidds_exploit"
 
+# fleet_siem_homelab (task fleet-siem-benign-data Phase 4) — a simple, pure source like
+# the original 3 (100% training_eligible=True, 100% label=benign, no mixed validation
+# split needed, unlike LID-DS). Loaded separately from TRAIN_SOURCES/the 23,544-row
+# assertion below, same treatment LID-DS gets, because it's subsampled the same way
+# (planning/fleet-siem-benign-data-progress.md Phase 4): its raw, unbounded size
+# (1,435,285 windows) would swing the pooled training set's class ratio even further
+# than LID-DS's 79,198 rows did for v2 — subsample_fleet_siem_benign() bounds it the
+# same way subsample_lidds_benign() already bounds LID-DS, upstream of both
+# compute_scale_pos_weight and RF's class_weight="balanced".
+FLEET_SIEM_SOURCE_NAME = "fleet_siem_homelab"
+FLEET_SIEM_SOURCE_PATH = DATA_DIR / "fleet_siem_homelab_features.parquet"
+
 # Validation-only — training_eligible=false in the file itself; never enters the split.
 VALIDATION_SOURCE_NAME = "linux_apt_2024"
 VALIDATION_SOURCE_PATH = DATA_DIR / "linux_apt_2024_features.parquet"
@@ -169,6 +181,17 @@ def load_all() -> tuple[dict[str, pd.DataFrame], pd.DataFrame, pd.DataFrame, dic
         "rows": int(len(lidds_exploit_validation_df)),
         "role": "validation_only",
         "note": "concatenation of lidds2019+lidds2021 training_eligible=false rows",
+    }
+
+    fleet_siem_df = load_source(FLEET_SIEM_SOURCE_NAME, FLEET_SIEM_SOURCE_PATH)
+    assert (fleet_siem_df["label"] == "benign").all(), (
+        "fleet_siem_homelab: expected every row to be label=benign"
+    )
+    train_dfs[FLEET_SIEM_SOURCE_NAME] = fleet_siem_df
+    metadata["sources"][FLEET_SIEM_SOURCE_NAME] = {
+        "path": str(FLEET_SIEM_SOURCE_PATH.relative_to(FLEET_SIEM_SOURCE_PATH.parents[2])),
+        "rows": int(len(fleet_siem_df)),
+        "sha256_16": _sha256(FLEET_SIEM_SOURCE_PATH),
     }
 
     validation_df = load_source(VALIDATION_SOURCE_NAME, VALIDATION_SOURCE_PATH)
@@ -334,5 +357,71 @@ def subsample_lidds_benign(
     assert (excess_df.empty) or (excess_df["label"] == "benign").all(), (
         "LID-DS excess frame must be entirely label=benign — every row here came from "
         "load_lidds_source()'s training_eligible=True half"
+    )
+    return new_sources, excess_df
+
+
+def subsample_fleet_siem_benign(
+    train_sources: dict[str, pd.DataFrame],
+    target_benign_share: float,
+    random_state: int = RANDOM_STATE,
+) -> tuple[dict[str, pd.DataFrame], pd.DataFrame]:
+    """Same mechanism as `subsample_lidds_benign` (read that function's docstring for
+    the full reasoning — not re-derived here), simplified for a single source:
+    `fleet_siem_homelab` has no 2019/2021-style proportional split to do, just one
+    1,435,285-row frame to bound.
+
+    Call this AFTER `subsample_lidds_benign` has already fixed LID-DS's share (task
+    fleet-siem-benign-data Phase 4 extends the class-imbalance-fix methodology, it
+    doesn't re-litigate LID-DS's already-chosen 1% share) — `train_sources` passed in
+    here should already have LID-DS's kept counts baked in, so `target_benign_share`
+    is computed against the LID-DS-fixed pool, not the original raw pool.
+
+    `target_benign_share` is fleet_siem_homelab's target share of the full pooled
+    training set (every other source already in `train_sources`, including LID-DS at
+    its already-fixed share, plus whatever of fleet_siem_homelab survives
+    subsampling):
+
+        k / (non_fleet_total + k) = target_benign_share
+        k = target_benign_share * non_fleet_total / (1 - target_benign_share)
+
+    Real rows only, no replacement, no synthesis — same
+    `np.random.RandomState(random_state).permutation` approach, same reasoning
+    (model.py's module docstring). Excluded rows are returned as a second "excess"
+    frame (all real, all label=benign), never discarded, for a reported
+    "fleet-siem-homelab excess benign" evaluation slice mirroring LID-DS's own.
+
+    Returns (new_train_sources dict with fleet_siem_homelab replaced by its
+    subsampled frame, excess_benign_df).
+    """
+    assert 0.0 < target_benign_share < 1.0, (
+        f"target_benign_share must be in (0, 1), got {target_benign_share}"
+    )
+    if FLEET_SIEM_SOURCE_NAME not in train_sources:
+        return dict(train_sources), pd.DataFrame()
+
+    fleet_df = train_sources[FLEET_SIEM_SOURCE_NAME]
+    fleet_total = len(fleet_df)
+    non_fleet_total = sum(
+        len(df) for name, df in train_sources.items() if name != FLEET_SIEM_SOURCE_NAME
+    )
+    if fleet_total == 0 or non_fleet_total == 0:
+        return dict(train_sources), pd.DataFrame()
+
+    target_fleet_total = int(round(target_benign_share * non_fleet_total / (1 - target_benign_share)))
+    # Never upsample — if the requested share is already at or above the raw share,
+    # keep everything and report an empty excess frame rather than fabricating rows.
+    target_fleet_total = min(target_fleet_total, fleet_total)
+
+    rng = np.random.RandomState(random_state)
+    idx = rng.permutation(fleet_total)
+    keep_idx, excess_idx = idx[:target_fleet_total], idx[target_fleet_total:]
+
+    new_sources = dict(train_sources)
+    new_sources[FLEET_SIEM_SOURCE_NAME] = fleet_df.iloc[keep_idx].reset_index(drop=True)
+    excess_df = fleet_df.iloc[excess_idx].reset_index(drop=True)
+
+    assert excess_df.empty or (excess_df["label"] == "benign").all(), (
+        "fleet-siem-homelab excess frame must be entirely label=benign"
     )
     return new_sources, excess_df
