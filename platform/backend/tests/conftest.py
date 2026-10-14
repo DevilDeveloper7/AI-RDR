@@ -1,7 +1,22 @@
 import pytest
 
+from backend import aicm
 from backend.arm import ARM
 from backend.tests.fakes import FakeHostController
+
+
+@pytest.fixture(autouse=True)
+def _reset_aicm_default_store():
+    """AICM (task 4.6) keeps a process-wide default `CaseStore` so
+    `backend.actions.notify_and_open_case()` and `backend.arm.ARM._execute()`
+    share state without needing to be threaded through
+    `backend.playbooks`'s step definitions (see backend/aicm.py's module
+    docstring). That default is reset to a fresh `InMemoryCaseStore` before
+    every test - including every pre-existing ARM/playbook/app test, not
+    just backend/tests/test_aicm.py's own - so no test's cases leak into
+    another's correlation window."""
+    aicm.set_default_store(aicm.InMemoryCaseStore())
+    yield
 
 
 @pytest.fixture

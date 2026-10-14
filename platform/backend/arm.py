@@ -43,7 +43,7 @@ from typing import Any, Dict, List, Optional
 import requests
 import yaml
 
-from . import actions, playbooks
+from . import actions, aicm, playbooks
 from .host_controller import HostController
 
 DEFAULT_ALLOW_LIST_PATH = Path(__file__).resolve().parent / "critical_assets.yml"
@@ -396,6 +396,29 @@ class ARM:
         record["executed_at"] = actions.now_iso()
         self.store.put(record)
         self.audit.write({"event": "playbook_executed", "action_id": record["action_id"], "results": results})
+        self._update_case(results)
+
+    def _update_case(self, results: List[Dict[str, Any]]) -> None:
+        """The shared post-execution AICM hook (task 4.6; SDD pseudocode's
+        trailing `AICM.update_case(case, actions_taken)` line) - called once,
+        from `_execute()` alone, so both the auto-execute path
+        (`handle_trigger()` -> `_execute()`) and the approval path
+        (`approve()` -> `_execute()`) go through this exact same call, never
+        duplicated logic. `case_id` comes from whichever step's result was
+        `notify_and_open_case`'s own result dict - every one of PB-01
+        through PB-04 includes that step (Table 6.4.1c; confirmed directly
+        against backend/playbooks.py's 4 `_pbXX_steps()` functions), so this
+        is always present for a real playbook run. A result list that
+        somehow lacks it (future playbook, hand-built test trigger with no
+        notify step) is a no-op here, not an error - this hook is additive,
+        never load-bearing for ARM's own orchestration."""
+        case_id = next(
+            (r["detail"]["case_id"] for r in results if r.get("action") == "notify_and_open_case"),
+            None,
+        )
+        if case_id is None:
+            return
+        aicm.update_case(case_id, results)
 
     def approve(self, action_id: str) -> Dict[str, Any]:
         record = self.store.get(action_id)

@@ -11,7 +11,7 @@ the time-sensitive case").
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from ..host_controller import HostController
 from ..pathpredict import (
@@ -40,6 +40,18 @@ from .normalize import (
 )
 from .writer import EventWriter
 
+if TYPE_CHECKING:
+    # Type-checking-only import - see this function's own docstring (task
+    # m2-integration) for why `M2Client` is NOT imported at module level
+    # here: `backend.m2_client` imports `RawEvent` from
+    # `backend.irdp.event_source`, which is exactly the same import-order
+    # shape that made `score_events` need a lazy, function-body import below
+    # (see that import's own comment) - avoided here entirely since this
+    # module only ever calls `m2_client.score(...)` duck-typed, never
+    # constructs or isinstance-checks an `M2Client`, so no runtime import is
+    # needed at all.
+    from ..m2_client import M2Client
+
 DEFAULT_CHECKPOINT_KEY = "irdp"
 
 
@@ -54,6 +66,7 @@ def run_once(
     pathpredict_writer: Optional[PathPredictWriter] = None,
     incident_tracker_store: Optional[IncidentTrackerStore] = None,
     host_controller: Optional[HostController] = None,
+    m2_client: Optional["M2Client"] = None,
 ) -> Dict[str, Any]:
     """One poll-normalize-write-advance pass.
 
@@ -105,6 +118,23 @@ def run_once(
     spec itself calls for on the empty-touched case, applied here too,
     disclosed as this task's own addition, not spec-literal).
 
+    `m2_client` (task m2-integration; planning/m2-integration-spec.md
+    Part 1) is optional and a complete no-op when omitted (every existing
+    caller/test before this task), matching every other optional param's
+    convention above. When provided, for each entity's ML detection this
+    poll (same `by_host_process` grouping used for Risk Fusion/PathPredict
+    above), calls `m2_client.score(group, run_id=incident_key(...))` and, if
+    it returns a result (not `None`), attaches it under a denormalized `m2`
+    field on that SAME `ai-rdr-ml-detections-*` document before it is
+    written - never a new index/write path. **`fuse()` below is never
+    touched by this task and never reads the `m2` field** - this is the
+    load-bearing safety boundary of this whole feature (M2 is a second,
+    parallel, display-only ML opinion per the spec's own integration
+    decision, never a `risk_tier`/ARM-trigger input) - see the wiring site's
+    own comment for the explicit statement of this, matching how
+    PathPredict's own wiring comment explicitly says "never calls
+    backup_file()".
+
     Returns a small summary dict, useful for tests and for whatever caller
     eventually wraps this in a timer/loop.
     """
@@ -130,6 +160,7 @@ def run_once(
             "ml_detections_written": 0,
             "triggers_sent": 0,
             "pathpredict_predictions_written": 0,
+            "m2_scores_attached": 0,
             "checkpoint": since,
         }
 
@@ -159,9 +190,54 @@ def run_once(
         )
         normalized_events_written += 1
 
+    # Same (host_id, process_id) grouping score_events()/windowing.py uses
+    # internally (pipeline.py's own step-4 docstring above) - NOT the
+    # correlation_id buckets built for the ML event_mask above, which group
+    # by (host_id, time window) instead. Rebuilt here rather than threaded
+    # out of score_events() because this grouping is needed only for the
+    # Honey-File flag / indicator extraction below and (task m2-integration)
+    # M2 scoring, not for anything score_events() itself returns. Built
+    # unconditionally (moved out of the `trigger_sender is not None` gate
+    # below, task m2-integration) since M2 scoring must run independently of
+    # whether a trigger_sender is wired in at all.
+    by_host_process: Dict[Tuple[str, Optional[int]], List[RawEvent]] = defaultdict(list)
+    for raw in raw_events:
+        by_host_process[(raw.host_id, raw.process_id)].append(raw)
+
     ml_detections_written = 0
+    m2_scores_attached = 0
     detections: List[Dict[str, Any]] = []
     for detection in score_events(raw_events):
+        # Task m2-integration (planning/m2-integration-spec.md Part 1): a
+        # second, parallel, display-only ML opinion, attached to THIS SAME
+        # ai-rdr-ml-detections-* document before it is written - denormalized
+        # onto the detection record, never a new index (matches Risk Fusion's
+        # own dashboard_signals convention of grouping multiple signal
+        # strengths together). **fuse() below is never touched and never
+        # reads this `m2` field** - this is the load-bearing safety boundary
+        # of this whole task (see backend/m2_client.py's module docstring),
+        # the exact equivalent of PathPredict's own wiring comment stating
+        # "never calls backup_file()". Complete no-op when m2_client is
+        # omitted (every existing caller/test before this task).
+        if m2_client is not None:
+            group = by_host_process.get((detection.get("host_id"), detection.get("process_id")), [])
+            run_id = incident_key(detection.get("host_id"), detection.get("process_id"))
+            m2_result = m2_client.score(group, run_id=run_id)
+            if m2_result is not None:
+                detection["m2"] = {
+                    "prediction": m2_result.prediction,
+                    "ransomware_probability": m2_result.ransomware_probability,
+                    "threshold": m2_result.threshold,
+                    "alert": m2_result.alert,
+                    "model_name": m2_result.model_name,
+                    "feature_version": m2_result.feature_version,
+                    "explanation": m2_result.explanation,
+                }
+                m2_scores_attached += 1
+            # m2_result is None -> "m2" key simply omitted from this
+            # document, never written as null/empty - a dashboard or query
+            # can distinguish "M2 had no opinion" from "M2 said 0%" this way.
+
         writer.write_ml_detection(detection)
         detections.append(detection)
         ml_detections_written += 1
@@ -170,17 +246,6 @@ def run_once(
     pathpredict_predictions_written = 0
     if trigger_sender is not None:
         client = threat_intel_client or NullThreatIntelClient()
-
-        # Same (host_id, process_id) grouping score_events()/windowing.py
-        # uses internally (pipeline.py's own step-4 docstring above) - NOT
-        # the correlation_id buckets built for the ML event_mask above,
-        # which group by (host_id, time window) instead. Rebuilt here
-        # rather than threaded out of score_events() because this grouping
-        # is needed only for the Honey-File flag / indicator extraction
-        # below, not for anything score_events() itself returns.
-        by_host_process: Dict[Tuple[str, Optional[int]], List[RawEvent]] = defaultdict(list)
-        for raw in raw_events:
-            by_host_process[(raw.host_id, raw.process_id)].append(raw)
 
         for detection in detections:
             group = by_host_process.get((detection.get("host_id"), detection.get("process_id")), [])
@@ -262,5 +327,6 @@ def run_once(
         "ml_detections_written": ml_detections_written,
         "triggers_sent": triggers_sent,
         "pathpredict_predictions_written": pathpredict_predictions_written,
+        "m2_scores_attached": m2_scores_attached,
         "checkpoint": new_checkpoint,
     }

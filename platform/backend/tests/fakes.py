@@ -20,15 +20,23 @@ FakeThreatIntelClient returns a pre-seeded `ThreatIntelResult` (default:
 no match) and records every `indicators` dict it was asked to look up;
 FakeTriggerSender just records every `fuse()`-result dict it was asked to
 send, like FakeHostController's "just record the call" pattern.
+
+FakeM2Client - the same pattern for M2 (backend/m2_client.py; task
+m2-integration): returns a pre-seeded `M2Result` (default: a benign,
+no-alert result) on every call, and records every `(events, run_id)` call
+so tests can assert on exactly what a caller submitted - matching
+FakeThreatIntelClient's own convention, including living here rather than
+alongside `M2Client`/`RealM2Client` in `backend/m2_client.py` itself.
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from backend.host_controller import HostController
 from backend.irdp.event_source import RawEvent, WazuhEventSource
 from backend.irdp.writer import EventWriter
+from backend.m2_client import M2Client, M2Result
 from backend.risk_fusion import ThreatIntelClient, ThreatIntelResult, TriggerSender
 
 
@@ -181,3 +189,27 @@ class FakeTriggerSender(TriggerSender):
     def send(self, fused: Dict[str, Any]) -> Dict[str, Any]:
         self.sent.append(fused)
         return {"status": "fake_sent", "risk_tier": fused["risk_tier"]}
+
+
+class FakeM2Client(M2Client):
+    """In-memory `M2Client` for tests (task m2-integration). Returns
+    whatever `M2Result` it was seeded with (default: a benign, no-alert
+    result) on every call, and records each `(events, run_id)` call so
+    tests can assert on exactly what a caller submitted - matches
+    `FakeThreatIntelClient`'s own convention."""
+
+    def __init__(self, result: Optional[M2Result] = None) -> None:
+        self.result = result if result is not None else M2Result(
+            prediction="benign",
+            ransomware_probability=0.0,
+            threshold=0.5,
+            alert=False,
+            model_name="fake",
+            feature_version="fake-1.0",
+            explanation=[],
+        )
+        self.calls: List[Tuple[List[RawEvent], str]] = []
+
+    def score(self, events: Sequence[RawEvent], run_id: str) -> Optional[M2Result]:
+        self.calls.append((list(events), run_id))
+        return self.result

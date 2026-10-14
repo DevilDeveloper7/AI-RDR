@@ -25,10 +25,12 @@ import pytest
 from backend.irdp.checkpoint import InMemoryCheckpointStore
 from backend.irdp.event_source import RawEvent
 from backend.irdp.pipeline import run_once
+from backend.m2_client import M2Client, M2Result
 from backend.risk_fusion import ThreatIntelResult
 from backend.tests.fakes import (
     FakeEventSource,
     FakeEventWriter,
+    FakeM2Client,
     FakeThreatIntelClient,
     FakeTriggerSender,
 )
@@ -479,6 +481,145 @@ def test_run_once_pathpredict_wiring_multi_poll_continuity_and_never_backs_up(wr
     # code path.
     backup_calls = [name for name, _ in controller.calls if name == "backup_file"]
     assert backup_calls == []
+
+
+# ---------------------------------------------------------------------------
+# Task m2-integration (planning/m2-integration-spec.md Part 1): wiring
+# M2Client into run_once() via the new m2_client optional param.
+# ---------------------------------------------------------------------------
+
+
+class _NoneM2Client(M2Client):
+    """A real (not a bad-faith) `M2Client` implementation that always
+    returns `None` - used to prove run_once() cleanly omits the `m2` field
+    (never writes it as null/empty) when no opinion is available, the same
+    way a real `RealM2Client` genuinely will until a trained model exists."""
+
+    def score(self, events, run_id):
+        return None
+
+
+def test_run_once_backward_compat_m2_client_omitted(writer, checkpoint_store):
+    """m2_client omitted (every test above) -> identical behavior to before
+    this task: no "m2" field on any written detection, m2_scores_attached
+    present and 0, no exception."""
+    source = FakeEventSource([HONEY_EVENT, ORDINARY_EVENT, FS_EVENT])
+    result = run_once(source, checkpoint_store, writer)
+
+    assert result["m2_scores_attached"] == 0
+    assert len(writer.ml_detections) == 2
+    assert all("m2" not in d for d in writer.ml_detections)
+
+
+def test_run_once_attaches_m2_field_to_the_written_detection(writer, checkpoint_store):
+    """When m2_client is provided and returns a result, that result must be
+    attached under the `m2` key on the SAME ai-rdr-ml-detections-* document
+    run_once() writes - field-for-field, not re-derived."""
+    seeded = M2Result(
+        prediction="ransomware",
+        ransomware_probability=0.88,
+        threshold=0.13,
+        alert=True,
+        model_name="random_forest",
+        feature_version="1.0",
+        explanation=[{"feature": "write_ratio", "value": 0.4, "shap_value": 0.1, "direction": "toward_ransomware"}],
+    )
+    m2_client = FakeM2Client(seeded)
+    source = FakeEventSource([HONEY_EVENT, ORDINARY_EVENT, FS_EVENT])
+
+    result = run_once(source, checkpoint_store, writer, m2_client=m2_client)
+
+    assert result["m2_scores_attached"] == 2
+    assert len(writer.ml_detections) == 2
+    for doc in writer.ml_detections:
+        assert doc["m2"] == {
+            "prediction": "ransomware",
+            "ransomware_probability": 0.88,
+            "threshold": 0.13,
+            "alert": True,
+            "model_name": "random_forest",
+            "feature_version": "1.0",
+            "explanation": seeded.explanation,
+        }
+
+    # m2_client.score() was called once per (host_id, process_id) detection
+    # group, with the real incident_key()-shaped run_id.
+    run_ids = sorted(call_run_id for _, call_run_id in m2_client.calls)
+    assert run_ids == ["airdr-target:4321", "airdr-target:None"]
+
+
+def test_run_once_omits_m2_field_cleanly_when_client_returns_none(writer, checkpoint_store):
+    """A genuinely wired m2_client that returns None (M2's real, currently-
+    expected "no model loaded" state) must leave every written detection
+    exactly as it would be with no m2_client at all - never a null/empty
+    "m2" key."""
+    source = FakeEventSource([HONEY_EVENT, ORDINARY_EVENT, FS_EVENT])
+    result = run_once(source, checkpoint_store, writer, m2_client=_NoneM2Client())
+
+    assert result["m2_scores_attached"] == 0
+    assert len(writer.ml_detections) == 2
+    assert all("m2" not in d for d in writer.ml_detections)
+
+
+def test_run_once_fuse_output_unaffected_by_m2_wiring():
+    """The integration-level version of the spec's most important guarantee:
+    running the exact same batch of RawEvents through run_once() twice -
+    once with no m2_client, once with an m2_client seeded to return a
+    high-confidence ransomware alert - must send IDENTICAL fused triggers
+    to ARM either way. Two completely independent writer/checkpoint_store
+    instances (not shared state) so the two runs can't influence each
+    other."""
+    honey_event = RawEvent(
+        kind="wazuh_alert",
+        timestamp="2026-10-14T03:00:00Z",
+        host_id="airdr-target",
+        honey_file_triggered=True,
+        agent_id="001",
+        host_name="airdr-target",
+        rule_id="100100",
+        process_name="python3",
+        src_ip="10.0.0.9",
+        process_id=9001,
+        user_id="1000",
+        auditd_syscall="read",
+    )
+
+    threat_intel = FakeThreatIntelClient(ThreatIntelResult(matched=True, indicator="known-bad", source="fake"))
+
+    source_without = FakeEventSource([honey_event])
+    trigger_sender_without = FakeTriggerSender()
+    run_once(
+        source_without,
+        InMemoryCheckpointStore(),
+        FakeEventWriter(),
+        threat_intel_client=threat_intel,
+        trigger_sender=trigger_sender_without,
+    )
+
+    alerting_m2_result = M2Result(
+        prediction="ransomware",
+        ransomware_probability=0.99,
+        threshold=0.13,
+        alert=True,
+        model_name="random_forest",
+        feature_version="1.0",
+        explanation=[{"feature": "write_ratio", "value": 0.9, "shap_value": 0.5, "direction": "toward_ransomware"}],
+    )
+    source_with = FakeEventSource([honey_event])
+    trigger_sender_with = FakeTriggerSender()
+    run_once(
+        source_with,
+        InMemoryCheckpointStore(),
+        FakeEventWriter(),
+        threat_intel_client=FakeThreatIntelClient(ThreatIntelResult(matched=True, indicator="known-bad", source="fake")),
+        trigger_sender=trigger_sender_with,
+        m2_client=FakeM2Client(alerting_m2_result),
+    )
+
+    assert len(trigger_sender_without.sent) == len(trigger_sender_with.sent) == 1
+    assert trigger_sender_with.sent[0] == trigger_sender_without.sent[0]
+    assert trigger_sender_with.sent[0]["risk_tier"] == trigger_sender_without.sent[0]["risk_tier"]
+    assert trigger_sender_with.sent[0]["arm_signals"] == trigger_sender_without.sent[0]["arm_signals"]
 
 
 def test_parse_ts_handles_real_colonless_utc_offset():

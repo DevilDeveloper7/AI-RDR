@@ -13,18 +13,24 @@ Note the asymmetry with `HostController`: that ABC has 7 abstract forward
 methods (isolate/terminate_process/block_ip_hash/quarantine_file/
 lock_directory/snapshot/update_policy). `notify_and_open_case` - Table
 6.4.1b's 8th action - is NOT a host action at all (SDD: "Alert SOC and hand to
-AICM"), so it doesn't call anything on the controller; it's stubbed here as a
-plain result record since AICM (task 4.6) doesn't exist yet. It still takes a
+AICM"), so it doesn't call anything on the controller; it still takes a
 `controller` argument purely for signature uniformity across all 8 catalogue
-actions.
+actions. It now calls AICM for real (task 4.6; backend/aicm.py) instead of
+being a stub - see its own docstring below for how playbook_id/entity are
+recovered without touching backend/playbooks.py's step definitions (out of
+scope for that task).
 """
 
 from __future__ import annotations
 
 import datetime
+import re
 from typing import Any, Callable, Dict, Optional
 
+from . import aicm
 from .host_controller import HostController
+
+_PLAYBOOK_ID_PREFIX = re.compile(r"^(PB-\d+)")
 
 
 def now_iso() -> str:
@@ -123,18 +129,50 @@ def update_policy(controller: HostController, host: str, rule: str) -> Dict[str,
 
 
 def notify_and_open_case(
-    controller: HostController, host: str, message: str, priority: str = "normal"
+    controller: HostController,
+    host: str,
+    message: str,
+    priority: str = "normal",
+    entity: Optional[str] = None,
 ) -> Dict[str, Any]:
-    # Not a HostController action (see module docstring). In production this
-    # would call AICM.open_or_update_case() (task 4.6, not built yet); stubbed
-    # here as a plain result record. `reversible=None` represents Table
-    # 6.4.1b's "n/a" reversibility (notifying can't be un-notified).
+    """Not a HostController action (see module docstring) - calls
+    `aicm.open_or_update_case()` for real (task 4.6) instead of the old
+    stub. `reversible=None` represents Table 6.4.1b's "n/a" reversibility
+    (notifying can't be un-notified).
+
+    **Two disclosed gaps, both a consequence of backend/playbooks.py's step
+    definitions being out of scope for task 4.6 to edit** (every call site
+    - `_pb01_steps()`..`_pb04_steps()` - passes only `host`/`message`/
+    `priority`, same as before this task):
+      - `playbook_id`: every playbook's message literally starts with its
+        own id ("PB-01 Ransomware Containment triggered", etc. - confirmed
+        against all 4 call sites in playbooks.py), so it's recovered here
+        by parsing that prefix rather than threading a new required
+        argument through playbooks.py's closures.
+      - `entity`: risk_fusion's own fused `entity` (typically `host:pid`)
+        isn't available at this call site either - only `host` is. `entity`
+        defaults to `host` when not explicitly passed, which is what every
+        current real call site gets; a future caller with the richer entity
+        string on hand can pass it explicitly once playbooks.py threads it
+        through (a separate, later wiring task).
+    """
+    playbook_id_match = _PLAYBOOK_ID_PREFIX.match(message)
+    playbook_id = playbook_id_match.group(1) if playbook_id_match else None
+
+    case = aicm.open_or_update_case(
+        entity=entity or host,
+        host=host,
+        trigger={"priority": priority, "message": message},
+        playbook_id=playbook_id,
+    )
+
     return {
         "action": "notify_and_open_case",
         "target": {"host": host, "message": message, "priority": priority},
         "status": "success",
         "timestamp": now_iso(),
         "reversible": None,
+        "detail": {"case_id": case.case_id},
     }
 
 
