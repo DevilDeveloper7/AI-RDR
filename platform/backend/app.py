@@ -42,7 +42,20 @@ gated and why):
   POST /api/actions/<action_id>/approve  [auth required, any role]
   POST /api/actions/<action_id>/deny     [auth required, any role]
   POST /api/actions/<action_id>/undo     [auth required, any role]
-  GET  /api/actions[?status=...]     - list pending/executed/... actions
+  GET  /api/actions[?status=&risk_tier=&signal=&host=&since=&until=
+                     &search=&limit=&offset=] - task B0.2 (pagination/
+                                        filtering; planning/dashboard-
+                                        implementation-task-breakdown.md):
+                                        the Figma Alerts screen's own
+                                        filter bar (Severity/Detection
+                                        type/Response state/Host/Time
+                                        range + search), mapped onto
+                                        risk_tier/signal/status/host/
+                                        since+until/search; limit+offset
+                                        pagination with a "total" count
+                                        in the response ("Showing 1-20 of
+                                        80") - see this route's own
+                                        comments for the exact mapping.
                                         [auth required, any role]
   POST /api/ingest/raw-alert         - event-driven ML ingest (task
                                         ml-event-driven-ingest; planning/
@@ -55,7 +68,7 @@ gated and why):
                                         uses - see backend/live_ingest.py's
                                         module docstring for the full design.
                                         [no auth - service-to-service]
-  GET  /api/detections[?limit=&before=] - task "detection feed endpoint"
+  GET  /api/detections[?limit=&before=&host_id=] - task "detection feed endpoint"
                                         (B0.1, planning/dashboard-
                                         implementation-task-breakdown.md):
                                         every ML-scored window, not just the
@@ -63,17 +76,33 @@ gated and why):
                                         threshold - see backend/
                                         detections.py's module docstring.
                                         [auth required, any role]
+  GET  /api/dashboard/summary        - task B0.4: active_alerts_count +
+                                        critical_alerts_count only - no
+                                        honeyfile/host fields (no real
+                                        data source yet; see this route's
+                                        own comments).
+                                        [auth required, any role]
+  GET  /api/events/stream            - task B0.3: SSE live-update nudge
+                                        ({"type": "action_created"|
+                                        "action_updated", "action_id":
+                                        ...} frames) - see backend/
+                                        events.py's module docstring and
+                                        this route's own wire-contract
+                                        comment.
+                                        [auth required, any role]
   GET  /health                           [no auth - liveness check, incl.
                                         this project's own deploy script]
 """
 
 from __future__ import annotations
 
+import json
 import os
+import queue
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
-from flask import Flask, current_app, g, jsonify, request
+from flask import Flask, Response, current_app, g, jsonify, request
 from functools import wraps
 
 from . import aicm
@@ -81,6 +110,7 @@ from .aicm import CaseStore, OpenSearchCaseStore
 from .arm import ARM, ActionStore, OpenSearchActionStore, OpenSearchResponseAuditWriter, ResponseAuditWriter
 from .auth import DEFAULT_USERS_PATH, InMemoryUserStore, UserStore, YamlUserStore, decode_token, issue_token, verify_password
 from .detections import DetectionStore, InMemoryDetectionStore, OpenSearchDetectionStore
+from .events import EventBus
 from .host_controller import HostController, SSHHostController
 from .irdp.writer import EventWriter, OpenSearchEventWriter
 from .live_ingest import LiveWindowBuffer, ingest_raw_alert
@@ -283,6 +313,24 @@ def _default_jwt_secret_key() -> str:
     return secrets.token_hex(32)
 
 
+def _cors_allowed_origins() -> List[str]:
+    # Task "dashboard serving + CI/CD" (2026-10-15) - the dashboard
+    # (airdr-detect:3000, served separately from this Flask API on
+    # airdr-detect:5000) is a genuinely different origin per the
+    # browser's same-origin policy (same host, different port still
+    # counts) - every fetch() call from `dashboard/src/lib/apiClient.ts`
+    # would otherwise be silently blocked by CORS with no visible
+    # backend error at all. Env-var configurable (comma-separated),
+    # same "sensible real-production default, override via env"
+    # convention every other credential/config value in this file
+    # already uses - defaults to the dashboard's actual, real serving
+    # address (confirmed live: ufw already has 3000/tcp open,
+    # explicitly commented "airdr-detect react dashboard", from the
+    # original VM provisioning).
+    raw = os.environ.get("CORS_ALLOWED_ORIGINS", "http://10.20.0.63:3000")
+    return [origin.strip() for origin in raw.split(",") if origin.strip()]
+
+
 def require_auth(roles: Optional[set] = None):
     """Route decorator - task B0.5. Checks `Authorization: Bearer <token>`,
     decodes it against this app's own `JWT_SECRET_KEY` (via
@@ -352,6 +400,7 @@ def create_app(
     detection_store: Optional[DetectionStore] = None,
     user_store: Optional[UserStore] = None,
     jwt_secret_key: Optional[str] = None,
+    event_bus: Optional[EventBus] = None,
     **arm_kwargs: Any,
 ) -> Flask:
     """Build the Flask app. Tests should pass a fake `controller` (see
@@ -360,6 +409,29 @@ def create_app(
     test runs don't write into the real backend/ package directory."""
     app = Flask(__name__)
 
+    # Task "dashboard serving + CI/CD" (2026-10-15) - see
+    # _cors_allowed_origins()'s own docstring for why this exists at
+    # all. Applies uniformly to every response (service-to-service
+    # routes included - harmless: a server-to-server caller never sends
+    # a browser-set Origin header, so these headers are simply never
+    # added for those calls). Flask already auto-answers OPTIONS
+    # preflight requests at the routing layer, before @require_auth()
+    # or any view function ever runs (confirmed directly against the
+    # installed Flask source, not assumed) - this hook only needs to
+    # add the CORS-specific headers on top of whatever response Flask
+    # already produced, never special-case preflight separately.
+    cors_allowed_origins = _cors_allowed_origins()
+
+    @app.after_request
+    def _add_cors_headers(response):
+        origin = request.headers.get("Origin")
+        if origin and origin in cors_allowed_origins:
+            response.headers["Access-Control-Allow-Origin"] = origin
+            response.headers["Vary"] = "Origin"
+            response.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
+            response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        return response
+
     # Task B0.5 (dashboard auth) - always real/non-None (see each
     # _default_*() helper's own docstring for why).
     app.config["JWT_SECRET_KEY"] = jwt_secret_key or _default_jwt_secret_key()
@@ -367,10 +439,20 @@ def create_app(
 
     action_store = arm_kwargs.pop("action_store", None) or _default_action_store()
     response_audit_writer = arm_kwargs.pop("response_audit_writer", None) or _default_response_audit_writer()
+    # Task B0.3 (SSE event stream) - always a real, non-None EventBus
+    # (see its own module docstring for why: a single in-process
+    # instance, no external credential to gate on, so unlike the
+    # OpenSearch-backed stores above there's no "None means not
+    # configured" case to handle). Constructed here, once, same scope
+    # as every other shared resource `create_app()` wires at app-
+    # creation time - this exact instance is what the new
+    # GET /api/events/stream route (below) subscribes clients to.
+    live_event_bus = event_bus or EventBus()
     arm = arm_instance or ARM(
         controller=controller or _default_controller(),
         action_store=action_store,
         response_audit_writer=response_audit_writer,
+        event_bus=live_event_bus,
         **arm_kwargs,
     )
     app.config["ARM"] = arm
@@ -492,11 +574,103 @@ def create_app(
     @app.get("/api/actions")
     @require_auth()
     def list_actions() -> Any:
-        status_filter = request.args.get("status")
+        # Task B0.2 (pagination/filtering; planning/dashboard-
+        # implementation-task-breakdown.md). Real design contract, not
+        # invented: the Figma Alerts screen's own filter bar (dashboard-
+        # vs-backend-gap.md's "Alerts" section) has 5 dropdowns -
+        # Severity, Detection type, Response state, Host, Time range -
+        # plus a search box and page-based pagination ("Showing 1-20 of
+        # 80"). Mapped onto the real ActionStore record shape
+        # (backend/arm.py's handle_trigger()):
+        #   status        = Response state (already existed before B0.2)
+        #   risk_tier     = Severity   (trigger.risk_tier)
+        #   signal        = Detection type (trigger.signals contains
+        #                   "honeyfile" or "ml_anomaly")
+        #   host          = Host      (top-level host field)
+        #   since/until   = Time range (ISO-8601, compared as plain
+        #                   strings against created_at - safe because
+        #                   actions.now_iso() always produces the same
+        #                   UTC "+00:00"-offset format, same convention
+        #                   /api/detections' "before" cursor already
+        #                   uses against @timestamp)
+        #   search        = the search box - substring match (case-
+        #                   insensitive) against action_id/entity/host;
+        #                   a judgment call, not specified further by the
+        #                   design itself
+        #
+        # Filtering/pagination happens here, in Python, after
+        # arm.list_actions() - NOT pushed down into ActionStore (unlike
+        # /api/detections' OpenSearch-level filtering): this mirrors the
+        # existing status filter's own precedent (already implemented
+        # this way before B0.2) and is the right scale call for this
+        # store - OpenSearchActionStore.all() already fetches up to
+        # 10,000 documents in one call; filtering that in Python costs
+        # nothing extra at this project's real action volume, and adding
+        # query-DSL filter support to ActionStore for every one of these
+        # fields would be real added complexity for no practical benefit
+        # here.
         records = arm.list_actions()
+
+        status_filter = request.args.get("status")
         if status_filter:
             records = [r for r in records if r["status"] == status_filter]
-        return jsonify({"actions": records})
+
+        risk_tier_filter = request.args.get("risk_tier")
+        if risk_tier_filter:
+            records = [r for r in records if r.get("trigger", {}).get("risk_tier") == risk_tier_filter]
+
+        signal_filter = request.args.get("signal")
+        if signal_filter:
+            records = [r for r in records if signal_filter in (r.get("trigger", {}).get("signals") or [])]
+
+        host_filter = request.args.get("host")
+        if host_filter:
+            records = [r for r in records if r.get("host") == host_filter]
+
+        since = request.args.get("since")
+        if since:
+            records = [r for r in records if r.get("created_at", "") >= since]
+
+        until = request.args.get("until")
+        if until:
+            records = [r for r in records if r.get("created_at", "") <= until]
+
+        search = request.args.get("search")
+        if search:
+            needle = search.lower()
+            records = [
+                r
+                for r in records
+                if needle in (r.get("action_id") or "").lower()
+                or needle in (r.get("entity") or "").lower()
+                or needle in (r.get("host") or "").lower()
+            ]
+
+        # Most recent first - the design's own table implies newest-on-top,
+        # same convention /api/detections already uses.
+        records = sorted(records, key=lambda r: r.get("created_at", ""), reverse=True)
+
+        total = len(records)
+
+        # limit/offset, not a cursor: the design's own "Showing 1-20 of 80"
+        # is a page-numbered UI, not an infinite-scroll feed - a cursor
+        # has no natural "of 80" to report, an offset does. Clamped the
+        # same way /api/detections' limit already is.
+        try:
+            limit = int(request.args.get("limit", 20))
+        except (TypeError, ValueError):
+            limit = 20
+        limit = max(1, min(limit, 500))
+
+        try:
+            offset = int(request.args.get("offset", 0))
+        except (TypeError, ValueError):
+            offset = 0
+        offset = max(0, offset)
+
+        page = records[offset : offset + limit]
+
+        return jsonify({"actions": page, "total": total})
 
     @app.get("/api/detections")
     @require_auth()
@@ -519,8 +693,101 @@ def create_app(
         # whatever builds the URL, or it silently arrives here as a space
         # instead (found live writing this route's own test).
         before = request.args.get("before") or None
-        detections = live_detection_store.list(limit=limit, before=before)
+        # host_id (task B0.2) - exact-match filter, same Host-column need
+        # the Alerts screen's own Host dropdown has for /api/actions.
+        host_id = request.args.get("host_id") or None
+        detections = live_detection_store.list(limit=limit, before=before, host_id=host_id)
         return jsonify({"detections": detections})
+
+    @app.get("/api/dashboard/summary")
+    @require_auth()
+    def dashboard_summary() -> Any:
+        # Task B0.4 (planning/dashboard-implementation-task-breakdown.md).
+        # Deliberately narrow: only fields with a REAL, existing data
+        # source, computed the same way /api/actions' own filters already
+        # are (arm.list_actions(), filtered in Python - matches that
+        # route's precedent and this store's real scale).
+        records = arm.list_actions()
+
+        active_alerts_count = sum(1 for r in records if r.get("status") == "pending_approval")
+        # critical_alerts_count counts every action EVER logged at
+        # critical tier, regardless of its current status (not just
+        # still-pending ones) - a judgment call, since the Figma design
+        # doesn't specify this KPI tile's exact semantics. Chosen over
+        # "critical AND still pending" because a critical incident that
+        # was already approved/denied/undone is still a real critical
+        # event this system detected and responded to - the KPI reads as
+        # "how many critical-tier incidents has the system handled," not
+        # "how many are currently stuck in my queue" (active_alerts_count
+        # above already covers the latter, across every tier).
+        critical_alerts_count = sum(
+            1 for r in records if r.get("trigger", {}).get("risk_tier") == "critical"
+        )
+
+        # Deliberately NOT included, even though the real Figma Dashboard
+        # screen's own KPI strip has tiles for both: a honeyfile-status
+        # count (no backend support at all yet - B1.3 is the task that
+        # would add a real registry to count against) and a hosts-
+        # monitored count (no real fleet/host model exists - B1.4-
+        # adjacent). Fabricating plausible-looking numbers for either
+        # would violate this project's "never fabricate data" discipline
+        # - these keys are genuinely absent from this response, not
+        # present as null/0, so a client can tell "not implemented yet"
+        # apart from "really zero."
+        return jsonify(
+            {
+                "active_alerts_count": active_alerts_count,
+                "critical_alerts_count": critical_alerts_count,
+            }
+        )
+
+    @app.get("/api/events/stream")
+    @require_auth()
+    def events_stream() -> Any:
+        # Task B0.3. NOT usable via the browser's native EventSource (it
+        # can't set an Authorization header) - the dashboard's own
+        # consuming hook uses fetch() + manual SSE frame parsing instead
+        # (same reason Lumax's own useConversationSSE.ts hook does,
+        # per planning/dashboard-implementation-task-breakdown.md's
+        # "Realtime approach" section).
+        #
+        # Wire contract (do not change without updating the frontend's
+        # consuming hook to match): each frame is `data: <json>\n\n`
+        # where <json> is {"type": "action_created"|"action_updated",
+        # "action_id": "<id>"} - no "event:" line, the type lives inside
+        # the JSON body. Payload is deliberately minimal - just enough to
+        # invalidate a cache entry; the dashboard always refetches the
+        # real record via /api/actions or /api/detections, never trusts
+        # this payload to carry the full record.
+        def generate():
+            q = live_event_bus.subscribe()
+            try:
+                while True:
+                    try:
+                        event = q.get(timeout=15)
+                        yield f"data: {json.dumps(event)}\n\n"
+                    except queue.Empty:
+                        # Keep-alive comment line (~every 15s) - SSE
+                        # comments start with ":" and are ignored by any
+                        # conforming client, but keep the connection from
+                        # looking dead to the client or an intermediate
+                        # proxy.
+                        yield ": keep-alive\n\n"
+            finally:
+                # Always unsubscribe on disconnect (client closed the
+                # connection, or the generator was torn down for any
+                # other reason) - otherwise this bus leaks one queue per
+                # connection forever (see EventBus's own docstring).
+                live_event_bus.unsubscribe(q)
+
+        response = Response(generate(), mimetype="text/event-stream")
+        response.headers["Cache-Control"] = "no-cache"
+        # Disables response buffering on a common reverse-proxy setup
+        # (nginx) - harmless no-op everywhere else, and cheap insurance
+        # against a "live" stream that's actually buffered in 4-8KB
+        # chunks somewhere in front of this process.
+        response.headers["X-Accel-Buffering"] = "no"
+        return response
 
     @app.post("/api/ingest/raw-alert")
     def ingest_raw_alert_route() -> Any:

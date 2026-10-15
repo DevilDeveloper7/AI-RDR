@@ -44,6 +44,7 @@ import requests
 import yaml
 
 from . import actions, aicm, playbooks
+from .events import EventBus
 from .host_controller import HostController
 
 DEFAULT_ALLOW_LIST_PATH = Path(__file__).resolve().parent / "critical_assets.yml"
@@ -696,6 +697,7 @@ class ARM:
         response_audit_writer: Optional[ResponseAuditWriter] = None,
         trigger_dedupe_store: Optional[TriggerDedupeStore] = None,
         trigger_dedupe_db_path: Optional[Path] = None,
+        event_bus: Optional[EventBus] = None,
     ):
         self.controller = controller
         self.store = action_store or InMemoryActionStore()
@@ -705,6 +707,12 @@ class ARM:
         self.trigger_dedupe = trigger_dedupe_store or TriggerDedupeStore(
             Path(trigger_dedupe_db_path or DEFAULT_TRIGGER_DEDUPE_DB_PATH)
         )
+        # Task B0.3 (SSE event stream) - None is a real, supported mode
+        # (every existing caller/test before this task), not just a
+        # placeholder: ARM must work with no dashboard listening at all.
+        # See backend/events.py's own module docstring for the full
+        # design.
+        self.event_bus = event_bus
 
     def handle_trigger(self, trigger: Dict[str, Any]) -> Dict[str, Any]:
         host = trigger.get("host")
@@ -804,6 +812,17 @@ class ARM:
         auto_execute = (playbook.id == _AUTO_EXECUTE_PLAYBOOK_ID) and not allow_listed
 
         self.store.put(record)
+        # Task B0.3 - one "action_created" event here, covering BOTH the
+        # pending_approval case and the already-auto-executed terminal
+        # case below in a single publish: _execute()'s own internal
+        # store.put() (a few lines down, for the auto_execute branch)
+        # deliberately does NOT publish a second event - by the time any
+        # SSE subscriber's refetch reaches this record, handle_trigger()
+        # has already returned and the record's final state (whichever
+        # it is) is already persisted, so a second event here would only
+        # ever be redundant, never necessary.
+        if self.event_bus is not None:
+            self.event_bus.publish({"type": "action_created", "action_id": action_id})
         self.audit.write(
             {
                 "event": "playbook_selected",
@@ -903,6 +922,8 @@ class ARM:
                 "host": record["host"],
             }
         )
+        if self.event_bus is not None:
+            self.event_bus.publish({"type": "action_updated", "action_id": action_id})
         return {"status": "executed", "action_id": action_id, "results": record["results"]}
 
     def deny(self, action_id: str, denial_reason: Optional[str] = None) -> Dict[str, Any]:
@@ -936,6 +957,8 @@ class ARM:
                 "denial_reason": record["denial_reason"],
             }
         )
+        if self.event_bus is not None:
+            self.event_bus.publish({"type": "action_updated", "action_id": action_id})
         return {"status": "denied", "action_id": action_id, "denial_reason": record["denial_reason"]}
 
     def undo(self, action_id: str) -> Dict[str, Any]:
@@ -994,6 +1017,8 @@ class ARM:
                 "host": record["host"],
             }
         )
+        if self.event_bus is not None:
+            self.event_bus.publish({"type": "action_updated", "action_id": action_id})
         return {"status": "undone", "action_id": action_id, "undo_results": undo_results}
 
     def list_actions(self) -> List[Dict[str, Any]]:

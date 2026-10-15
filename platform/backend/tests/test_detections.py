@@ -186,3 +186,51 @@ def test_list_never_raises_on_unexpected_body_shape(store):
     # 2xx, valid JSON, but missing the hits.hits shape this method expects.
     with patch("requests.Session.post", return_value=_fake_response(200, {"unexpected": "shape"})):
         assert store.list() == []
+
+
+# ---------------------------------------------------------------------------
+# host_id filter (task B0.2)
+# ---------------------------------------------------------------------------
+
+
+def test_list_sends_term_filter_on_host_id_keyword_subfield_when_given(store):
+    """host_id.keyword, not bare host_id - confirmed live against the real
+    index's dynamic mapping (text + keyword sub-field); a term query
+    against the analyzed field would silently return nothing for values
+    the standard analyzer ever splits on."""
+    search_result = {"hits": {"hits": []}}
+    with patch("requests.Session.post", return_value=_fake_response(200, search_result)) as mock_post:
+        store.list(host_id="airdr-target")
+
+    _, kwargs = mock_post.call_args
+    assert kwargs["json"]["query"] == {"term": {"host_id.keyword": "airdr-target"}}
+
+
+def test_list_combines_before_cursor_and_host_id_into_one_bool_query(store):
+    search_result = {"hits": {"hits": []}}
+    with patch("requests.Session.post", return_value=_fake_response(200, search_result)) as mock_post:
+        store.list(before="2026-10-15T10:00:00+00:00", host_id="airdr-target")
+
+    _, kwargs = mock_post.call_args
+    assert kwargs["json"]["query"] == {
+        "bool": {
+            "filter": [
+                {"range": {"@timestamp": {"lt": "2026-10-15T10:00:00+00:00"}}},
+                {"term": {"host_id.keyword": "airdr-target"}},
+            ]
+        }
+    }
+
+
+def test_list_returns_matching_hits_with_host_id_filter(store):
+    search_result = {
+        "hits": {
+            "hits": [
+                {"_source": {"host_id": "airdr-target", "anomaly_score": 0.9}},
+            ]
+        }
+    }
+    with patch("requests.Session.post", return_value=_fake_response(200, search_result)):
+        result = store.list(host_id="airdr-target")
+
+    assert result == [{"host_id": "airdr-target", "anomaly_score": 0.9}]

@@ -413,3 +413,110 @@ def test_undo_on_pending_action_is_an_error(arm, controller):
 def test_undo_unknown_action_id(arm):
     result = arm.undo("does-not-exist")
     assert result["status"] == "not_found"
+
+
+# ---------------------------------------------------------------------------
+# EventBus wiring (task B0.3; planning/dashboard-implementation-task-
+# breakdown.md) - real trigger/approve/deny/undo sequences, confirming the
+# right event fires at the right moment with the right action_id, not just
+# "doesn't crash" with an event_bus wired in.
+# ---------------------------------------------------------------------------
+
+
+def _arm_with_event_bus(tmp_path, controller):
+    from backend.events import EventBus
+
+    bus = EventBus()
+    arm = ARM(
+        controller=controller,
+        audit_log_path=tmp_path / "audit_log.jsonl",
+        allow_list_path=tmp_path / "critical_assets.yml",
+        trigger_dedupe_db_path=tmp_path / "trigger_dedupe.sqlite3",
+        event_bus=bus,
+    )
+    return arm, bus
+
+
+def _drain(q):
+    events = []
+    while not q.empty():
+        events.append(q.get_nowait())
+    return events
+
+
+def test_handle_trigger_publishes_action_created_for_a_pending_action(tmp_path, controller):
+    arm, bus = _arm_with_event_bus(tmp_path, controller)
+    q = bus.subscribe()
+
+    result = arm.handle_trigger(
+        {"host": "airdr-target", "entity": "eb1", "risk_tier": "critical", "process_id": 1}
+    )
+
+    assert _drain(q) == [{"type": "action_created", "action_id": result["action_id"]}]
+
+
+def test_handle_trigger_publishes_exactly_one_event_for_an_auto_executed_action(tmp_path, controller):
+    """PB-02's auto-execute path calls _execute() internally (its own
+    store.put()) - this must NOT fire a second event; one "action_created"
+    already covers the terminal (executed) state, since both store.put()
+    calls happen synchronously before handle_trigger() returns (see
+    arm.py's own comment at the publish call site)."""
+    arm, bus = _arm_with_event_bus(tmp_path, controller)
+    q = bus.subscribe()
+
+    result = arm.handle_trigger(
+        {"host": "airdr-target", "entity": "eb2", "risk_tier": "medium", "process_id": 2}
+    )
+
+    assert result["status"] == "executed"
+    assert _drain(q) == [{"type": "action_created", "action_id": result["action_id"]}]
+
+
+def test_approve_publishes_action_updated(tmp_path, controller):
+    arm, bus = _arm_with_event_bus(tmp_path, controller)
+    triggered = arm.handle_trigger(
+        {"host": "airdr-target", "entity": "eb3", "risk_tier": "critical", "process_id": 3}
+    )
+    action_id = triggered["action_id"]
+
+    q = bus.subscribe()  # subscribe AFTER the trigger - only care about approve()'s own event
+    arm.approve(action_id)
+
+    assert _drain(q) == [{"type": "action_updated", "action_id": action_id}]
+
+
+def test_deny_publishes_action_updated(tmp_path, controller):
+    arm, bus = _arm_with_event_bus(tmp_path, controller)
+    triggered = arm.handle_trigger(
+        {"host": "airdr-target", "entity": "eb4", "risk_tier": "critical", "process_id": 4}
+    )
+    action_id = triggered["action_id"]
+
+    q = bus.subscribe()
+    arm.deny(action_id)
+
+    assert _drain(q) == [{"type": "action_updated", "action_id": action_id}]
+
+
+def test_undo_publishes_action_updated(tmp_path, controller):
+    arm, bus = _arm_with_event_bus(tmp_path, controller)
+    triggered = arm.handle_trigger(
+        {"host": "airdr-target", "entity": "eb5", "risk_tier": "critical", "process_id": 5}
+    )
+    action_id = triggered["action_id"]
+    arm.approve(action_id)
+
+    q = bus.subscribe()
+    arm.undo(action_id)
+
+    assert _drain(q) == [{"type": "action_updated", "action_id": action_id}]
+
+
+def test_no_event_bus_is_a_safe_no_op(arm, controller):
+    """Every existing test before this task constructs ARM with no
+    event_bus= at all - this is the explicit confirmation that None
+    really is a fully supported mode, not just "happens not to crash."""
+    result = arm.handle_trigger(
+        {"host": "airdr-target", "entity": "eb6", "risk_tier": "critical", "process_id": 6}
+    )
+    arm.approve(result["action_id"])  # must not raise with no event_bus wired

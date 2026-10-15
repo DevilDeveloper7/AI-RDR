@@ -1,0 +1,129 @@
+// TanStack Query hooks for every real route - task F0.2. Matches
+// lumax-frontend's own queries.ts shape (queryClient + queryKeys +
+// shared hooks live together in one file), scaled down: this scaffold
+// pass wires the hooks real screens (F1.x) will consume, it doesn't
+// build the screens themselves.
+import { QueryClient, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+
+import { apiClient } from './apiClient';
+import type {
+  ActionRecord,
+  DashboardSummary,
+  Detection,
+  ListActionsParams,
+  ListActionsResponse,
+  ListDetectionsParams,
+  ListDetectionsResponse,
+  LoginResponse,
+  MeResponse,
+} from './types';
+
+export const queryClient = new QueryClient();
+
+export const queryKeys = {
+  me: ['me'] as const,
+  actions: (params: ListActionsParams = {}) => ['actions', params] as const,
+  detections: (params: ListDetectionsParams = {}) => ['detections', params] as const,
+};
+
+function toQueryString(params: object): string {
+  const entries = Object.entries(params as Record<string, unknown>).filter(
+    ([, v]) => v !== undefined && v !== ''
+  );
+  if (entries.length === 0) return '';
+  const search = new URLSearchParams();
+  for (const [key, value] of entries) {
+    search.set(key, String(value));
+  }
+  return `?${search.toString()}`;
+}
+
+// --- auth ---
+
+export function useLogin() {
+  return useMutation({
+    mutationFn: (credentials: { username: string; password: string }) =>
+      apiClient.post<LoginResponse>('/api/auth/login', credentials),
+  });
+}
+
+export function useMe(enabled: boolean) {
+  return useQuery({
+    queryKey: queryKeys.me,
+    queryFn: () => apiClient.get<MeResponse>('/api/auth/me'),
+    enabled,
+    retry: false,
+  });
+}
+
+// --- actions ---
+
+export function useActions(params: ListActionsParams = {}) {
+  return useQuery({
+    queryKey: queryKeys.actions(params),
+    queryFn: () => apiClient.get<ListActionsResponse>(`/api/actions${toQueryString(params)}`),
+  });
+}
+
+// GET /api/actions/<id> doesn't exist as its own route (task F1.3) -
+// reuses the real "search" filter (substring match on action_id/entity/
+// host) against the full list rather than adding a new backend endpoint
+// for this frontend-only pass. search=<the exact action_id> is a safe,
+// unambiguous substring match in practice (action_ids are sha256-derived
+// hex strings - no action_id is ever a substring of a different one at
+// this project's real ID length), and the exact-match filter below
+// guards against it anyway.
+export function useAction(actionId: string | undefined) {
+  const query = useActions(actionId ? { search: actionId, limit: 5 } : {});
+  const action = actionId ? query.data?.actions.find((a) => a.action_id === actionId) : undefined;
+  return { ...query, data: action };
+}
+
+// GET /api/dashboard/summary (task B0.4/F1.2).
+export function useDashboardSummary() {
+  return useQuery({
+    queryKey: ['dashboard-summary'] as const,
+    queryFn: () => apiClient.get<DashboardSummary>('/api/dashboard/summary'),
+  });
+}
+
+function useInvalidateActions() {
+  const qc = useQueryClient();
+  return () => qc.invalidateQueries({ queryKey: ['actions'] });
+}
+
+export function useApproveAction() {
+  const invalidate = useInvalidateActions();
+  return useMutation({
+    mutationFn: (actionId: string) => apiClient.post<ActionRecord>(`/api/actions/${actionId}/approve`),
+    onSuccess: invalidate,
+  });
+}
+
+export function useDenyAction() {
+  const invalidate = useInvalidateActions();
+  return useMutation({
+    mutationFn: ({ actionId, denialReason }: { actionId: string; denialReason?: string }) =>
+      apiClient.post<ActionRecord>(`/api/actions/${actionId}/deny`, denialReason ? { denial_reason: denialReason } : {}),
+    onSuccess: invalidate,
+  });
+}
+
+export function useUndoAction() {
+  const invalidate = useInvalidateActions();
+  return useMutation({
+    mutationFn: (actionId: string) => apiClient.post<ActionRecord>(`/api/actions/${actionId}/undo`),
+    onSuccess: invalidate,
+  });
+}
+
+// --- detections ---
+
+export function useDetections(params: ListDetectionsParams = {}) {
+  return useQuery({
+    queryKey: queryKeys.detections(params),
+    queryFn: () => apiClient.get<ListDetectionsResponse>(`/api/detections${toQueryString(params)}`),
+  });
+}
+
+export type { Detection, ActionRecord };

@@ -201,7 +201,7 @@ def test_list_detections_clamps_limit_to_sane_range(tmp_path):
         def __init__(self):
             self.seen_limit = None
 
-        def list(self, limit=50, before=None):
+        def list(self, limit=50, before=None, host_id=None):
             self.seen_limit = limit
             return []
 
@@ -234,7 +234,7 @@ def test_list_detections_passes_before_cursor_through(tmp_path):
         def __init__(self):
             self.seen_before = "unset"
 
-        def list(self, limit=50, before=None):
+        def list(self, limit=50, before=None, host_id=None):
             self.seen_before = before
             return []
 
@@ -726,6 +726,8 @@ def test_every_dashboard_facing_route_requires_auth(tmp_path):
         assert c.post("/api/actions/some-id/deny").status_code == 401
         assert c.post("/api/actions/some-id/undo").status_code == 401
         assert c.get("/api/auth/me").status_code == 401
+        assert c.get("/api/dashboard/summary").status_code == 401
+        assert c.get("/api/events/stream").status_code == 401
 
 
 def test_service_to_service_routes_never_require_auth(tmp_path):
@@ -774,3 +776,408 @@ def test_default_jwt_secret_key_generates_a_random_fallback_when_unset(monkeypat
     second = _default_jwt_secret_key()
     assert len(first) >= 32
     assert first != second  # genuinely random, not a fixed fallback value
+
+
+# ---------------------------------------------------------------------------
+# /api/actions filtering + pagination (task B0.2; planning/dashboard-
+# implementation-task-breakdown.md). Real design contract: the Figma
+# Alerts screen's filter bar (Severity/Detection type/Response state/
+# Host/Time range + search + "Showing 1-20 of 80" pagination) - see
+# dashboard-vs-backend-gap.md's "Alerts" section and this route's own
+# comment block for the exact field mapping.
+# ---------------------------------------------------------------------------
+
+
+def _triggered_action(client, *, entity, risk_tier, signals, host="airdr-target", indicator=None):
+    payload = {"host": host, "entity": entity, "risk_tier": risk_tier, "signals": signals}
+    if indicator is not None:
+        payload["indicator"] = indicator
+    resp = client.post("/api/arm/trigger", json=payload)
+    return resp.get_json()["action_id"]
+
+
+def test_list_actions_response_includes_a_total_count(client):
+    _triggered_action(client, entity="b02-e1", risk_tier="medium", signals=["ml_anomaly"])
+    _triggered_action(client, entity="b02-e2", risk_tier="critical", signals=["ml_anomaly", "threat_intel"], indicator="1.2.3.4")
+
+    body = client.get("/api/actions").get_json()
+
+    assert body["total"] == 2
+    assert len(body["actions"]) == 2
+
+
+def test_list_actions_filters_by_risk_tier(client):
+    medium_id = _triggered_action(client, entity="b02-e3", risk_tier="medium", signals=["ml_anomaly"])
+    _triggered_action(client, entity="b02-e4", risk_tier="critical", signals=["ml_anomaly", "threat_intel"], indicator="1.2.3.4")
+
+    body = client.get("/api/actions?risk_tier=medium").get_json()
+
+    assert body["total"] == 1
+    assert body["actions"][0]["action_id"] == medium_id
+
+
+def test_list_actions_filters_by_signal_detection_type(client):
+    """Severity/Detection-type dropdown mapping - "signal" filters on
+    trigger.signals containing the given value (e.g. "ml_anomaly" vs
+    "honeyfile" - a real honey-file-sourced trigger's own flat payload
+    shape, via the honeyfile active-response path, not exercised via
+    /api/arm/trigger in this test, but the filter logic is identical:
+    membership in the trigger's own signals list)."""
+    ml_id = _triggered_action(client, entity="b02-e5", risk_tier="medium", signals=["ml_anomaly"])
+    intel_id = _triggered_action(client, entity="b02-e6", risk_tier="critical", signals=["ml_anomaly", "threat_intel"], indicator="1.2.3.4")
+
+    ml_only = client.get("/api/actions?signal=ml_anomaly").get_json()
+    assert {a["action_id"] for a in ml_only["actions"]} == {ml_id, intel_id}
+
+    intel_only = client.get("/api/actions?signal=threat_intel").get_json()
+    assert {a["action_id"] for a in intel_only["actions"]} == {intel_id}
+
+
+def test_list_actions_filters_by_host(client):
+    a1 = _triggered_action(client, entity="b02-e7", risk_tier="medium", signals=["ml_anomaly"], host="airdr-target")
+    _triggered_action(client, entity="b02-e8", risk_tier="medium", signals=["ml_anomaly"], host="airdr-other-host")
+
+    body = client.get("/api/actions?host=airdr-target").get_json()
+
+    assert body["total"] == 1
+    assert body["actions"][0]["action_id"] == a1
+
+
+def test_list_actions_filters_by_time_range(client, monkeypatch):
+    """since/until compared as plain ISO-8601 strings against created_at -
+    exercised here by directly manipulating created_at on stored records
+    (via a second trigger call at a controlled offset would need real
+    sleep; patching actions.now_iso() keeps this test fast and exact)."""
+    import backend.actions as actions_module
+
+    monkeypatch.setattr(actions_module, "now_iso", lambda: "2026-01-01T00:00:00+00:00")
+    early_id = _triggered_action(client, entity="b02-e9", risk_tier="medium", signals=["ml_anomaly"])
+
+    monkeypatch.setattr(actions_module, "now_iso", lambda: "2026-06-01T00:00:00+00:00")
+    late_id = _triggered_action(client, entity="b02-e10", risk_tier="medium", signals=["ml_anomaly"])
+
+    since_only = client.get("/api/actions?since=2026-03-01T00:00:00+00:00").get_json()
+    assert {a["action_id"] for a in since_only["actions"]} == {late_id}
+
+    until_only = client.get("/api/actions?until=2026-03-01T00:00:00+00:00").get_json()
+    assert {a["action_id"] for a in until_only["actions"]} == {early_id}
+
+
+def test_list_actions_search_matches_entity_host_or_action_id(client):
+    needle_id = _triggered_action(client, entity="b02-findme-entity", risk_tier="medium", signals=["ml_anomaly"])
+    _triggered_action(client, entity="b02-unrelated", risk_tier="medium", signals=["ml_anomaly"])
+
+    body = client.get("/api/actions?search=findme").get_json()
+
+    assert body["total"] == 1
+    assert body["actions"][0]["action_id"] == needle_id
+
+
+def test_list_actions_search_is_case_insensitive(client):
+    needle_id = _triggered_action(client, entity="b02-FindMe-entity", risk_tier="medium", signals=["ml_anomaly"])
+
+    body = client.get("/api/actions?search=findme").get_json()
+
+    assert body["actions"][0]["action_id"] == needle_id
+
+
+def test_list_actions_pagination_limit_and_offset(client):
+    ids_in_creation_order = [
+        _triggered_action(client, entity=f"b02-page-{i}", risk_tier="medium", signals=["ml_anomaly"])
+        for i in range(5)
+    ]
+    # Most-recent-first - creation order reversed.
+    expected_newest_first = list(reversed(ids_in_creation_order))
+
+    page1 = client.get("/api/actions?limit=2&offset=0").get_json()
+    assert page1["total"] == 5
+    assert [a["action_id"] for a in page1["actions"]] == expected_newest_first[0:2]
+
+    page2 = client.get("/api/actions?limit=2&offset=2").get_json()
+    assert [a["action_id"] for a in page2["actions"]] == expected_newest_first[2:4]
+
+    page3 = client.get("/api/actions?limit=2&offset=4").get_json()
+    assert [a["action_id"] for a in page3["actions"]] == expected_newest_first[4:5]
+
+
+def test_list_actions_default_limit_is_20(client):
+    """Matches the Figma design's own literal example ("Showing 1-20 of
+    80") - not an arbitrary round number."""
+    for i in range(25):
+        _triggered_action(client, entity=f"b02-default-limit-{i}", risk_tier="medium", signals=["ml_anomaly"])
+
+    body = client.get("/api/actions").get_json()
+
+    assert body["total"] == 25
+    assert len(body["actions"]) == 20
+
+
+def test_list_actions_limit_is_clamped(client):
+    for i in range(3):
+        _triggered_action(client, entity=f"b02-clamp-{i}", risk_tier="medium", signals=["ml_anomaly"])
+
+    over_max = client.get("/api/actions?limit=10000").get_json()
+    assert len(over_max["actions"]) == 3  # only 3 exist - clamp didn't force extra
+
+    invalid = client.get("/api/actions?limit=not-a-number").get_json()
+    assert len(invalid["actions"]) == 3  # falls back to the default (20), not a 400
+
+
+def test_list_actions_combines_multiple_filters(client):
+    match_id = _triggered_action(client, entity="b02-combo-match", risk_tier="medium", signals=["ml_anomaly"], host="airdr-target")
+    _triggered_action(client, entity="b02-combo-wrong-host", risk_tier="medium", signals=["ml_anomaly"], host="airdr-other")
+    _triggered_action(client, entity="b02-combo-wrong-tier", risk_tier="critical", signals=["ml_anomaly", "threat_intel"], host="airdr-target", indicator="1.2.3.4")
+
+    body = client.get("/api/actions?risk_tier=medium&host=airdr-target").get_json()
+
+    assert body["total"] == 1
+    assert body["actions"][0]["action_id"] == match_id
+
+
+# ---------------------------------------------------------------------------
+# /api/detections host_id filter (task B0.2)
+# ---------------------------------------------------------------------------
+
+
+def test_list_detections_filters_by_host_id(tmp_path):
+    from backend.detections import InMemoryDetectionStore
+
+    store = InMemoryDetectionStore()
+    store.add({"@timestamp": "2026-10-15T10:00:00+00:00", "host_id": "airdr-target", "anomaly_score": 0.2})
+    store.add({"@timestamp": "2026-10-15T10:00:05+00:00", "host_id": "airdr-other", "anomaly_score": 0.9})
+
+    app = create_app(
+        controller=FakeHostController(),
+        detection_store=store,
+        jwt_secret_key=TEST_JWT_SECRET_KEY,
+        audit_log_path=tmp_path / "audit.jsonl",
+        allow_list_path=tmp_path / "critical_assets.yml",
+        trigger_dedupe_db_path=tmp_path / "trigger_dedupe.sqlite3",
+    )
+    with app.test_client() as c:
+        resp = c.get("/api/detections?host_id=airdr-target", headers=_bearer_header(app))
+        body = resp.get_json()
+
+    assert len(body["detections"]) == 1
+    assert body["detections"][0]["host_id"] == "airdr-target"
+
+
+# ---------------------------------------------------------------------------
+# /api/dashboard/summary (task B0.4)
+# ---------------------------------------------------------------------------
+
+
+def test_dashboard_summary_counts_are_accurate(client):
+    # 2 critical triggers - one stays pending, one gets denied (denied
+    # still counts toward critical_alerts_count - see the route's own
+    # comment on why "ever logged at critical tier" is the chosen
+    # semantics, not "still pending").
+    pending_critical = _triggered_action(client, entity="b04-c1", risk_tier="critical", signals=["ml_anomaly", "threat_intel"], indicator="1.2.3.4")
+    denied_critical = _triggered_action(client, entity="b04-c2", risk_tier="critical", signals=["ml_anomaly", "threat_intel"], indicator="1.2.3.4")
+    client.post(f"/api/actions/{denied_critical}/deny")
+
+    # 1 medium trigger - auto-executes (PB-02), not pending, not critical.
+    _triggered_action(client, entity="b04-m1", risk_tier="medium", signals=["ml_anomaly"])
+
+    body = client.get("/api/dashboard/summary").get_json()
+
+    # active_alerts_count: only the still-pending critical one (the medium
+    # one auto-executed; the other critical one was denied).
+    assert body["active_alerts_count"] == 1
+    # critical_alerts_count: BOTH critical triggers, regardless of their
+    # current status (pending AND denied).
+    assert body["critical_alerts_count"] == 2
+    assert pending_critical != denied_critical  # sanity: these really are two distinct actions
+
+
+def test_dashboard_summary_has_no_honeyfile_or_host_fields(client):
+    """Deliberately absent, not null/0 - no real backend data source
+    exists yet for either (see the route's own comment); fabricating a
+    plausible-looking number would violate this project's "never
+    fabricate data" discipline."""
+    body = client.get("/api/dashboard/summary").get_json()
+
+    assert set(body.keys()) == {"active_alerts_count", "critical_alerts_count"}
+
+
+# ---------------------------------------------------------------------------
+# /api/events/stream (task B0.3) - the real generator the route returns,
+# exercised directly (not through the WSGI test client's own response-
+# buffering, which would eagerly try to fully consume this intentionally
+# infinite generator and hang the test). Calling the view function
+# directly inside a real request context still exercises the real
+# @require_auth() gating and the real Response(..., mimetype=...) object -
+# only the "drain a streaming HTTP body through werkzeug's test client"
+# part is bypassed, since that part isn't this route's own logic to test.
+# ---------------------------------------------------------------------------
+
+
+def _app_with_event_bus(tmp_path):
+    from backend.events import EventBus
+
+    bus = EventBus()
+    app = create_app(
+        controller=FakeHostController(),
+        event_bus=bus,
+        jwt_secret_key=TEST_JWT_SECRET_KEY,
+        audit_log_path=tmp_path / "audit.jsonl",
+        allow_list_path=tmp_path / "critical_assets.yml",
+        trigger_dedupe_db_path=tmp_path / "trigger_dedupe.sqlite3",
+    )
+    return app, bus
+
+
+def test_events_stream_response_has_the_right_content_type(tmp_path):
+    app, _bus = _app_with_event_bus(tmp_path)
+    with app.test_request_context("/api/events/stream", headers=_bearer_header(app)):
+        resp = app.view_functions["events_stream"]()
+        try:
+            assert resp.mimetype == "text/event-stream"
+            assert resp.headers["X-Accel-Buffering"] == "no"
+        finally:
+            resp.response.close()
+
+
+def test_events_stream_yields_a_real_frame_matching_the_wire_contract(tmp_path):
+    """The exact shape the frontend's consuming hook is built against:
+    "data: <json>\\n\\n", no "event:" line, {"type", "action_id"} inside
+    the JSON body."""
+    import json
+    import threading
+
+    app, bus = _app_with_event_bus(tmp_path)
+
+    received = {}
+
+    def read_one_frame():
+        with app.test_request_context("/api/events/stream", headers=_bearer_header(app)):
+            resp = app.view_functions["events_stream"]()
+            received["frame"] = next(resp.response)
+            resp.response.close()
+
+    t = threading.Thread(target=read_one_frame)
+    t.start()
+
+    # Wait for the generator to actually reach bus.subscribe() before
+    # publishing - a publish before any subscriber exists is correctly
+    # dropped (EventBus's own documented "no replay" contract), which
+    # would make this test flaky, not the behavior under test.
+    for _ in range(100):
+        if bus._subscribers:
+            break
+        threading.Event().wait(0.01)
+    assert bus._subscribers, "generator never reached subscribe() in time"
+
+    bus.publish({"type": "action_created", "action_id": "evt-test-1"})
+    t.join(timeout=2)
+
+    assert received["frame"] == 'data: ' + json.dumps({"type": "action_created", "action_id": "evt-test-1"}) + '\n\n'
+
+
+def test_events_stream_unsubscribes_on_client_disconnect(tmp_path):
+    """Closing the generator (what happens when a real client disconnects
+    mid-stream) must remove its queue from the bus - otherwise this bus
+    leaks one queue per connection forever (EventBus's own docstring).
+
+    generate()'s loop body does blocking I/O (q.get(timeout=...)), not a
+    bare yield - a generator can only be safely .close()'d once it's
+    actually suspended AT a yield, never while another thread is still
+    inside a blocking call within it. So this test: (1) starts a thread
+    that calls next(gen), (2) waits for subscribe() to run, (3) publishes
+    an event so q.get() returns and the generator reaches its yield
+    (suspending there, with the thread's next() call now returned), (4)
+    joins that thread, THEN (5) safely closes the now-suspended generator
+    from the main thread."""
+    import threading
+
+    app, bus = _app_with_event_bus(tmp_path)
+
+    with app.test_request_context("/api/events/stream", headers=_bearer_header(app)):
+        resp = app.view_functions["events_stream"]()
+        gen = resp.response
+
+        def advance_to_first_yield():
+            next(gen)
+
+        t = threading.Thread(target=advance_to_first_yield)
+        t.start()
+
+        for _ in range(100):
+            if bus._subscribers:
+                break
+            threading.Event().wait(0.01)
+        assert bus._subscribers, "generator never reached subscribe() in time"
+
+        bus.publish({"type": "action_created", "action_id": "evt-test-2"})
+        t.join(timeout=2)
+        assert len(bus._subscribers) == 1
+
+        gen.close()  # simulates the client disconnecting - generator is safely suspended now
+
+    assert len(bus._subscribers) == 0
+
+
+# ---------------------------------------------------------------------------
+# CORS (task "dashboard serving + CI/CD", 2026-10-15) - the dashboard
+# (airdr-detect:3000) is a different origin from this API
+# (airdr-detect:5000) per the browser's same-origin policy; without
+# these headers every fetch() call from the real frontend would be
+# silently blocked with no backend-visible error at all.
+# ---------------------------------------------------------------------------
+
+
+def test_cors_headers_added_for_an_allowed_origin(client):
+    resp = client.get("/api/actions", headers={"Origin": "http://10.20.0.63:3000"})
+    assert resp.headers.get("Access-Control-Allow-Origin") == "http://10.20.0.63:3000"
+    assert resp.headers.get("Vary") == "Origin"
+
+
+def test_cors_headers_omitted_for_a_disallowed_origin(client):
+    resp = client.get("/api/actions", headers={"Origin": "http://evil.example"})
+    assert "Access-Control-Allow-Origin" not in resp.headers
+
+
+def test_cors_headers_omitted_when_no_origin_header_at_all(client):
+    """Service-to-service callers (Wazuh active-response scripts, this
+    project's own deploy script's health check) never send a browser-set
+    Origin header - confirms these headers are simply never added for
+    them, not that they're somehow harmful."""
+    resp = client.get("/health")
+    assert "Access-Control-Allow-Origin" not in resp.headers
+
+
+def test_cors_preflight_options_request_succeeds_with_no_auth_token(tmp_path):
+    """Flask auto-answers OPTIONS at the routing layer, before
+    @require_auth() or any view function ever runs (confirmed directly
+    against the installed Flask source - a browser's real CORS
+    preflight never sends the Authorization header it's asking
+    permission to send, so if this route required auth for OPTIONS too,
+    every cross-origin authenticated request would be unconditionally
+    blocked)."""
+    app = create_app(
+        controller=FakeHostController(),
+        jwt_secret_key=TEST_JWT_SECRET_KEY,
+        audit_log_path=tmp_path / "audit.jsonl",
+        allow_list_path=tmp_path / "critical_assets.yml",
+        trigger_dedupe_db_path=tmp_path / "trigger_dedupe.sqlite3",
+    )
+    with app.test_client() as c:
+        resp = c.options("/api/actions", headers={"Origin": "http://10.20.0.63:3000"})
+
+    assert resp.status_code == 200
+    assert resp.headers.get("Access-Control-Allow-Origin") == "http://10.20.0.63:3000"
+    assert resp.headers.get("Access-Control-Allow-Headers") == "Authorization, Content-Type"
+
+
+def test_default_cors_allowed_origins_is_the_real_dashboard_address(monkeypatch):
+    from backend.app import _cors_allowed_origins
+
+    monkeypatch.delenv("CORS_ALLOWED_ORIGINS", raising=False)
+    assert _cors_allowed_origins() == ["http://10.20.0.63:3000"]
+
+
+def test_cors_allowed_origins_env_var_supports_multiple_comma_separated(monkeypatch):
+    from backend.app import _cors_allowed_origins
+
+    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "http://a.example, http://b.example")
+    assert _cors_allowed_origins() == ["http://a.example", "http://b.example"]

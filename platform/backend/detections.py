@@ -55,12 +55,18 @@ class DetectionStore(ABC):
     whole page."""
 
     @abstractmethod
-    def list(self, limit: int = 50, before: Optional[str] = None) -> List[Dict[str, Any]]:
+    def list(
+        self, limit: int = 50, before: Optional[str] = None, host_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
         """Returns up to `limit` detections, most recent first (by
         `@timestamp`). `before` (an ISO-8601 timestamp string, typically
         the last item's own `@timestamp` from a previous page) restricts
         results to strictly earlier than that - the dashboard's own
-        "load more" cursor, not an inclusive boundary."""
+        "load more" cursor, not an inclusive boundary. `host_id` (task
+        B0.2; planning/dashboard-implementation-task-breakdown.md) is an
+        exact-match filter - the Dashboard screen's own Live Alert Feed
+        table has a Host column, same filtering need the Alerts screen's
+        own Host dropdown has for /api/actions."""
         raise NotImplementedError
 
 
@@ -81,11 +87,15 @@ class InMemoryDetectionStore(DetectionStore):
         with self._lock:
             self._detections.append(detection)
 
-    def list(self, limit: int = 50, before: Optional[str] = None) -> List[Dict[str, Any]]:
+    def list(
+        self, limit: int = 50, before: Optional[str] = None, host_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
         with self._lock:
             candidates = [d for d in self._detections if "@timestamp" in d]
             if before is not None:
                 candidates = [d for d in candidates if d["@timestamp"] < before]
+            if host_id is not None:
+                candidates = [d for d in candidates if d.get("host_id") == host_id]
             candidates.sort(key=lambda d: d["@timestamp"], reverse=True)
             return candidates[:limit]
 
@@ -130,12 +140,32 @@ class OpenSearchDetectionStore(DetectionStore):
     def _url(self, path: str) -> str:
         return f"https://{self.host}:{self.port}/{path}"
 
-    def list(self, limit: int = 50, before: Optional[str] = None) -> List[Dict[str, Any]]:
+    def list(
+        self, limit: int = 50, before: Optional[str] = None, host_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
         import requests  # lazy import - see __init__'s own convention
 
-        query: Dict[str, Any] = {"match_all": {}}
+        # Combine whichever filters are actually present into one bool
+        # query (task B0.2) - match_all only when neither is given, never
+        # an empty/malformed bool clause.
+        filters: List[Dict[str, Any]] = []
         if before is not None:
-            query = {"range": {"@timestamp": {"lt": before}}}
+            filters.append({"range": {"@timestamp": {"lt": before}}})
+        if host_id is not None:
+            # host_id.keyword, not bare host_id - confirmed live against
+            # the real index's dynamic mapping: host_id is mapped "text"
+            # (analyzed) with a "keyword" sub-field for exact matches. A
+            # term query against the analyzed field would silently return
+            # nothing for any value containing characters the standard
+            # analyzer would ever split on - checked, not assumed.
+            filters.append({"term": {"host_id.keyword": host_id}})
+
+        if not filters:
+            query: Dict[str, Any] = {"match_all": {}}
+        elif len(filters) == 1:
+            query = filters[0]
+        else:
+            query = {"bool": {"filter": filters}}
 
         body = {
             "size": limit,
