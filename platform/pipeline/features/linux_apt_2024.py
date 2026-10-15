@@ -68,7 +68,11 @@ def load() -> tuple[pl.DataFrame, dict]:
     n_in = df.height
 
     parsed = pl.DataFrame([_parse_row(rf) for rf in df["raw_fields"].to_list()])
-    df = pl.concat([df, parsed], how="horizontal_extend")
+    # Real bug found writing this module's first test coverage, 2026-10-15 -
+    # see pipeline/features/elfen.py's own identical fix for the full
+    # explanation: "horizontal_extend" is not a valid pl.concat `how=`
+    # value in the installed polars; "horizontal" is what was meant.
+    df = pl.concat([df, parsed], how="horizontal")
     df = df.with_columns(
         [
             pl.lit(False).alias("is_read"),

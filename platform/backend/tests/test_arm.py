@@ -61,7 +61,12 @@ def test_low_tier_is_logged_only_no_playbook(arm, controller):
 def test_allow_listed_host_forces_approval_even_for_pb02(tmp_path, controller):
     allow_list_path = tmp_path / "critical_assets.yml"
     allow_list_path.write_text("hosts:\n  - airdr-target\n")
-    arm = ARM(controller=controller, audit_log_path=tmp_path / "audit.jsonl", allow_list_path=allow_list_path)
+    arm = ARM(
+        controller=controller,
+        audit_log_path=tmp_path / "audit.jsonl",
+        allow_list_path=allow_list_path,
+        trigger_dedupe_db_path=tmp_path / "trigger_dedupe.sqlite3",
+    )
 
     trigger = {"host": "airdr-target", "entity": "e6", "risk_tier": "medium", "process_id": 1}
     result = arm.handle_trigger(trigger)
@@ -101,6 +106,108 @@ def test_deny_prevents_execution(arm, controller):
     assert controller.calls == []
 
 
+# ---------------------------------------------------------------------------
+# Human-feedback training loop (task "human-feedback training loop",
+# 2026-10-15; planning/human-feedback-training-loop-spec.md) - the one
+# field (`human_decision`) that distinguishes a human's explicit approve/
+# deny from PB-02's own auto-execute path, and the denial_reason
+# distinction the spec exists to capture: "the detection was wrong"
+# (false_positive, a real negative training label) vs. "the detection was
+# real, I disagree with this playbook" (wrong_playbook, never a
+# detection-correctness signal).
+# ---------------------------------------------------------------------------
+
+
+def test_approve_sets_human_decision_approved(arm, controller):
+    trigger = {"host": "airdr-target", "entity": "e-fb1", "risk_tier": "critical", "process_id": 101}
+    action_id = arm.handle_trigger(trigger)["action_id"]
+
+    arm.approve(action_id)
+
+    assert arm.store.get(action_id)["human_decision"] == "approved"
+
+
+def test_deny_sets_human_decision_denied_and_defaults_reason_to_other(arm, controller):
+    """Omitting denial_reason must never be silently guessed as
+    false_positive - it must default to "other", the honest "we don't
+    actually know why" value (see DENIAL_REASON_* constants)."""
+    trigger = {"host": "airdr-target", "entity": "e-fb2", "risk_tier": "critical", "process_id": 102}
+    action_id = arm.handle_trigger(trigger)["action_id"]
+
+    result = arm.deny(action_id)
+
+    assert result["denial_reason"] == "other"
+    record = arm.store.get(action_id)
+    assert record["human_decision"] == "denied"
+    assert record["denial_reason"] == "other"
+
+
+def test_deny_accepts_explicit_false_positive_reason(arm, controller):
+    from backend.arm import DENIAL_REASON_FALSE_POSITIVE
+
+    trigger = {"host": "airdr-target", "entity": "e-fb3", "risk_tier": "critical", "process_id": 103}
+    action_id = arm.handle_trigger(trigger)["action_id"]
+
+    result = arm.deny(action_id, denial_reason=DENIAL_REASON_FALSE_POSITIVE)
+
+    assert result["denial_reason"] == "false_positive"
+    assert arm.store.get(action_id)["denial_reason"] == "false_positive"
+
+
+def test_deny_accepts_explicit_wrong_playbook_reason_distinct_from_false_positive(arm, controller):
+    """The exact distinction the user asked for: denying because the
+    DETECTION was real but the RESPONSE is wrong must never collapse into
+    the same bucket as "the detection itself misfired"."""
+    from backend.arm import DENIAL_REASON_WRONG_PLAYBOOK
+
+    trigger = {"host": "airdr-target", "entity": "e-fb4", "risk_tier": "critical", "process_id": 104}
+    action_id = arm.handle_trigger(trigger)["action_id"]
+
+    result = arm.deny(action_id, denial_reason=DENIAL_REASON_WRONG_PLAYBOOK)
+
+    assert result["denial_reason"] == "wrong_playbook"
+    assert result["denial_reason"] != "false_positive"
+
+
+def test_deny_accepts_arbitrary_free_text_reason_as_audit_trail():
+    """denial_reason is deliberately not a validated enum - an analyst's
+    own free-text note is still real audit value even though only the
+    exact "false_positive" literal is ever trusted as a training signal
+    (see pipeline/features/live_airdr_human_feedback.py)."""
+    import tempfile
+    from pathlib import Path
+
+    from backend.arm import ARM
+    from backend.tests.fakes import FakeHostController
+
+    with tempfile.TemporaryDirectory() as d:
+        arm = ARM(
+            controller=FakeHostController(),
+            audit_log_path=Path(d) / "audit.jsonl",
+            allow_list_path=Path(d) / "critical_assets.yml",
+            trigger_dedupe_db_path=Path(d) / "trigger_dedupe.sqlite3",
+        )
+        trigger = {"host": "airdr-target", "entity": "e-fb5", "risk_tier": "critical", "process_id": 105}
+        action_id = arm.handle_trigger(trigger)["action_id"]
+
+        result = arm.deny(action_id, denial_reason="analyst was already handling this manually")
+
+        assert result["denial_reason"] == "analyst was already handling this manually"
+
+
+def test_auto_executed_pb02_never_sets_human_decision(arm, controller):
+    """PB-02's auto-execute path has no human in the loop at all - the
+    absence of human_decision (never "approved", never anything) is what
+    correctly excludes these records from the training export (see
+    pipeline/features/live_airdr_human_feedback.py's own filter)."""
+    trigger = {"host": "airdr-target", "entity": "e-fb6", "risk_tier": "medium", "process_id": 106}
+    result = arm.handle_trigger(trigger)
+
+    assert result["status"] == "executed"  # PB-02 auto-executed, no approval step
+    record = arm.store.get(result["action_id"])
+    assert "human_decision" not in record
+
+
 def test_idempotency_same_trigger_twice_dedupes(arm, controller):
     trigger = {
         "host": "airdr-target",
@@ -124,6 +231,7 @@ def test_rate_limit_rejects_burst_for_same_entity(tmp_path, controller):
         rate_limiter=TokenBucket(capacity=1, period=60.0),
         audit_log_path=tmp_path / "audit.jsonl",
         allow_list_path=tmp_path / "critical_assets.yml",
+        trigger_dedupe_db_path=tmp_path / "trigger_dedupe.sqlite3",
     )
     base = {"host": "airdr-target", "entity": "flapping-entity", "risk_tier": "critical", "process_id": 1}
 
@@ -136,6 +244,117 @@ def test_rate_limit_rejects_burst_for_same_entity(tmp_path, controller):
     assert third["status"] == "rate_limited"
     # Only the first trigger actually got a stored record.
     assert len(arm.store.all()) == 1
+
+
+# ---------------------------------------------------------------------------
+# Cross-path dedup (task ml-event-driven-ingest's disclosed gap, 2026-10-15 -
+# see TriggerDedupeStore's own docstring in backend/arm.py). A push-sourced
+# trigger ("source": "event_driven_push", InProcessTriggerSender's own tag)
+# that already created an action for (entity, playbook_id) must make a LATER,
+# NOT-push-sourced trigger (IRDP's poll, via HttpTriggerSender) for the same
+# pair dedupe against it - even past the point the ordinary TokenBucket
+# would have refilled and allowed a genuine duplicate through.
+# ---------------------------------------------------------------------------
+
+
+def test_poll_after_push_within_window_dedupes_cross_path(tmp_path, controller):
+    arm = ARM(
+        controller=controller,
+        rate_limiter=TokenBucket(capacity=2, period=60.0),  # 2nd call must not be rate-limited either
+        audit_log_path=tmp_path / "audit.jsonl",
+        allow_list_path=tmp_path / "critical_assets.yml",
+        trigger_dedupe_db_path=tmp_path / "trigger_dedupe.sqlite3",
+    )
+    base = {"host": "airdr-target", "entity": "ml-entity-1", "risk_tier": "medium", "process_id": 1}
+
+    push = arm.handle_trigger({**base, "source": "event_driven_push"})
+    assert push["status"] == "executed"  # PB-02 auto-executes
+
+    # The token bucket has already refilled (period=0.01s) by the time this
+    # fires - without the cross-path check, this would create a SECOND,
+    # genuinely duplicate PB-02 execution instead of deduping.
+    poll = arm.handle_trigger({**base, "trigger_timestamp": "a-different-timestamp"})
+    assert poll["status"] == "deduped"
+    assert poll["action_id"] == push["action_id"]
+    assert len(arm.store.all()) == 1  # still exactly one real action record
+    assert len(controller.calls) == 2  # snapshot + update_policy, from the ONE real execution only
+
+
+def test_push_repeating_its_own_trigger_is_not_cross_path_deduped(tmp_path, controller):
+    """The asymmetry is load-bearing: a push-sourced trigger must NEVER
+    dedupe against another push-sourced trigger via this mechanism (that's
+    the existing TokenBucket's job, already covered by
+    test_rate_limit_rejects_burst_for_same_entity) - only a NON-push-sourced
+    trigger finding a recent push-sourced one should ever match."""
+    arm = ARM(
+        controller=controller,
+        rate_limiter=TokenBucket(capacity=1, period=60.0),
+        audit_log_path=tmp_path / "audit.jsonl",
+        allow_list_path=tmp_path / "critical_assets.yml",
+        trigger_dedupe_db_path=tmp_path / "trigger_dedupe.sqlite3",
+    )
+    base = {"host": "airdr-target", "entity": "ml-entity-2", "risk_tier": "medium", "process_id": 2}
+
+    first = arm.handle_trigger({**base, "source": "event_driven_push", "trigger_timestamp": "t1"})
+    second = arm.handle_trigger({**base, "source": "event_driven_push", "trigger_timestamp": "t2"})
+
+    assert first["status"] == "executed"
+    assert second["status"] == "rate_limited"  # NOT "deduped" - the ordinary token bucket caught it
+
+
+def test_cross_path_dedup_never_applies_to_honeyfile_triggers(tmp_path, controller):
+    """Scoped away from the honey-file path on purpose - it already has its
+    own working dedup via Wazuh's real redelivery timestamp
+    (arm-trigger.py), proven live before this task; this mechanism must
+    never interfere with it."""
+    arm = ARM(
+        controller=controller,
+        rate_limiter=TokenBucket(capacity=2, period=60.0),  # 2nd call must not be rate-limited either
+        audit_log_path=tmp_path / "audit.jsonl",
+        allow_list_path=tmp_path / "critical_assets.yml",
+        trigger_dedupe_db_path=tmp_path / "trigger_dedupe.sqlite3",
+    )
+    base = {
+        "host": "airdr-target",
+        "entity": "honeyfile-entity",
+        "honeyfile_triggered": True,
+        "signals": ["honeyfile"],
+    }
+
+    first = arm.handle_trigger({**base, "source": "event_driven_push", "trigger_timestamp": "t1"})
+    second = arm.handle_trigger({**base, "trigger_timestamp": "t2"})
+
+    assert first["status"] == "pending_approval"  # PB-04, always gated
+    assert second["status"] == "pending_approval"  # a genuinely new record, NOT deduped
+    assert second["action_id"] != first["action_id"]
+    assert len(arm.store.all()) == 2
+
+
+def test_cross_path_dedup_expires_after_window(tmp_path, controller):
+    from backend.arm import TriggerDedupeStore
+
+    clock = {"t": 1000.0}
+    dedupe_store = TriggerDedupeStore(
+        db_path=tmp_path / "trigger_dedupe.sqlite3",
+        window_seconds=60.0,
+        clock=lambda: clock["t"],
+    )
+    arm = ARM(
+        controller=controller,
+        rate_limiter=TokenBucket(capacity=2, period=60.0),  # 2nd call must not be rate-limited either
+        audit_log_path=tmp_path / "audit.jsonl",
+        allow_list_path=tmp_path / "critical_assets.yml",
+        trigger_dedupe_store=dedupe_store,
+    )
+    base = {"host": "airdr-target", "entity": "ml-entity-3", "risk_tier": "medium", "process_id": 3}
+
+    push = arm.handle_trigger({**base, "source": "event_driven_push", "trigger_timestamp": "t1"})
+    assert push["status"] == "executed"
+
+    clock["t"] += 61.0  # past window_seconds
+    poll = arm.handle_trigger({**base, "trigger_timestamp": "t2"})
+    assert poll["status"] == "executed"  # a genuinely new incident, not deduped
+    assert poll["action_id"] != push["action_id"]
 
 
 def test_rate_limit_is_per_entity(arm, controller):

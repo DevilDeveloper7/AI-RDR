@@ -74,7 +74,13 @@ def load() -> tuple[pl.DataFrame, dict]:
     n_in = df.height
 
     parsed = pl.DataFrame([_parse_row(rf) for rf in df["raw_fields"].to_list()])
-    df = pl.concat([df, parsed], how="horizontal_extend")
+    # Real bug found writing this module's first test coverage, 2026-10-15:
+    # "horizontal_extend" is not a valid pl.concat `how=` value in the
+    # installed polars (1.33.1 - confirmed directly: raises ValueError
+    # listing the real accepted values) - load() would have crashed the
+    # instant it was actually run. "horizontal" is what was meant (append
+    # parsed's columns onto df side-by-side, row-for-row).
+    df = pl.concat([df, parsed], how="horizontal")
 
     n_write = int(df["is_write"].sum())
     n_write_with_entropy = int(df["entropy_bits"].is_not_null().sum())

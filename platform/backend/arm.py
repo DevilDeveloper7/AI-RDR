@@ -54,6 +54,22 @@ DEFAULT_AUDIT_LOG_PATH = Path(__file__).resolve().parent / "audit_log.jsonl"
 # docstring.
 _AUTO_EXECUTE_PLAYBOOK_ID = "PB-02"
 
+# Denial-reason vocabulary (task "human-feedback training loop", 2026-10-15;
+# planning/human-feedback-training-loop-spec.md). ONLY "false_positive" is a
+# trusted signal that the underlying ML detection itself was wrong - the
+# distinction the user explicitly asked for: a denial can mean either "this
+# detection was wrong" (a real negative training label) or "the detection
+# was real, I just disagree with THIS playbook's response" (not a detection-
+# correctness signal at all, and must never be treated as one). `deny()`
+# accepts any string (an analyst's own free-text note is still valuable
+# audit trail) - only this exact literal is ever trusted by the training
+# export below (pipeline/features/live_airdr_human_feedback.py), matching
+# this codebase's "never fabricate/guess a label" discipline elsewhere
+# (compare ActionStore's own never-raise-vs-trust-the-contract reasoning).
+DENIAL_REASON_FALSE_POSITIVE = "false_positive"
+DENIAL_REASON_WRONG_PLAYBOOK = "wrong_playbook"
+DENIAL_REASON_OTHER = "other"
+
 
 def compute_action_id(playbook_id: str, entity: str, host: str, trigger_timestamp: str) -> str:
     """action_id = sha256(playbook_id + entity + host + trigger_timestamp)[:16]
@@ -78,7 +94,30 @@ def compute_action_id(playbook_id: str, entity: str, host: str, trigger_timestam
 
 
 class ActionStore:
-    """Abstract store for action records, keyed by action_id."""
+    """Abstract store for action records, keyed by action_id.
+
+    **Never-raise contract (load-bearing, not advisory - same wording as
+    `CaseStore`/`ThreatIntelCache`'s own docstrings; added here 2026-10-15,
+    retrofitted into `OpenSearchActionStore` below rather than built in
+    from the start - disclosed in `planning/testing-validation-report.md`
+    §6.3 as a known inconsistency until this fix, and already caused one
+    real incident this session: a stale credential's 401 propagated
+    through `raise_for_status()` as an uncaught 500 on the entire
+    `/api/arm/trigger` call, not a graceful degraded-mode response)**:
+    `get()` and `all()` must never raise for an ordinary backend failure -
+    connection error, timeout, a non-2xx/404 response, or an unparseable
+    body. `get()` must return `None` and `all()` must return `[]` in those
+    cases, identical to "nothing found"; `put()` must silently no-op.
+
+    This does trade away a guarantee: a transient GET failure during
+    `ARM.handle_trigger()`'s own action_id dedup check is now
+    indistinguishable from "no existing action", so a genuinely transient
+    OpenSearch blip could in principle let a duplicate action through
+    during that one request. Accepted deliberately - the alternative
+    (every transient OpenSearch hiccup 500s the entire trigger-handling
+    path, as it did live) is strictly worse, and this is the same
+    disclosed tradeoff `CaseStore`'s own docstring already makes for
+    exactly this reason."""
 
     def get(self, action_id: str) -> Optional[Dict[str, Any]]:
         raise NotImplementedError
@@ -145,7 +184,16 @@ class OpenSearchActionStore(ActionStore):
 
     One document per `action_id` (used as `_id`, so `put()` on an existing
     action_id is an overwrite/update - matching `InMemoryActionStore`'s own
-    dict-keyed-by-action_id semantics exactly)."""
+    dict-keyed-by-action_id semantics exactly).
+
+    **Never-raise, matching `ActionStore`'s own contract above** (real fix,
+    2026-10-15 - this class originally raised via bare `raise_for_status()`
+    calls, predating that contract; already caused one real incident this
+    session - a stale `irdp-writer`-adjacent credential's 401 propagated as
+    an uncaught 500 on `/api/arm/trigger` instead of degrading. Mirrors
+    `OpenSearchCaseStore`'s exact pattern: no `raise_for_status()`, explicit
+    `Timeout`/`RequestException` handling, explicit non-2xx/404 handling,
+    explicit unparseable-body handling."""
 
     def __init__(
         self,
@@ -164,42 +212,85 @@ class OpenSearchActionStore(ActionStore):
         self.index = index
         self.verify_ssl = verify_ssl
         self.timeout = timeout
+        # Real perf fix (backend-wide latency audit, 2026-10-15): every
+        # Real*/OpenSearch* class in this codebase previously called bare
+        # `requests.get/post/put()`, opening a brand-new TCP+TLS connection
+        # on every single call - a real, avoidable cost on EVERY OpenSearch
+        # round trip (this store alone is hit at least twice per trigger:
+        # the action_id dedup GET, then the record PUT). One `Session` per
+        # store instance (itself long-lived - constructed once at
+        # `create_app()` time, never per-request) gives real HTTP
+        # keep-alive/connection pooling instead - `requests.Session` is
+        # documented thread-safe for concurrent use from multiple threads,
+        # which matters since `backend/app.py` runs multi-threaded (Flask's
+        # own `run()` default - see that module's own comment).
+        self._session = requests.Session()
+        self._session.auth = (username, password)
+        self._session.verify = verify_ssl
 
     def _url(self, path: str) -> str:
         return f"https://{self.host}:{self.port}/{path}"
 
     def get(self, action_id: str) -> Optional[Dict[str, Any]]:
-        resp = requests.get(
-            self._url(f"{self.index}/_doc/{action_id}"),
-            auth=(self.username, self.password),
-            verify=self.verify_ssl,
-            timeout=self.timeout,
-        )
+        try:
+            resp = self._session.get(
+                self._url(f"{self.index}/_doc/{action_id}"),
+                timeout=self.timeout,
+            )
+        except requests.exceptions.Timeout:
+            return None  # degraded mode - treat exactly like a miss
+        except requests.exceptions.RequestException:
+            return None
+
         if resp.status_code == 404:
             return None
-        resp.raise_for_status()
-        return resp.json()["_source"]
+        if resp.status_code >= 400:
+            # Any other non-2xx response (401/403/500, etc.) - a backend
+            # failure, not a crash. No raise_for_status() here (that's
+            # exactly the bug being fixed - see class docstring).
+            return None
+
+        try:
+            return resp.json()["_source"]
+        except (ValueError, KeyError, TypeError):
+            # 2xx but an unparseable/unexpected body shape - still a
+            # failure, not a crash.
+            return None
 
     def put(self, record: Dict[str, Any]) -> None:
-        resp = requests.put(
-            self._url(f"{self.index}/_doc/{record['action_id']}"),
-            auth=(self.username, self.password),
-            verify=self.verify_ssl,
-            timeout=self.timeout,
-            json=record,
-        )
-        resp.raise_for_status()
+        try:
+            resp = self._session.put(
+                self._url(f"{self.index}/_doc/{record['action_id']}"),
+                timeout=self.timeout,
+                json=record,
+            )
+        except requests.exceptions.Timeout:
+            return  # silently no-op - never-raise contract (see ActionStore)
+        except requests.exceptions.RequestException:
+            return
+
+        if resp.status_code >= 400:
+            return
 
     def all(self) -> List[Dict[str, Any]]:
-        resp = requests.post(
-            self._url(f"{self.index}/_search"),
-            auth=(self.username, self.password),
-            verify=self.verify_ssl,
-            timeout=self.timeout,
-            json={"size": 10000, "query": {"match_all": {}}},
-        )
-        resp.raise_for_status()
-        return [hit["_source"] for hit in resp.json()["hits"]["hits"]]
+        try:
+            resp = self._session.post(
+                self._url(f"{self.index}/_search"),
+                timeout=self.timeout,
+                json={"size": 10000, "query": {"match_all": {}}},
+            )
+        except requests.exceptions.Timeout:
+            return []
+        except requests.exceptions.RequestException:
+            return []
+
+        if resp.status_code >= 400:
+            return []
+
+        try:
+            return [hit["_source"] for hit in resp.json()["hits"]["hits"]]
+        except (ValueError, KeyError, TypeError):
+            return []
 
 
 class TokenBucket:
@@ -231,6 +322,144 @@ class TokenBucket:
             return True
 
 
+DEFAULT_TRIGGER_DEDUPE_DB_PATH = Path(__file__).resolve().parent / "arm_trigger_dedupe.sqlite3"
+
+DEFAULT_TRIGGER_DEDUPE_WINDOW_SECONDS = 120.0
+"""Disclosed judgment call, no real incident data to tune this precisely
+(same category of guess as DEFAULT_THRESHOLD/confidence_level_for's bands/
+PathPredict's DEFAULT_DECAY) - picked to comfortably cover IRDP's normal
+10s poll cadence and the backlog-catchup batches actually observed live
+(tens of seconds, not minutes) during the 2026-10-15 event-driven-ingest
+rehearsal, without being so long that a genuinely NEW signal for the same
+entity (e.g. a later, separate escalation) risks being silently swallowed."""
+
+
+class TriggerDedupeStore:
+    """Closes a real gap found live 2026-10-15 (planning/ml-event-driven-
+    architecture-spec.md's "Implementation + live validation" section):
+    IRDP's poll and the event-driven push path (`backend/live_ingest.py`)
+    can independently (re)discover the SAME real ML-anomaly incident and
+    each build a trigger with its OWN freshly-generated `trigger_timestamp`
+    (neither has ever set one explicitly - see `compute_action_id()`'s own
+    docstring: "if a caller omits trigger_timestamp... retries will NOT
+    dedupe - documented, not silently wrong"). Only ARM's existing
+    per-entity `TokenBucket` protected against this in practice, and only
+    because its 60s window happened to be wider than every real lag
+    observed - an accident of timing, not a guarantee.
+
+    This store does NOT try to make the two paths' windowing computations
+    agree on a shared timestamp (push and poll build their `(sample_id,
+    process_id)`-relative `t_seconds` from different, not-reliably-
+    comparable batches - see `ml_scoring.build_windowing_frame()`'s own
+    docstring on why `t_seconds` is relative to "this row's OWN group's
+    earliest timestamp" rather than any shared absolute clock). Instead it
+    records, explicitly, "a push-sourced action already exists for this
+    (entity, playbook_id) as of this real wall-clock moment" - `ARM.
+    handle_trigger()` consults it ONLY when the INCOMING trigger is NOT
+    itself push-sourced (see that method's own comment for why this
+    asymmetry matters: it must never intercept the event-driven push
+    path's OWN repeated debounce-tick triggers, which the existing
+    `TokenBucket` already handles correctly and
+    `test_rate_limit_rejects_burst_for_same_entity` already locks in) -
+    this is specifically "has the FASTER path already handled what the
+    SLOWER, catch-up path is now re-discovering," not a general
+    same-entity rate limit (ARM already has one of those).
+
+    SQLite, not OpenSearch, deliberately: ARM only ever runs as one
+    process on one host (no horizontal scaling in this project, same
+    assumption `TokenBucket`'s own docstring already makes about not
+    needing Redis) - a local file gives the restart-survival
+    `InMemoryActionStore` was replaced for (see `OpenSearchActionStore`'s
+    own docstring on that real 2026-09-29 incident) with zero added
+    network latency per trigger and zero new OpenSearch credential/index to
+    provision, unlike a third option considered (querying `ActionStore.
+    all()` on every trigger) which would add a real round trip to the one
+    code path this whole feature exists to make faster.
+
+    Never raises (same never-raise discipline as `ThreatIntelCache`): a
+    dedup-ledger failure of any kind must degrade to "treat this as a new,
+    undeduped trigger" - losing this protection for one trigger is far
+    better than letting an auxiliary concern crash the primary ARM flow.
+    """
+
+    def __init__(
+        self,
+        db_path: Optional[Path] = None,
+        window_seconds: float = DEFAULT_TRIGGER_DEDUPE_WINDOW_SECONDS,
+        clock: Any = time.time,
+    ) -> None:
+        import sqlite3
+
+        self.window_seconds = window_seconds
+        # Injectable, defaulting to the real `time.time` - NOT something a
+        # test should reach by monkeypatching the shared stdlib `time`
+        # module (see backend/live_ingest.py's LiveWindowBuffer docstring
+        # for the real hang that approach caused elsewhere in this same
+        # codebase).
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(str(db_path or DEFAULT_TRIGGER_DEDUPE_DB_PATH), check_same_thread=False)
+        # WAL mode + a real busy_timeout (backend-wide latency audit,
+        # 2026-10-15, done while evaluating gunicorn - unlike `threaded=
+        # True`'s in-process threads, gunicorn's worker MODEL is multiple
+        # separate OS processes, each opening its OWN connection to this
+        # SAME file. SQLite's default rollback-journal mode serializes
+        # writers and can raise "database is locked" under real
+        # cross-process write contention; WAL mode lets readers and the
+        # one active writer proceed concurrently, and busy_timeout makes a
+        # genuinely-contended write retry (up to 5s) instead of failing
+        # immediately - this store's own `find_recent_push_trigger()`/
+        # `record_push_trigger()` already treat any failure as a miss/
+        # no-op, so this is pure robustness, not a behavior change.
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA busy_timeout=5000")
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS trigger_dedupe ("
+            "entity TEXT NOT NULL, playbook_id TEXT NOT NULL, "
+            "action_id TEXT NOT NULL, created_epoch REAL NOT NULL, "
+            "PRIMARY KEY (entity, playbook_id))"
+        )
+        self._conn.commit()
+
+    def find_recent_push_trigger(self, entity: str, playbook_id: str) -> Optional[str]:
+        """Returns the `action_id` of a still-live (not yet expired)
+        push-sourced trigger recorded for (entity, playbook_id), or `None`
+        on a miss - including an expired entry or any backend failure,
+        which must both behave exactly like a miss."""
+        try:
+            with self._lock:
+                row = self._conn.execute(
+                    "SELECT action_id, created_epoch FROM trigger_dedupe WHERE entity = ? AND playbook_id = ?",
+                    (entity, playbook_id),
+                ).fetchone()
+        except Exception:
+            return None
+        if row is None:
+            return None
+        action_id, created_epoch = row
+        if self._clock() - created_epoch >= self.window_seconds:
+            return None  # expired - treat exactly like a miss
+        return action_id
+
+    def record_push_trigger(self, entity: str, playbook_id: str, action_id: str) -> None:
+        """Records that a push-sourced trigger just created `action_id` for
+        (entity, playbook_id), to be found by `find_recent_push_trigger()`
+        until `window_seconds` elapse. Silently no-ops on any backend
+        failure - a lost dedup-ledger write is low-stakes (worst case, the
+        existing `TokenBucket` still catches a same-window repeat; see this
+        class's own docstring), never allowed to propagate."""
+        try:
+            with self._lock:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO trigger_dedupe (entity, playbook_id, action_id, created_epoch) "
+                    "VALUES (?, ?, ?, ?)",
+                    (entity, playbook_id, action_id, self._clock()),
+                )
+                self._conn.commit()
+        except Exception:
+            pass
+
+
 def load_allow_list(path: Path) -> Dict[str, List[str]]:
     """Static allow-list of host/path patterns that can never be auto-executed
     against, regardless of tier (arm-playbooks-spec.md's allow-list design).
@@ -248,24 +477,183 @@ def host_is_allow_listed(host: str, allow_list: Dict[str, List[str]]) -> bool:
     return any(fnmatch.fnmatch(host, pattern) for pattern in allow_list.get("hosts", []))
 
 
+class ResponseAuditWriter:
+    """Abstract writer for one real `ai-rdr-response-audit-*` document per
+    audit event - the real OpenSearch backing `AuditLog`'s own docstring has
+    pointed at ("task 4.1's ai-rdr-response-audit-* OpenSearch mappings")
+    since this module was first written. Plain NotImplementedError methods,
+    not an `abc.ABC` - matching this file's own `ActionStore`'s existing
+    convention, not AICM's (a different module, different established
+    style)."""
+
+    def write(self, doc: Dict[str, Any]) -> None:
+        raise NotImplementedError
+
+
+# Maps AuditLog's own free-form `event` values (the only vocabulary this
+# module has ever used - see every `self.audit.write({"event": ..., ...})`
+# call site above) onto the SDD's `action_status` field. Judgment call, same
+# disclosed-guess discipline as every other field the SDD leaves untyped
+# (see setup_airdr_index_mappings.yml's own "judgment call" comments for
+# action_id/action_type/target_entity/executed_by/rollback_status - none of
+# these 5 are typed OR given a value vocabulary in the SDD either).
+_EVENT_ACTION_STATUS = {
+    "trigger_logged_only": "logged_only",
+    "trigger_deduped": "deduped",
+    "trigger_rate_limited": "rate_limited",
+    "playbook_selected": "pending_approval",
+    "playbook_executed": "executed",
+    "action_approved": "approved",
+    "action_denied": "denied",
+    "action_undone": "undone",
+}
+
+
+def _rollback_status_from_undo_results(undo_results: Optional[List[Dict[str, Any]]]) -> Optional[str]:
+    """Collapses `undo()`'s own per-step `undo_results` list (each step
+    independently reversed/not_reversible/unknown/failed/skipped - see
+    `ARM.undo()`) into one `rollback_status` value for this single audit
+    row, since the SDD's data dictionary gives this field no structure
+    beyond a bare `keyword`. "reversed" only when every step that was
+    actually attempted succeeded; "partial" when the results are mixed;
+    "failed" only when every step failed - an honest rollup, not hiding a
+    partial rollback behind an optimistic single word."""
+    if not undo_results:
+        return None
+    statuses = {r.get("status") for r in undo_results}
+    if statuses <= {"reversed", "not_reversible"}:
+        return "reversed"
+    if statuses == {"failed"}:
+        return "failed"
+    return "partial"
+
+
+def _event_to_response_audit_doc(event: Dict[str, Any]) -> Dict[str, Any]:
+    """Translates one of `AuditLog.write()`'s own free-form event dicts (see
+    every call site above - `{"event": ..., "action_id": ..., ...}`, shape
+    varies per event type) into the SDD's named `ai-rdr-response-audit-*`
+    schema (setup_airdr_index_mappings.yml: action_id/action_type/
+    action_status/target_entity/executed_by/rollback_status/playbook_id).
+
+    `executed_by` is a disclosed stand-in, always `"system"` - no analyst/
+    operator identity concept exists anywhere in ARM today (the real
+    `/api/actions/<id>/approve`/`/deny` HTTP calls carry no user_id, unlike
+    AICM's own already-disclosed `context.get("user_id")` stand-in
+    elsewhere in this codebase); this is the honest value until a real
+    identity mechanism exists, not a fabricated name.
+
+    `target_entity` falls back through `entity` -> `host` -> the nested
+    `trigger` payload's own `entity`/`host` (the `trigger_logged_only`/
+    `trigger_deduped`/`trigger_rate_limited` events carry these one level
+    deeper than the others - see their own call sites)."""
+    event_type = event.get("event", "unknown")
+    trigger = event.get("trigger") or {}
+    target_entity = event.get("entity") or event.get("host") or trigger.get("entity") or trigger.get("host")
+    return {
+        "action_id": event.get("action_id"),
+        "action_type": event_type,
+        "action_status": _EVENT_ACTION_STATUS.get(event_type, event_type),
+        "playbook_id": event.get("playbook_id"),
+        "target_entity": target_entity,
+        "executed_by": "system",
+        "rollback_status": _rollback_status_from_undo_results(event.get("undo_results")),
+    }
+
+
+class OpenSearchResponseAuditWriter(ResponseAuditWriter):
+    """Real implementation, backed by the SDD's own named, *immutable,
+    append-only* index (`ai-rdr-response-audit-*` - deliberately NOT a
+    single concrete index: unlike `OpenSearchActionStore`/
+    `OpenSearchCaseStore`, which each need one fixed name for a get/put-by-
+    id call, this writer never reads anything back - one real audit event
+    becomes one new document with an OpenSearch-assigned id, matching
+    `backend/irdp/writer.py`'s `OpenSearchEventWriter` exactly (also
+    append-only, also daily-rotating, same `{prefix}-{YYYY.MM.DD}` index
+    naming - the correct precedent here, not the keyed stores).
+
+    Never-raise discipline (see `ResponseAuditWriter`'s own implied
+    contract via `AuditLog.write()`'s callers, none of which expect or
+    handle an exception from an audit write): a lost audit row is a real,
+    disclosed cost - same tier as `IncidentTrackerStore`'s own "what's the
+    worst case" reasoning - but must never be allowed to break the actual
+    ARM operation (`handle_trigger`/`approve`/`deny`/`undo`) it's auditing
+    in the first place. No `raise_for_status()`, explicit `Timeout`/
+    `RequestException`/non-2xx handling - the same discipline this
+    project's own `OpenSearchThreatIntelCache` had to be retrofitted with
+    after shipping without it (task 4.3b); built in here from the start."""
+
+    def __init__(
+        self,
+        host: str,
+        username: str,
+        password: str,
+        port: int = 9200,
+        index_prefix: str = "ai-rdr-response-audit",
+        verify_ssl: bool = False,
+        timeout: float = 10.0,
+    ) -> None:
+        self.host = host
+        self.username = username
+        self.password = password
+        self.port = port
+        self.index_prefix = index_prefix
+        self.verify_ssl = verify_ssl
+        self.timeout = timeout
+        # Real perf fix - see OpenSearchActionStore.__init__'s own comment
+        # for the full reasoning (this class is the OTHER write that fires
+        # on every single ARM audit event - connection reuse matters here
+        # at least as much).
+        self._session = requests.Session()
+        self._session.auth = (username, password)
+        self._session.verify = verify_ssl
+
+    def _index_name(self) -> str:
+        import datetime
+
+        today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y.%m.%d")
+        return f"{self.index_prefix}-{today}"
+
+    def write(self, doc: Dict[str, Any]) -> None:
+        try:
+            self._session.post(
+                f"https://{self.host}:{self.port}/{self._index_name()}/_doc",
+                timeout=self.timeout,
+                json=doc,
+            )
+        except requests.exceptions.Timeout:
+            return
+        except requests.exceptions.RequestException:
+            return
+        # Any status code (2xx or not) ends here - never-raise, and there's
+        # no caller-visible return value to report a non-2xx through either
+        # (see class docstring: a lost audit row is disclosed, not fatal).
+
+
 class AuditLog:
     """Append-only JSON-lines audit log - the explicit local-file interim
-    arm-playbooks-spec.md calls for (task 4.1's ai-rdr-response-audit-*
-    OpenSearch mappings don't exist yet); same pattern the earlier e2e smoke
-    test used (planning/e2e-smoke-test-progress.md). Swap for a real
-    OpenSearch writer once those mappings land - callers only depend on
-    `.write(event_dict)`."""
+    arm-playbooks-spec.md calls for. Always writes the local file (every
+    test and every current caller depends on this remaining true); when a
+    real `response_audit_writer` is given (task 4.1 Phase B, Ansible
+    credential `setup_airdr_aicm_opensearch.yml`'s sibling), ALSO translates
+    and writes a real `ai-rdr-response-audit-*` document per event, via
+    `_event_to_response_audit_doc()`. Dual-write, not a swap - local-file
+    tests/dev stay exactly as they were; only a caller that actually passes
+    a real writer (i.e. production, once deployed) gets the real index
+    write too. Callers only ever depend on `.write(event_dict)`."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, response_audit_writer: Optional[ResponseAuditWriter] = None):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self.response_audit_writer = response_audit_writer
 
     def write(self, event: Dict[str, Any]) -> None:
         record = {"logged_at": actions.now_iso(), **event}
         with self._lock:
             with open(self.path, "a") as f:
                 f.write(json.dumps(record, default=str) + "\n")
+        if self.response_audit_writer is not None:
+            self.response_audit_writer.write(_event_to_response_audit_doc(record))
 
 
 def select_playbook(trigger: Dict[str, Any]) -> Optional[playbooks.Playbook]:
@@ -305,12 +693,18 @@ class ARM:
         rate_limiter: Optional[TokenBucket] = None,
         allow_list_path: Optional[Path] = None,
         audit_log_path: Optional[Path] = None,
+        response_audit_writer: Optional[ResponseAuditWriter] = None,
+        trigger_dedupe_store: Optional[TriggerDedupeStore] = None,
+        trigger_dedupe_db_path: Optional[Path] = None,
     ):
         self.controller = controller
         self.store = action_store or InMemoryActionStore()
         self.rate_limiter = rate_limiter or TokenBucket(capacity=1, period=60.0)
         self.allow_list = load_allow_list(Path(allow_list_path or DEFAULT_ALLOW_LIST_PATH))
-        self.audit = AuditLog(Path(audit_log_path or DEFAULT_AUDIT_LOG_PATH))
+        self.audit = AuditLog(Path(audit_log_path or DEFAULT_AUDIT_LOG_PATH), response_audit_writer)
+        self.trigger_dedupe = trigger_dedupe_store or TriggerDedupeStore(
+            Path(trigger_dedupe_db_path or DEFAULT_TRIGGER_DEDUPE_DB_PATH)
+        )
 
     def handle_trigger(self, trigger: Dict[str, Any]) -> Dict[str, Any]:
         host = trigger.get("host")
@@ -335,8 +729,52 @@ class ARM:
         if existing is not None:
             # Dedupe before consuming a rate-limit token: a redelivered/
             # retried trigger is the "same" event, not a new invocation.
-            self.audit.write({"event": "trigger_deduped", "action_id": action_id})
+            self.audit.write(
+                {
+                    "event": "trigger_deduped",
+                    "action_id": action_id,
+                    "playbook_id": existing.get("playbook_id"),
+                    "entity": existing.get("entity"),
+                    "host": existing.get("host"),
+                }
+            )
             return {"status": "deduped", "action_id": action_id, "existing_status": existing["status"]}
+
+        # Cross-path dedup (task ml-event-driven-ingest's disclosed gap,
+        # 2026-10-15 - see TriggerDedupeStore's own docstring for the full
+        # reasoning). Deliberately asymmetric: only checked when the
+        # INCOMING trigger is NOT itself push-sourced, so this can only
+        # ever catch "a slower path (IRDP's poll) is re-discovering what
+        # the event-driven push path already handled" - never the push
+        # path's own repeated debounce-tick triggers for the same still-
+        # open window, which the existing TokenBucket below already
+        # handles correctly (and which
+        # test_rate_limit_rejects_burst_for_same_entity already locks in -
+        # that test never sets "source", so it can never match here).
+        # Scoped away from honey-file triggers too: that path already has
+        # its own working dedup via Wazuh's own redelivery timestamp
+        # (arm-trigger.py sets trigger_timestamp from the real alert), and
+        # was proven live before this task - not to be touched by it.
+        signals = trigger.get("signals") or []
+        is_honeyfile = bool(trigger.get("honeyfile_triggered") or "honeyfile" in signals)
+        is_push_sourced = trigger.get("source") == "event_driven_push"
+        if not is_honeyfile and not is_push_sourced:
+            recent_action_id = self.trigger_dedupe.find_recent_push_trigger(entity, playbook.id)
+            if recent_action_id is not None:
+                recent_record = self.store.get(recent_action_id)
+                self.audit.write(
+                    {
+                        "event": "trigger_deduped_cross_path",
+                        "action_id": recent_action_id,
+                        "entity": entity,
+                        "playbook_id": playbook.id,
+                    }
+                )
+                return {
+                    "status": "deduped",
+                    "action_id": recent_action_id,
+                    "existing_status": recent_record["status"] if recent_record else "unknown",
+                }
 
         if not self.rate_limiter.allow(entity):
             self.audit.write(
@@ -376,6 +814,12 @@ class ARM:
             }
         )
 
+        if is_push_sourced and not is_honeyfile:
+            # Recorded AFTER store.put() - only a genuinely NEW action
+            # (one that passed every dedup/rate-limit check above) should
+            # ever be findable by a later cross-path lookup.
+            self.trigger_dedupe.record_push_trigger(entity, playbook.id, action_id)
+
         if auto_execute:
             self._execute(record)
             return {
@@ -395,7 +839,16 @@ class ARM:
         record["status"] = "executed"
         record["executed_at"] = actions.now_iso()
         self.store.put(record)
-        self.audit.write({"event": "playbook_executed", "action_id": record["action_id"], "results": results})
+        self.audit.write(
+            {
+                "event": "playbook_executed",
+                "action_id": record["action_id"],
+                "results": results,
+                "playbook_id": record["playbook_id"],
+                "entity": record["entity"],
+                "host": record["host"],
+            }
+        )
         self._update_case(results)
 
     def _update_case(self, results: List[Dict[str, Any]]) -> None:
@@ -430,11 +883,35 @@ class ARM:
                 "action_id": action_id,
                 "reason": f"action is '{record['status']}', not pending_approval",
             }
+        # human_decision (task "human-feedback training loop", 2026-10-15):
+        # the ONE field that distinguishes "a human explicitly confirmed
+        # this" from PB-02's own auto-execute path, which never sets it at
+        # all - re-deriving this after the fact from "status==executed"
+        # alone is impossible (both paths end there), so it's recorded
+        # explicitly, here, before persisting - see
+        # pipeline/features/live_airdr_human_feedback.py's own docstring
+        # for why this exact distinction is what makes the eventual
+        # training export trustworthy instead of guessed.
+        record["human_decision"] = "approved"
         self._execute(record)
-        self.audit.write({"event": "action_approved", "action_id": action_id})
+        self.audit.write(
+            {
+                "event": "action_approved",
+                "action_id": action_id,
+                "playbook_id": record["playbook_id"],
+                "entity": record["entity"],
+                "host": record["host"],
+            }
+        )
         return {"status": "executed", "action_id": action_id, "results": record["results"]}
 
-    def deny(self, action_id: str) -> Dict[str, Any]:
+    def deny(self, action_id: str, denial_reason: Optional[str] = None) -> Dict[str, Any]:
+        """`denial_reason` is free-form (an analyst's own note is still
+        useful audit trail even when it isn't one of the 3 named
+        constants) - defaults to `DENIAL_REASON_OTHER` when omitted, never
+        guessed as `DENIAL_REASON_FALSE_POSITIVE` from silence. See this
+        module's own `DENIAL_REASON_*` constants for the real distinction
+        this exists to capture."""
         record = self.store.get(action_id)
         if record is None:
             return {"status": "not_found", "action_id": action_id}
@@ -446,9 +923,20 @@ class ARM:
             }
         record["status"] = "denied"
         record["denied_at"] = actions.now_iso()
+        record["human_decision"] = "denied"
+        record["denial_reason"] = denial_reason or DENIAL_REASON_OTHER
         self.store.put(record)
-        self.audit.write({"event": "action_denied", "action_id": action_id})
-        return {"status": "denied", "action_id": action_id}
+        self.audit.write(
+            {
+                "event": "action_denied",
+                "action_id": action_id,
+                "playbook_id": record["playbook_id"],
+                "entity": record["entity"],
+                "host": record["host"],
+                "denial_reason": record["denial_reason"],
+            }
+        )
+        return {"status": "denied", "action_id": action_id, "denial_reason": record["denial_reason"]}
 
     def undo(self, action_id: str) -> Dict[str, Any]:
         record = self.store.get(action_id)
@@ -496,7 +984,16 @@ class ARM:
         record["undone_at"] = actions.now_iso()
         record["undo_results"] = undo_results
         self.store.put(record)
-        self.audit.write({"event": "action_undone", "action_id": action_id, "undo_results": undo_results})
+        self.audit.write(
+            {
+                "event": "action_undone",
+                "action_id": action_id,
+                "undo_results": undo_results,
+                "playbook_id": record["playbook_id"],
+                "entity": record["entity"],
+                "host": record["host"],
+            }
+        )
         return {"status": "undone", "action_id": action_id, "undo_results": undo_results}
 
     def list_actions(self) -> List[Dict[str, Any]]:

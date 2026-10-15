@@ -194,6 +194,25 @@ def test_cross_directory_frontier_ranks_each_directory_alphabetically(controller
     assert frontier == ["/data/b/z.txt", "/data/a/m.txt", "/data/a/n.txt"]
 
 
+def test_cross_directory_frontier_degrades_gracefully_when_a_directory_no_longer_exists():
+    """Real incident, 2026-10-15 demo rehearsal: a previously-touched
+    directory can stop existing by the time this runs again (cleaned up,
+    removed by a response action, or by the ransomware itself).
+    SSHHostController.list_directory() then raises RuntimeError (ls's own
+    "No such file or directory"), not NotImplementedError - this must
+    degrade to "no entries from that directory", not propagate and crash
+    the caller's entire batch."""
+    controller = MagicMock()
+    controller.list_directory.side_effect = RuntimeError(
+        "SSH command failed (exit 2) on airdr-target: "
+        "'ls -1a /srv/finance/.gone': ls: cannot access '/srv/finance/.gone': No such file or directory"
+    )
+    frontier = pp.cross_directory_frontier(
+        controller, HOST, touched=["/srv/finance/.gone/x.txt"], active_directory="/srv/finance/current",
+    )
+    assert frontier == []
+
+
 # ---------------------------------------------------------------------------
 # Output shape (spec S1)
 # ---------------------------------------------------------------------------
@@ -250,6 +269,28 @@ def test_build_prediction_state_uses_pluggable_callback(controller, allow_list_p
     )
     states = {t["path"]: t["state"] for t in result["targets"]}
     assert states["/data/b.txt"] == "Backed up"
+
+
+def test_build_prediction_degrades_gracefully_when_the_active_directory_no_longer_exists():
+    """Matches cross_directory_frontier's own matching test above - the
+    active directory itself (not just a frontier candidate) can stop
+    existing between poll cycles. Must return a real, usable prediction
+    with zero within-directory targets, not raise and crash the caller's
+    entire batch (backend/irdp/pipeline.py's run_once() has no try/except
+    around this call - a RuntimeError here previously took down every
+    other entity's ML detection/trigger/case/audit write in the same poll,
+    a real incident this test guards against)."""
+    controller = MagicMock()
+    controller.list_directory.side_effect = RuntimeError(
+        "SSH command failed (exit 2) on airdr-target: "
+        "'ls -1a /srv/finance/.gone': ls: cannot access '/srv/finance/.gone': No such file or directory"
+    )
+    tracker = pp.IncidentConfidenceTracker()
+
+    result = pp.build_prediction(
+        controller, HOST, touched=["/srv/finance/.gone/x.txt"], file_mod_rate=1.0, tracker=tracker,
+    )
+    assert result["targets"] == []
 
 
 def test_build_prediction_falls_back_to_cross_directory_once_active_dir_exhausted(controller, allow_list_path):
@@ -368,36 +409,41 @@ def test_in_memory_pathpredict_writer_denormalizes_and_overwrites():
 # Task 3.4b: OpenSearchIncidentTrackerStore - never-raise contract on an
 # ordinary cache-backend failure (built in from the start, mirroring
 # OpenSearchThreatIntelCache's now-fixed implementation, task 4.3b).
+#
+# Patches requests.Session.get/put (not the bare module functions) - task
+# "PathPredict/M2 on the fast path" (2026-10-15) gave this class a
+# long-lived requests.Session for connection reuse, same reasoning as the
+# backend-wide latency audit's other stores.
 # ---------------------------------------------------------------------------
 
 
 def test_opensearch_tracker_store_get_returns_none_on_connection_error():
-    with patch("requests.get", side_effect=requests.exceptions.ConnectionError()):
+    with patch("requests.Session.get", side_effect=requests.exceptions.ConnectionError()):
         store = pp.OpenSearchIncidentTrackerStore(host="opensearch.example", username="u", password="p")
         assert store.get("airdr-target:9001") is None
 
 
 def test_opensearch_tracker_store_get_returns_none_on_timeout():
-    with patch("requests.get", side_effect=requests.exceptions.Timeout()):
+    with patch("requests.Session.get", side_effect=requests.exceptions.Timeout()):
         store = pp.OpenSearchIncidentTrackerStore(host="opensearch.example", username="u", password="p")
         assert store.get("airdr-target:9001") is None
 
 
 def test_opensearch_tracker_store_get_returns_none_on_404():
-    with patch("requests.get", return_value=_opensearch_response(status_code=404)):
+    with patch("requests.Session.get", return_value=_opensearch_response(status_code=404)):
         store = pp.OpenSearchIncidentTrackerStore(host="opensearch.example", username="u", password="p")
         assert store.get("airdr-target:9001") is None
 
 
 def test_opensearch_tracker_store_get_returns_none_on_500_without_raising():
-    with patch("requests.get", return_value=_opensearch_response(status_code=500)):
+    with patch("requests.Session.get", return_value=_opensearch_response(status_code=500)):
         store = pp.OpenSearchIncidentTrackerStore(host="opensearch.example", username="u", password="p")
         # Must not raise - no raise_for_status() anywhere in this path.
         assert store.get("airdr-target:9001") is None
 
 
 def test_opensearch_tracker_store_get_returns_none_on_403_without_raising():
-    with patch("requests.get", return_value=_opensearch_response(status_code=403)):
+    with patch("requests.Session.get", return_value=_opensearch_response(status_code=403)):
         store = pp.OpenSearchIncidentTrackerStore(host="opensearch.example", username="u", password="p")
         assert store.get("airdr-target:9001") is None
 
@@ -405,39 +451,39 @@ def test_opensearch_tracker_store_get_returns_none_on_403_without_raising():
 def test_opensearch_tracker_store_get_returns_none_on_unparseable_body():
     resp = _opensearch_response(status_code=200)
     resp.json.side_effect = ValueError("not json")
-    with patch("requests.get", return_value=resp):
+    with patch("requests.Session.get", return_value=resp):
         store = pp.OpenSearchIncidentTrackerStore(host="opensearch.example", username="u", password="p")
         assert store.get("airdr-target:9001") is None
 
 
 def test_opensearch_tracker_store_get_parses_real_200_response():
     source = {"matched": 2, "total_predictions_made": 3, "touched_so_far": ["/data/a.txt", "/data/b.txt"]}
-    with patch("requests.get", return_value=_opensearch_response(status_code=200, source=source)):
+    with patch("requests.Session.get", return_value=_opensearch_response(status_code=200, source=source)):
         store = pp.OpenSearchIncidentTrackerStore(host="opensearch.example", username="u", password="p")
         got = store.get("airdr-target:9001")
     assert got == pp.IncidentState(matched=2, total_predictions_made=3, touched_so_far=["/data/a.txt", "/data/b.txt"])
 
 
 def test_opensearch_tracker_store_put_does_not_raise_on_connection_error():
-    with patch("requests.put", side_effect=requests.exceptions.ConnectionError()):
+    with patch("requests.Session.put", side_effect=requests.exceptions.ConnectionError()):
         store = pp.OpenSearchIncidentTrackerStore(host="opensearch.example", username="u", password="p")
         store.put("airdr-target:9001", pp.IncidentState())  # must not raise
 
 
 def test_opensearch_tracker_store_put_does_not_raise_on_timeout():
-    with patch("requests.put", side_effect=requests.exceptions.Timeout()):
+    with patch("requests.Session.put", side_effect=requests.exceptions.Timeout()):
         store = pp.OpenSearchIncidentTrackerStore(host="opensearch.example", username="u", password="p")
         store.put("airdr-target:9001", pp.IncidentState())
 
 
 def test_opensearch_tracker_store_put_does_not_raise_on_500_without_raising():
-    with patch("requests.put", return_value=_opensearch_response(status_code=500)):
+    with patch("requests.Session.put", return_value=_opensearch_response(status_code=500)):
         store = pp.OpenSearchIncidentTrackerStore(host="opensearch.example", username="u", password="p")
         store.put("airdr-target:9001", pp.IncidentState())
 
 
 def test_opensearch_tracker_store_put_sends_expected_doc():
-    with patch("requests.put", return_value=_opensearch_response(status_code=200)) as mock_put:
+    with patch("requests.Session.put", return_value=_opensearch_response(status_code=200)) as mock_put:
         store = pp.OpenSearchIncidentTrackerStore(host="opensearch.example", username="u", password="p")
         state = pp.IncidentState(matched=1, total_predictions_made=2, touched_so_far=["/data/a.txt"])
         store.put("airdr-target:9001", state)
@@ -459,26 +505,26 @@ def test_opensearch_tracker_store_put_sends_expected_doc():
 
 
 def test_opensearch_pathpredict_writer_does_not_raise_on_connection_error():
-    with patch("requests.put", side_effect=requests.exceptions.ConnectionError()):
+    with patch("requests.Session.put", side_effect=requests.exceptions.ConnectionError()):
         writer = pp.OpenSearchPathPredictWriter(host="opensearch.example", username="u", password="p")
         writer.write_prediction("airdr-target", 9001, {"lead": 0, "topk": "0/0", "targets": []})
 
 
 def test_opensearch_pathpredict_writer_does_not_raise_on_timeout():
-    with patch("requests.put", side_effect=requests.exceptions.Timeout()):
+    with patch("requests.Session.put", side_effect=requests.exceptions.Timeout()):
         writer = pp.OpenSearchPathPredictWriter(host="opensearch.example", username="u", password="p")
         writer.write_prediction("airdr-target", 9001, {"lead": 0, "topk": "0/0", "targets": []})
 
 
 def test_opensearch_pathpredict_writer_does_not_raise_on_500_without_raising():
-    with patch("requests.put", return_value=_opensearch_response(status_code=500)):
+    with patch("requests.Session.put", return_value=_opensearch_response(status_code=500)):
         writer = pp.OpenSearchPathPredictWriter(host="opensearch.example", username="u", password="p")
         # Must not raise (no raise_for_status() in this path).
         writer.write_prediction("airdr-target", 9001, {"lead": 0, "topk": "0/0", "targets": []})
 
 
 def test_opensearch_pathpredict_writer_sends_expected_doc_and_id():
-    with patch("requests.put", return_value=_opensearch_response(status_code=200)) as mock_put:
+    with patch("requests.Session.put", return_value=_opensearch_response(status_code=200)) as mock_put:
         writer = pp.OpenSearchPathPredictWriter(host="opensearch.example", username="u", password="p")
         writer.write_prediction("airdr-target", 9001, {"lead": 1, "topk": "1/1", "targets": []})
 

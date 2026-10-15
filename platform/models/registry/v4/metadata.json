@@ -1,6 +1,6 @@
 {
   "version": "v4",
-  "trained_at_utc": "2026-10-14T22:29:26.516588+00:00",
+  "trained_at_utc": "2026-10-15T06:47:48.707276+00:00",
   "window_params": {
     "window_sec": 30,
     "window_group_cols": [
@@ -81,8 +81,8 @@
           "test": 7
         },
         "fleet_siem_homelab": {
-          "train": 1001,
-          "test": 251
+          "train": 192,
+          "test": 48
         }
       }
     },
@@ -90,7 +90,7 @@
       "tracker": "planning/class-imbalance-fix-progress.md",
       "method": "subsample_lidds_benign: bound LID-DS-2019/2021 benign rows' share of the pooled training pool via random (fixed random_state), proportional-across-sources subsampling, upstream of both compute_scale_pos_weight and RF's class_weight=balanced; excluded rows kept as a reported evaluation slice, not discarded. Fixed at v3's already-chosen share for this (v4) run, not re-swept \u2014 see models/registry/v3/metadata.json for that sweep.",
       "chosen_share": 0.01,
-      "achieved_share": 0.009507070384277382,
+      "achieved_share": 0.009907584714012155,
       "lidds_kept_counts": {
         "lidds2019": 203,
         "lidds2021": 35
@@ -104,7 +104,12 @@
       "tracker": "planning/fleet-siem-benign-data-progress.md",
       "method": "subsample_fleet_siem_benign: bound fleet_siem_homelab benign rows' share of the LID-DS-fixed pooled training pool via random (fixed random_state) subsampling, upstream of both compute_scale_pos_weight and RF's class_weight=balanced, applied after subsample_lidds_benign; excluded rows kept as a reported evaluation slice, not discarded",
       "candidate_shares_swept": [
+        0.001,
+        0.002,
+        0.005,
         0.01,
+        0.012,
+        0.015,
         0.02,
         0.05,
         0.1,
@@ -114,11 +119,56 @@
         0.4,
         0.5
       ],
-      "chosen_share": 0.05,
-      "achieved_share": 0.05001198370216506,
-      "fleet_siem_kept": 1252,
-      "fleet_siem_excess": 1434033,
+      "chosen_share": 0.01,
+      "achieved_share": 0.00999084172841562,
+      "fleet_siem_kept": 240,
+      "fleet_siem_excess": 1435045,
       "sweep_summary": [
+        {
+          "target_fleet_siem_benign_share": 0.001,
+          "achieved_fleet_siem_benign_share": 0.0010081492060825003,
+          "apt_fpr": 0.8053921568627451,
+          "en2025_benign_fpr": 0.055891238670694864,
+          "lifecycle_recall": 0.894356005788712,
+          "lidds_exploit_fpr": 0.08782681099084097,
+          "lidds_excess_benign_fpr": 0.1946213586334687,
+          "fleet_siem_excess_benign_fpr": 0.0072300438735533115,
+          "live_busy_score": 0.9494461971796476,
+          "live_quiet_score": 0.7354861611655477,
+          "live_gap": 0.21396003601409996,
+          "live_burst_mean": 0.9379088883277698,
+          "live_burst_min": 0.9089916788614714
+        },
+        {
+          "target_fleet_siem_benign_share": 0.002,
+          "achieved_fleet_siem_benign_share": 0.0020142677297524127,
+          "apt_fpr": 0.7019607843137254,
+          "en2025_benign_fpr": 0.054380664652567974,
+          "lifecycle_recall": 0.894356005788712,
+          "lidds_exploit_fpr": 0.08296419650291424,
+          "lidds_excess_benign_fpr": 0.19120908050748778,
+          "fleet_siem_excess_benign_fpr": 0.007092208464525371,
+          "live_busy_score": 0.949589121819413,
+          "live_quiet_score": 0.7375265621514709,
+          "live_gap": 0.21206255966794207,
+          "live_burst_mean": 0.9503756001268183,
+          "live_burst_min": 0.925652006149292
+        },
+        {
+          "target_fleet_siem_benign_share": 0.005,
+          "achieved_fleet_siem_benign_share": 0.005020500376537528,
+          "apt_fpr": 0.47941176470588237,
+          "en2025_benign_fpr": 0.055891238670694864,
+          "lifecycle_recall": 0.8950795947901592,
+          "lidds_exploit_fpr": 0.0875270607826811,
+          "lidds_excess_benign_fpr": 0.19401383137068276,
+          "fleet_siem_excess_benign_fpr": 0.006494026819215909,
+          "live_busy_score": 0.9531510376349821,
+          "live_quiet_score": 0.7222478295536903,
+          "live_gap": 0.23090320808129183,
+          "live_burst_mean": 0.9580840128990245,
+          "live_burst_min": 0.9487153229133024
+        },
         {
           "target_fleet_siem_benign_share": 0.01,
           "achieved_fleet_siem_benign_share": 0.00999084172841562,
@@ -127,7 +177,42 @@
           "lifecycle_recall": 0.894356005788712,
           "lidds_exploit_fpr": 0.08741049125728559,
           "lidds_excess_benign_fpr": 0.19355818592359333,
-          "fleet_siem_excess_benign_fpr": 0.0064938730144350875
+          "fleet_siem_excess_benign_fpr": 0.0064938730144350875,
+          "live_busy_score": 0.9395188346360392,
+          "live_quiet_score": 0.6222298320521411,
+          "live_gap": 0.31728900258389814,
+          "live_burst_mean": 0.9543029415251582,
+          "live_burst_min": 0.934143341268526
+        },
+        {
+          "target_fleet_siem_benign_share": 0.012,
+          "achieved_fleet_siem_benign_share": 0.012006148477420963,
+          "apt_fpr": 0.46519607843137256,
+          "en2025_benign_fpr": 0.055891238670694864,
+          "lifecycle_recall": 0.8958031837916064,
+          "lidds_exploit_fpr": 0.0893255620316403,
+          "lidds_excess_benign_fpr": 0.19300128593270624,
+          "fleet_siem_excess_benign_fpr": 0.0016494819497754698,
+          "live_busy_score": 0.8873690190315247,
+          "live_quiet_score": 0.7261281034826428,
+          "live_gap": 0.16124091554888187,
+          "live_burst_mean": 0.9314872257709504,
+          "live_burst_min": 0.8811410522460938
+        },
+        {
+          "target_fleet_siem_benign_share": 0.015,
+          "achieved_fleet_siem_benign_share": 0.014993373094764745,
+          "apt_fpr": 0.4568627450980392,
+          "en2025_benign_fpr": 0.05891238670694864,
+          "lifecycle_recall": 0.8972503617945007,
+          "lidds_exploit_fpr": 0.09012489592006662,
+          "lidds_excess_benign_fpr": 0.19978534036714898,
+          "fleet_siem_excess_benign_fpr": 0.0016412030471321458,
+          "live_busy_score": 0.8141243779659271,
+          "live_quiet_score": 0.7392096408750581,
+          "live_gap": 0.07491473709086893,
+          "live_burst_mean": 0.8926453045805296,
+          "live_burst_min": 0.8087113556861878
         },
         {
           "target_fleet_siem_benign_share": 0.02,
@@ -137,7 +222,12 @@
           "lifecycle_recall": 0.8972503617945007,
           "lidds_exploit_fpr": 0.09170691090757702,
           "lidds_excess_benign_fpr": 0.20087888944016363,
-          "fleet_siem_excess_benign_fpr": 0.0016239197100641205
+          "fleet_siem_excess_benign_fpr": 0.0016239197100641205,
+          "live_busy_score": 0.7887906455993652,
+          "live_quiet_score": 0.6733613549878295,
+          "live_gap": 0.11542929061153573,
+          "live_burst_mean": 0.8694252473115922,
+          "live_burst_min": 0.7729302105903626
         },
         {
           "target_fleet_siem_benign_share": 0.05,
@@ -147,7 +237,12 @@
           "lifecycle_recall": 0.9008683068017366,
           "lidds_exploit_fpr": 0.09761865112406327,
           "lidds_excess_benign_fpr": 0.21169287471775297,
-          "fleet_siem_excess_benign_fpr": 0.001617814931734486
+          "fleet_siem_excess_benign_fpr": 0.001617814931734486,
+          "live_busy_score": 0.6285522868633271,
+          "live_quiet_score": 0.6137997149573027,
+          "live_gap": 0.014752571906024414,
+          "live_burst_mean": 0.7125911922852198,
+          "live_burst_min": 0.5701034407615662
         },
         {
           "target_fleet_siem_benign_share": 0.1,
@@ -157,7 +252,12 @@
           "lifecycle_recall": 0.9768451519536903,
           "lidds_exploit_fpr": 0.11095753538717736,
           "lidds_excess_benign_fpr": 0.25527283036826276,
-          "fleet_siem_excess_benign_fpr": 0.0016179885707744359
+          "fleet_siem_excess_benign_fpr": 0.0016179885707744359,
+          "live_busy_score": 0.7400404222011566,
+          "live_quiet_score": 0.74603944472051,
+          "live_gap": -0.005999022519353359,
+          "live_burst_mean": 0.8126009983023007,
+          "live_burst_min": 0.7343103926181793
         },
         {
           "target_fleet_siem_benign_share": 0.15,
@@ -167,7 +267,12 @@
           "lifecycle_recall": 0.9855282199710564,
           "lidds_exploit_fpr": 0.11890091590341383,
           "lidds_excess_benign_fpr": 0.2597989084760179,
-          "fleet_siem_excess_benign_fpr": 0.0016183491161969076
+          "fleet_siem_excess_benign_fpr": 0.0016183491161969076,
+          "live_busy_score": 0.7150326642990112,
+          "live_quiet_score": 0.7860040751670575,
+          "live_gap": -0.07097141086804626,
+          "live_burst_mean": 0.7691602988839149,
+          "live_burst_min": 0.7080752193927765
         },
         {
           "target_fleet_siem_benign_share": 0.2,
@@ -177,7 +282,12 @@
           "lifecycle_recall": 0.9862518089725036,
           "lidds_exploit_fpr": 0.11845129059117403,
           "lidds_excess_benign_fpr": 0.2631504338757202,
-          "fleet_siem_excess_benign_fpr": 0.0016175309006470824
+          "fleet_siem_excess_benign_fpr": 0.0016175309006470824,
+          "live_busy_score": 0.6410296499729157,
+          "live_quiet_score": 0.7732591157092523,
+          "live_gap": -0.13222946573633665,
+          "live_burst_mean": 0.7030485526522,
+          "live_burst_min": 0.6365296499729156
         },
         {
           "target_fleet_siem_benign_share": 0.25,
@@ -187,7 +297,12 @@
           "lifecycle_recall": 0.9884225759768451,
           "lidds_exploit_fpr": 0.1190008326394671,
           "lidds_excess_benign_fpr": 0.2662083210984093,
-          "fleet_siem_excess_benign_fpr": 0.0016162728621691264
+          "fleet_siem_excess_benign_fpr": 0.0016162728621691264,
+          "live_busy_score": 0.5822741494178771,
+          "live_quiet_score": 0.8335381657128318,
+          "live_gap": -0.25126401629495465,
+          "live_burst_mean": 0.6242182669540247,
+          "live_burst_min": 0.5530347332954406
         },
         {
           "target_fleet_siem_benign_share": 0.4,
@@ -197,7 +312,12 @@
           "lifecycle_recall": 1.0,
           "lidds_exploit_fpr": 0.13598667776852622,
           "lidds_excess_benign_fpr": 0.2939520660989662,
-          "fleet_siem_excess_benign_fpr": 0.0016133236580881058
+          "fleet_siem_excess_benign_fpr": 0.0016133236580881058,
+          "live_busy_score": 0.6111073350906373,
+          "live_quiet_score": 0.8434773646138728,
+          "live_gap": -0.2323700295232355,
+          "live_burst_mean": 0.62415457585454,
+          "live_burst_min": 0.5492225610017777
         },
         {
           "target_fleet_siem_benign_share": 0.5,
@@ -207,25 +327,31 @@
           "lifecycle_recall": 1.0,
           "lidds_exploit_fpr": 0.14456286427976686,
           "lidds_excess_benign_fpr": 0.29946031328155853,
-          "fleet_siem_excess_benign_fpr": 0.0016131740421380613
+          "fleet_siem_excess_benign_fpr": 0.0016131740421380613,
+          "live_busy_score": 0.7311133947372437,
+          "live_quiet_score": 0.874970784351896,
+          "live_gap": -0.14385738961465233,
+          "live_burst_mean": 0.8318643792271615,
+          "live_burst_min": 0.7111203296184541
         }
-      ]
+      ],
+      "live_telemetry_sensitivity_note": "evaluate_live_telemetry_sensitivity() scores synthetic no-entropy/single-event_mask-bit feature vectors - the narrow subspace live auditd telemetry can ever produce - mirroring backend/tests/test_ml_scoring.py::test_busy_vs_quiet_real_model_behavior. Found a real regression at high fleet_siem_homelab share (a hard cliff between 1.0% and 1.5% share: live_burst_min drops from ~0.93 to ~0.81) that none of the 6 offline metrics above can see - see this module's CHOSEN_FLEET_SIEM_BENIGN_SHARE comment for the full writeup."
     },
     "evaluation": {
       "overall_pooled_test": {
-        "n": 5009,
+        "n": 4806,
         "n_positive": 4048,
-        "n_negative": 961,
+        "n_negative": 758,
         "confusion_matrix": {
-          "tn": 906,
-          "fp": 55,
-          "fn": 855,
-          "tp": 3193
+          "tn": 711,
+          "fp": 47,
+          "fn": 902,
+          "tp": 3146
         },
-        "precision": 0.9830665024630542,
-        "recall": 0.7887845849802372,
-        "f1": 0.8752741228070176,
-        "false_positive_rate": 0.05723204994797086,
+        "precision": 0.9852803006576887,
+        "recall": 0.7771739130434783,
+        "f1": 0.8689407540394973,
+        "false_positive_rate": 0.06200527704485488,
         "threshold": 0.65
       },
       "per_source_test": {
@@ -252,12 +378,12 @@
           "confusion_matrix": {
             "tn": 0,
             "fp": 0,
-            "fn": 137,
-            "tp": 1245
+            "fn": 146,
+            "tp": 1236
           },
           "precision": 1.0,
-          "recall": 0.9008683068017366,
-          "f1": 0.9478492577084127,
+          "recall": 0.894356005788712,
+          "f1": 0.9442322383498855,
           "false_positive_rate": null,
           "threshold": 0.65
         },
@@ -266,15 +392,15 @@
           "n_positive": 2629,
           "n_negative": 662,
           "confusion_matrix": {
-            "tn": 618,
-            "fp": 44,
-            "fn": 718,
-            "tp": 1911
+            "tn": 624,
+            "fp": 38,
+            "fn": 756,
+            "tp": 1873
           },
-          "precision": 0.9774936061381074,
-          "recall": 0.7268923545074173,
-          "f1": 0.8337696335078534,
-          "false_positive_rate": 0.06646525679758308,
+          "precision": 0.9801151229722659,
+          "recall": 0.7124381894256371,
+          "f1": 0.8251101321585903,
+          "false_positive_rate": 0.05740181268882175,
           "threshold": 0.65
         },
         "lidds2019": {
@@ -282,23 +408,7 @@
           "n_positive": 0,
           "n_negative": 41,
           "confusion_matrix": {
-            "tn": 35,
-            "fp": 6,
-            "fn": 0,
-            "tp": 0
-          },
-          "precision": 0.0,
-          "recall": 0.0,
-          "f1": 0.0,
-          "false_positive_rate": 0.14634146341463414,
-          "threshold": 0.65
-        },
-        "lidds2021": {
-          "n": 7,
-          "n_positive": 0,
-          "n_negative": 7,
-          "confusion_matrix": {
-            "tn": 2,
+            "tn": 36,
             "fp": 5,
             "fn": 0,
             "tp": 0
@@ -306,15 +416,31 @@
           "precision": 0.0,
           "recall": 0.0,
           "f1": 0.0,
-          "false_positive_rate": 0.7142857142857143,
+          "false_positive_rate": 0.12195121951219512,
+          "threshold": 0.65
+        },
+        "lidds2021": {
+          "n": 7,
+          "n_positive": 0,
+          "n_negative": 7,
+          "confusion_matrix": {
+            "tn": 3,
+            "fp": 4,
+            "fn": 0,
+            "tp": 0
+          },
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "false_positive_rate": 0.5714285714285714,
           "threshold": 0.65
         },
         "fleet_siem_homelab": {
-          "n": 251,
+          "n": 48,
           "n_positive": 0,
-          "n_negative": 251,
+          "n_negative": 48,
           "confusion_matrix": {
-            "tn": 251,
+            "tn": 48,
             "fp": 0,
             "fn": 0,
             "tp": 0
@@ -326,80 +452,87 @@
           "threshold": 0.65
         }
       },
-      "linux_apt_2024_validation_fpr": 0.18333333333333332,
+      "linux_apt_2024_validation_fpr": 0.36617647058823527,
       "linux_apt_2024_validation_n": 2040,
-      "lidds_exploit_validation_fpr": 0.09761865112406327,
+      "lidds_exploit_validation_fpr": 0.08741049125728559,
       "lidds_exploit_validation_n": 60050,
-      "lidds_excess_benign_validation_fpr": 0.21169287471775297,
+      "lidds_excess_benign_validation_fpr": 0.19355818592359333,
       "lidds_excess_benign_validation_n": 98761,
-      "fleet_siem_excess_benign_validation_fpr": 0.001617814931734486,
-      "fleet_siem_excess_benign_validation_n": 1434033,
+      "fleet_siem_excess_benign_validation_fpr": 0.0064938730144350875,
+      "fleet_siem_excess_benign_validation_n": 1435045,
+      "live_telemetry_sensitivity": {
+        "live_busy_score": 0.9395188346360392,
+        "live_quiet_score": 0.6222298320521411,
+        "live_gap": 0.31728900258389814,
+        "live_burst_mean": 0.9543029415251582,
+        "live_burst_min": 0.934143341268526
+      },
       "rf_feature_importance": [
         [
           "n_events",
-          0.34251716123147036
+          0.3431829082399126
         ],
         [
           "event_mask",
-          0.3069446569390175
+          0.2559417978341887
         ],
         [
           "unique_extensions_touched",
-          0.18555192709551985
+          0.20860654729507314
         ],
         [
           "file_mod_rate",
-          0.05407007287077494
+          0.059202102604431144
         ],
         [
           "entropy_score",
-          0.0523257253509293
+          0.05684005177117221
         ],
         [
           "write_read_ratio",
-          0.030394566517770144
+          0.036990806709084306
         ],
         [
           "encryption_rate",
-          0.0192753770603653
+          0.027087618789802342
         ],
         [
           "rename_rate",
-          0.008920512934152677
+          0.012148166756335656
         ]
       ],
       "xgb_feature_importance": [
         [
-          "event_mask",
-          0.2365080565214157
-        ],
-        [
           "unique_extensions_touched",
-          0.22588440775871277
+          0.2353079915046692
         ],
         [
           "n_events",
-          0.15354497730731964
+          0.18664246797561646
         ],
         [
           "file_mod_rate",
-          0.10919123888015747
+          0.1440611481666565
+        ],
+        [
+          "event_mask",
+          0.134081169962883
         ],
         [
           "entropy_score",
-          0.08620768785476685
+          0.09472978860139847
         ],
         [
           "write_read_ratio",
-          0.07500126212835312
-        ],
-        [
-          "encryption_rate",
-          0.059788092970848083
+          0.08535100519657135
         ],
         [
           "rename_rate",
-          0.05387420952320099
+          0.0669545829296112
+        ],
+        [
+          "encryption_rate",
+          0.05287179350852966
         ]
       ]
     }
@@ -419,7 +552,7 @@
       "n_jobs": -1,
       "eval_metric": "logloss",
       "tree_method": "hist",
-      "scale_pos_weight": 0.23733316856154227
+      "scale_pos_weight": 0.18734552644587246
     }
   },
   "library_versions": {

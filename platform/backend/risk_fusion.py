@@ -29,6 +29,7 @@ makes a real HTTP call in this phase - both explicitly deferred to Phase B
 
 from __future__ import annotations
 
+import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -223,6 +224,15 @@ class RealVirusTotalClient(ThreatIntelClient):
         # called for ("asynchronous IBM X-Force worker with 3-second lookup
         # timeout"), carried over verbatim for VirusTotal per the spec.
         self.timeout = timeout
+        # Real perf fix (backend-wide latency audit, 2026-10-15) - this is
+        # the project's own REAL, live threat-intel client (RealXForceClient
+        # above is a never-exercised stub, not touched by this audit): one
+        # `Session` per client instance for HTTP keep-alive/connection
+        # pooling, same reasoning as every OpenSearch store's own fix.
+        import requests  # lazy import - see RealXForceClient's own convention
+
+        self._session = requests.Session()
+        self._session.headers["x-apikey"] = api_key
 
     def lookup(self, indicators: Dict[str, Any]) -> ThreatIntelResult:
         ip = indicators.get("ip")
@@ -241,9 +251,8 @@ class RealVirusTotalClient(ThreatIntelClient):
         import requests  # lazy import - see RealXForceClient's own convention
 
         try:
-            resp = requests.get(
+            resp = self._session.get(
                 url,
-                headers={"x-apikey": self.api_key},
                 timeout=self.timeout,
             )
         except requests.exceptions.Timeout:
@@ -374,27 +383,35 @@ class ThreatIntelCache(ABC):
 class InMemoryThreatIntelCache(ThreatIntelCache):
     """Default cache for tests - no filesystem/network access, state lives
     only as long as the Python object does. Mirrors `InMemoryCheckpointStore`
-    exactly (dict-backed, nothing fancier needed at this scale)."""
+    exactly (dict-backed, nothing fancier needed at this scale) - plus a
+    lock (real gap found in backend-wide latency audit, 2026-10-15, same
+    sweep that fixed `InMemoryCaseStore`'s missing one): not reachable from
+    any live, multi-threaded path in `backend/app.py` today (no route wires
+    a `CachedThreatIntelClient` yet), but cheap to close now rather than
+    leave as a trap for whoever wires one in later."""
 
     def __init__(self) -> None:
         self._data: Dict[Tuple[str, str], Tuple[ThreatIntelResult, float]] = {}
+        self._lock = threading.Lock()
 
     def get(self, ioc_type: str, ioc_value: str) -> Optional[ThreatIntelResult]:
-        entry = self._data.get((ioc_type, ioc_value))
-        if entry is None:
-            return None
-        result, expires_at = entry
-        if time.time() >= expires_at:
-            # Expired - treat exactly like a miss. Also drop the stale
-            # entry so a long-lived process doesn't accumulate dead rows
-            # forever (not strictly required by the ABC contract, just
-            # good hygiene for the in-memory case).
-            del self._data[(ioc_type, ioc_value)]
-            return None
-        return result
+        with self._lock:
+            entry = self._data.get((ioc_type, ioc_value))
+            if entry is None:
+                return None
+            result, expires_at = entry
+            if time.time() >= expires_at:
+                # Expired - treat exactly like a miss. Also drop the stale
+                # entry so a long-lived process doesn't accumulate dead rows
+                # forever (not strictly required by the ABC contract, just
+                # good hygiene for the in-memory case).
+                del self._data[(ioc_type, ioc_value)]
+                return None
+            return result
 
     def put(self, ioc_type: str, ioc_value: str, result: ThreatIntelResult, ttl_seconds: float) -> None:
-        self._data[(ioc_type, ioc_value)] = (result, time.time() + ttl_seconds)
+        with self._lock:
+            self._data[(ioc_type, ioc_value)] = (result, time.time() + ttl_seconds)
 
 
 class OpenSearchThreatIntelCache(ThreatIntelCache):
@@ -439,6 +456,16 @@ class OpenSearchThreatIntelCache(ThreatIntelCache):
         self.index = index
         self.verify_ssl = verify_ssl
         self.timeout = timeout
+        # Real perf fix (backend-wide latency audit, 2026-10-15) - see
+        # OpenSearchActionStore.__init__'s own comment for the full
+        # reasoning; this cache is consulted on every threat-intel lookup,
+        # which is exactly the hot path CachedThreatIntelClient exists to
+        # protect from VirusTotal's own 4/min free-tier limit.
+        import requests  # lazy import - see RealXForceClient's own convention
+
+        self._session = requests.Session()
+        self._session.auth = (username, password)
+        self._session.verify = verify_ssl
 
     def _url(self, path: str) -> str:
         return f"https://{self.host}:{self.port}/{path}"
@@ -451,10 +478,8 @@ class OpenSearchThreatIntelCache(ThreatIntelCache):
         import requests  # lazy import - see RealXForceClient's own convention
 
         try:
-            resp = requests.get(
+            resp = self._session.get(
                 self._url(f"{self.index}/_doc/{self._doc_id(ioc_type, ioc_value)}"),
-                auth=(self.username, self.password),
-                verify=self.verify_ssl,
                 timeout=self.timeout,
             )
         except requests.exceptions.Timeout:
@@ -520,10 +545,8 @@ class OpenSearchThreatIntelCache(ThreatIntelCache):
             "cache_expiry": expiry,
         }
         try:
-            resp = requests.put(
+            resp = self._session.put(
                 self._url(f"{self.index}/_doc/{self._doc_id(ioc_type, ioc_value)}"),
-                auth=(self.username, self.password),
-                verify=self.verify_ssl,
                 timeout=self.timeout,
                 json=doc,
             )
@@ -791,6 +814,13 @@ def _arm_payload(fused: Dict[str, Any]) -> Dict[str, Any]:
         payload["process_id"] = fused["process_id"]
     if fused.get("indicator"):
         payload["indicator"] = fused["indicator"]
+    if fused.get("ml_detection") is not None:
+        # Task "human-feedback training loop" (2026-10-15) - see
+        # pipeline.py's own wiring-site comment for why this travels with
+        # the trigger payload at all: it's what lets a later human
+        # approve/deny decision be joined back to the exact feature
+        # vector the model scored, with no fragile after-the-fact lookup.
+        payload["ml_detection"] = fused["ml_detection"]
     return payload
 
 
@@ -807,18 +837,83 @@ class HttpTriggerSender(TriggerSender):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.verify_ssl = verify_ssl
-
-    def send(self, fused: Dict[str, Any]) -> Dict[str, Any]:
+        # Real perf fix (backend-wide latency audit, 2026-10-15): one
+        # `Session` per sender instance - smaller win here than the
+        # OpenSearch stores (IRDP's poll is `Type=oneshot`, so this object
+        # itself only lives for one poll invocation), but a single busy
+        # poll catching up on backlog can still send several triggers to
+        # the SAME ARM host in one run (confirmed real: multiple
+        # triggers_sent per run_once() during the 2026-10-15 rehearsal) -
+        # those now share one connection instead of each paying their own
+        # TLS handshake.
         import requests  # lazy import - see event_source.RealWazuhEventSource
 
-        resp = requests.post(
+        self._session = requests.Session()
+        self._session.verify = verify_ssl
+
+    def send(self, fused: Dict[str, Any]) -> Dict[str, Any]:
+        payload = _arm_payload(fused)
+        # Tagged "irdp_poll" - this class's only real caller in this
+        # project is IRDP's poll service (task ml-event-driven-ingest's
+        # InProcessTriggerSender is the event-driven push path's own
+        # sender instead). Lets ARM's TriggerDedupeStore tell "the slower
+        # catch-up path is asking" apart from "the fast push path is
+        # asking" - see that store's own docstring. A different real
+        # caller of this class would get this same tag unless it
+        # constructs its own sender; harmless either way since ARM only
+        # ever treats the ABSENCE of "event_driven_push" specially, not
+        # the presence of any particular other value.
+        payload["source"] = "irdp_poll"
+        resp = self._session.post(
             f"{self.base_url}/api/arm/trigger",
-            json=_arm_payload(fused),
+            json=payload,
             timeout=self.timeout,
-            verify=self.verify_ssl,
         )
         resp.raise_for_status()
         return resp.json()
+
+
+class InProcessTriggerSender(TriggerSender):
+    """Real implementation for the event-driven ML ingest path (task
+    ml-event-driven-ingest; planning/ml-event-driven-architecture-spec.md
+    Option A) - calls an already-constructed `ARM` instance's
+    `handle_trigger()` directly, in the same process, instead of
+    `HttpTriggerSender`'s real (if same-host) HTTP round trip. This is the
+    concrete reason Option A's spec names as faster than IRDP's own
+    poll-and-`HttpTriggerSender` path for the honey-file-equivalent handoff
+    cost.
+
+    Takes `arm` duck-typed (any object with a `handle_trigger(dict) -> dict`
+    method), never imports or isinstance-checks `backend.arm.ARM` - same
+    convention `backend/irdp/pipeline.py` already uses for `m2_client` (see
+    that module's own comment on its `TYPE_CHECKING`-only import): this
+    avoids a real import-order hazard (`backend.app` constructs both the
+    `ARM` instance and this sender; `backend.arm` has no reason to import
+    `backend.risk_fusion` at all, so there is no live cycle today, but
+    duck-typing here means there never can be one, matching this codebase's
+    existing discipline for exactly this situation).
+
+    Builds `_arm_payload(fused)` exactly as `HttpTriggerSender.send()` does
+    - the one place that maps `arm_signals` onto `signals` - so the record
+    `arm.handle_trigger()` sees is byte-for-byte identical to what it would
+    have received over HTTP."""
+
+    def __init__(self, arm: Any) -> None:
+        self.arm = arm
+
+    def send(self, fused: Dict[str, Any]) -> Dict[str, Any]:
+        payload = _arm_payload(fused)
+        # Load-bearing for ARM's TriggerDedupeStore (task ml-event-driven-
+        # ingest's disclosed gap, 2026-10-15) - this exact string is what
+        # lets ARM.handle_trigger() recognize "this trigger came from the
+        # fast, event-driven push path" and both (a) record it so a later,
+        # slower IRDP poll re-discovering the same incident gets correctly
+        # deduped against it, and (b) never dedupe THIS sender's own
+        # repeated debounce-tick triggers against each other that way (see
+        # TriggerDedupeStore's own docstring for the asymmetry) - rename
+        # this string only in both places at once.
+        payload["source"] = "event_driven_push"
+        return self.arm.handle_trigger(payload)
 
 
 def send_trigger_if_needed(fused: Dict[str, Any], sender: TriggerSender) -> Optional[Dict[str, Any]]:

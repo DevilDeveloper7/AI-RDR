@@ -25,6 +25,16 @@ VALID_LABEL_TYPES = {
     "synthetic_simulation",
     "generic_intrusion",
     "benign_baseline",
+    # Task "human-feedback training loop" (2026-10-15;
+    # planning/human-feedback-training-loop-spec.md) - a genuinely new
+    # category, not a reuse of "real_execution": every other label_type
+    # here describes a RESEARCHER-run sample (sandboxed or live-host, but
+    # always someone deliberately executing a known sample/dataset). This
+    # one is live production telemetry from this project's own deployed
+    # system, where a human analyst (not a dataset label) confirmed
+    # whether the detection was correct via ARM's real approve/deny
+    # endpoints - see pipeline/features/live_airdr_human_feedback.py.
+    "human_verified_live",
 }
 
 # ---------------------------------------------------------------------------

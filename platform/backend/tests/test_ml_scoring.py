@@ -1,6 +1,6 @@
 """
 Tests for backend/ml_scoring.py (task 4.2). Unlike ARM/IRDP/PathPredict's
-tests, this module's core dependency - models/registry/v3/ - is a real file
+tests, this module's core dependency - models/registry/v4/ - is a real file
 already in this repo, so these tests score against the REAL trained
 RF/XGBoost ensemble, not a mock. No live infra (Wazuh/OpenSearch/SSH) is
 needed or used anywhere here.
@@ -150,7 +150,7 @@ def test_full_pipeline_single_window_real_score():
 
     assert len(results) == 1
     r = results[0]
-    assert r["model_version"] == "v3"
+    assert r["model_version"] == "v4"
     assert r["feature_window_seconds"] == 30
     assert isinstance(r["anomaly_score"], float)
     assert 0.0 <= r["anomaly_score"] <= 1.0
@@ -183,6 +183,31 @@ def test_score_windows_includes_file_mod_rate_matching_source_feature():
 
     events_result = score_events(events)
     assert events_result[0]["file_mod_rate"] == pytest.approx(float(expected))
+
+
+def test_score_windows_includes_the_full_feature_set_not_just_file_mod_rate():
+    """Task 'human-feedback training loop' (2026-10-15): score_windows()'s
+    returned dict must carry every column in
+    pipeline.training.dataset.FEATURE_COLUMNS, not just the 3 that were
+    already denormalized before this task - a later human approve/deny
+    decision needs the COMPLETE feature vector to export a real training
+    row, not a partial one missing write_read_ratio/rename_rate/
+    unique_extensions_touched/event_mask/entropy_score/n_events."""
+    from pipeline.training.dataset import FEATURE_COLUMNS
+
+    events = _burst_events(8, span_sec=10.0)
+    windows = build_live_windows(events)
+    expected_row = windows.to_pandas().iloc[0]
+
+    result = score_windows(windows)[0]
+
+    for col in FEATURE_COLUMNS:
+        assert col in result, f"score_windows() result is missing FEATURE_COLUMNS entry {col!r}"
+        expected_val = expected_row[col]
+        if expected_val is None or (isinstance(expected_val, float) and expected_val != expected_val):
+            assert result[col] is None
+        else:
+            assert result[col] == pytest.approx(float(expected_val))
 
 
 def test_busy_vs_quiet_real_model_behavior():

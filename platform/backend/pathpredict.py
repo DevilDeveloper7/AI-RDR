@@ -259,6 +259,23 @@ def cross_directory_frontier(
             listing = controller.list_directory(host, d)
         except NotImplementedError:
             continue
+        except RuntimeError:
+            # Real-world finding, 2026-10-15: a previously-touched directory
+            # can legitimately stop existing by the time this runs again
+            # (cleaned up, removed by a response action, or by the
+            # ransomware itself) - SSHHostController.list_directory() then
+            # raises a real RuntimeError (ls's own "No such file or
+            # directory"), not NotImplementedError. PathPredict is
+            # explicitly display-only and additive everywhere else in this
+            # module's own docstrings (e.g. build_prediction's "an entity is
+            # skipped... if it has no file-path events this poll" guard in
+            # pipeline.py) - letting a single stale directory crash this
+            # entity's entire cross-directory frontier (and, uncaught,
+            # every other entity's trigger/case/audit processing in the
+            # same batch - see backend/irdp/pipeline.py's run_once()) would
+            # contradict that. Degrades to "no entries observed here",
+            # same as the NotImplementedError branch above.
+            continue
         full_paths = [str(PurePosixPath(d) / entry) for entry in listing]
         results.extend(rank_within_directory(full_paths, touched, allow_list_path))
     return results
@@ -367,6 +384,17 @@ def build_prediction(
     try:
         listing = controller.list_directory(host, active_directory)
     except NotImplementedError:
+        listing = []
+    except RuntimeError:
+        # See cross_directory_frontier()'s matching except-clause comment
+        # above (this function calls it later) for the real incident this
+        # guards against (2026-10-15): the
+        # active directory itself can stop existing between poll cycles.
+        # Degrades to "no entries observed" rather than propagating a
+        # RuntimeError up through advance_incident_and_predict() into
+        # run_once(), which would otherwise crash the ENTIRE batch - every
+        # other entity's ML detection/trigger/case/audit write in the same
+        # poll, not just this one entity's PathPredict prediction.
         listing = []
     full_listing = [str(PurePosixPath(active_directory) / entry) for entry in listing]
     within_dir_ranked = rank_within_directory(full_listing, touched, allow_list_path)
@@ -540,6 +568,19 @@ class OpenSearchIncidentTrackerStore(IncidentTrackerStore):
         self.index = index
         self.verify_ssl = verify_ssl
         self.timeout = timeout
+        # Real perf fix (task "PathPredict/M2 on the fast path", 2026-10-15) -
+        # same reasoning as OpenSearchActionStore/OpenSearchCaseStore's own
+        # fix (backend-wide latency audit): this class is only now becoming
+        # part of the event-driven push path's hot path (previously poll-
+        # only, where a fresh connection per oneshot process was a non-issue)
+        # - one long-lived `requests.Session` per store instance gives real
+        # HTTP keep-alive/connection pooling instead of a new TCP+TLS
+        # handshake on every get()/put() call.
+        import requests  # lazy import - see RealXForceClient's own convention
+
+        self._session = requests.Session()
+        self._session.auth = (username, password)
+        self._session.verify = verify_ssl
 
     def _url(self, path: str) -> str:
         return f"https://{self.host}:{self.port}/{path}"
@@ -548,10 +589,8 @@ class OpenSearchIncidentTrackerStore(IncidentTrackerStore):
         import requests  # lazy import - see RealXForceClient's own convention
 
         try:
-            resp = requests.get(
+            resp = self._session.get(
                 self._url(f"{self.index}/_doc/{incident_key}"),
-                auth=(self.username, self.password),
-                verify=self.verify_ssl,
                 timeout=self.timeout,
             )
         except requests.exceptions.Timeout:
@@ -587,10 +626,8 @@ class OpenSearchIncidentTrackerStore(IncidentTrackerStore):
             "touched_so_far": list(state.touched_so_far),
         }
         try:
-            resp = requests.put(
+            resp = self._session.put(
                 self._url(f"{self.index}/_doc/{incident_key}"),
-                auth=(self.username, self.password),
-                verify=self.verify_ssl,
                 timeout=self.timeout,
                 json=doc,
             )
@@ -682,6 +719,14 @@ class OpenSearchPathPredictWriter(PathPredictWriter):
         self.index = index
         self.verify_ssl = verify_ssl
         self.timeout = timeout
+        # Real perf fix - see OpenSearchIncidentTrackerStore.__init__'s own
+        # comment for the full reasoning (same task, same codebase-wide
+        # convention).
+        import requests  # lazy import - see RealXForceClient's own convention
+
+        self._session = requests.Session()
+        self._session.auth = (username, password)
+        self._session.verify = verify_ssl
 
     def _url(self, path: str) -> str:
         return f"https://{self.host}:{self.port}/{path}"
@@ -697,10 +742,8 @@ class OpenSearchPathPredictWriter(PathPredictWriter):
         doc["@timestamp"] = now_iso()
 
         try:
-            resp = requests.put(
+            resp = self._session.put(
                 self._url(f"{self.index}/_doc/{incident_key(host_id, process_id)}"),
-                auth=(self.username, self.password),
-                verify=self.verify_ssl,
                 timeout=self.timeout,
                 json=doc,
             )

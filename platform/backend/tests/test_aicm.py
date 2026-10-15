@@ -531,7 +531,7 @@ def test_opensearch_case_store_all_returns_empty_list_on_failure_not_raise():
 def test_opensearch_case_store_round_trips_a_case_through_doc_serialization():
     case = _bare_case(attack_techniques=["T1486"], state=CaseState.TRIAGED)
     doc = {"_source": aicm._case_to_doc(case)}
-    with patch("requests.get", return_value=_fake_response(200, doc)):
+    with patch("requests.Session.get", return_value=_fake_response(200, doc)):
         store = OpenSearchCaseStore(host="opensearch.example", username="u", password="p")
         round_tripped = store.get(case.case_id)
 

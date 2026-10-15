@@ -2,7 +2,10 @@
 OpenSearchActionStore tests (backend/arm.py) - the fix for the in-memory
 ActionStore silently losing pending-approval records on a restart, found
 live 2026-09-29 (see planning/arm-deployment-progress.md's "Known
-limitation" section).
+limitation" section), plus the 2026-10-15 never-raise retrofit (this class
+originally raised via bare raise_for_status() calls; a stale credential's
+401 propagated as an uncaught 500 on /api/arm/trigger instead of degrading
+- see ActionStore's own docstring for the full contract and tradeoff).
 
 No live OpenSearch access - every `requests` call is mocked. This tests
 the store's own get/put/all HTTP-request-building logic, not a live
@@ -40,8 +43,14 @@ def _fake_response(status_code=200, json_body=None):
 
 
 def test_put_sends_document_to_correct_id_and_index(store):
+    # Real perf fix (backend-wide latency audit, 2026-10-15): this store now
+    # makes requests through one long-lived `requests.Session` (connection
+    # reuse) instead of bare module-level `requests.put/get/post()` calls -
+    # patch the Session class method, and check auth/verify on the session
+    # itself (set once in __init__) rather than per-call kwargs.
+    assert store._session.auth == ("irdp-writer", "secret")
     record = {"action_id": "abc123", "status": "pending_approval", "playbook_id": "PB-01"}
-    with patch("backend.arm.requests.put", return_value=_fake_response()) as mock_put:
+    with patch("requests.Session.put", return_value=_fake_response()) as mock_put:
         store.put(record)
 
     mock_put.assert_called_once()
@@ -50,18 +59,17 @@ def test_put_sends_document_to_correct_id_and_index(store):
     assert "ai-rdr-arm-action-state" in url
     assert "abc123" in url
     assert kwargs["json"] == record
-    assert kwargs["auth"] == ("irdp-writer", "secret")
 
 
 def test_get_returns_source_when_found(store):
     doc = {"_source": {"action_id": "abc123", "status": "executed"}}
-    with patch("backend.arm.requests.get", return_value=_fake_response(200, doc)):
+    with patch("requests.Session.get", return_value=_fake_response(200, doc)):
         result = store.get("abc123")
     assert result == {"action_id": "abc123", "status": "executed"}
 
 
 def test_get_returns_none_on_404_not_error(store):
-    with patch("backend.arm.requests.get", return_value=_fake_response(404)):
+    with patch("requests.Session.get", return_value=_fake_response(404)):
         result = store.get("does-not-exist")
     assert result is None
 
@@ -75,7 +83,7 @@ def test_all_returns_every_hit_source(store):
             ]
         }
     }
-    with patch("backend.arm.requests.post", return_value=_fake_response(200, search_result)):
+    with patch("requests.Session.post", return_value=_fake_response(200, search_result)):
         result = store.all()
     assert result == [
         {"action_id": "a1", "status": "pending_approval"},
@@ -83,10 +91,52 @@ def test_all_returns_every_hit_source(store):
     ]
 
 
-def test_put_raises_on_http_error(store):
-    with patch("backend.arm.requests.put", return_value=_fake_response(500)):
-        with pytest.raises(requests.HTTPError):
-            store.put({"action_id": "x"})
+def test_put_never_raises_on_http_error(store):
+    # Never-raise fix, 2026-10-15 - this used to raise via a bare
+    # raise_for_status() call (see ActionStore's own docstring for the
+    # real incident that motivated fixing it).
+    with patch("requests.Session.put", return_value=_fake_response(500)):
+        store.put({"action_id": "x"})  # must not raise, no caller-visible return value
+
+
+def test_put_never_raises_on_timeout(store):
+    with patch("requests.Session.put", side_effect=requests.exceptions.Timeout):
+        store.put({"action_id": "x"})  # must not raise
+
+
+def test_put_never_raises_on_connection_error(store):
+    with patch("requests.Session.put", side_effect=requests.exceptions.ConnectionError):
+        store.put({"action_id": "x"})  # must not raise
+
+
+def test_get_returns_none_on_non_2xx_response_not_error(store):
+    with patch("requests.Session.get", return_value=_fake_response(500)):
+        result = store.get("abc123")
+    assert result is None
+
+
+def test_get_returns_none_on_timeout(store):
+    with patch("requests.Session.get", side_effect=requests.exceptions.Timeout):
+        result = store.get("abc123")
+    assert result is None
+
+
+def test_get_returns_none_on_connection_error(store):
+    with patch("requests.Session.get", side_effect=requests.exceptions.ConnectionError):
+        result = store.get("abc123")
+    assert result is None
+
+
+def test_all_returns_empty_list_on_non_2xx_response_not_error(store):
+    with patch("requests.Session.post", return_value=_fake_response(500)):
+        result = store.all()
+    assert result == []
+
+
+def test_all_returns_empty_list_on_connection_error(store):
+    with patch("requests.Session.post", side_effect=requests.exceptions.ConnectionError):
+        result = store.all()
+    assert result == []
 
 
 def test_default_index_is_not_the_response_audit_glob(store):

@@ -210,7 +210,7 @@ def test_only_new_events_since_checkpoint_are_processed(writer, checkpoint_store
 
 
 def test_run_once_writes_real_ml_detections(writer, checkpoint_store):
-    """run_once() must score this batch's RawEvents against the real v3
+    """run_once() must score this batch's RawEvents against the real v4
     model (backend/ml_scoring.py, task 4.2) and write real
     ai-rdr-ml-detections-* documents - not skip this step or write a
     placeholder. HONEY_EVENT/FS_EVENT share process_id=4321 on host
@@ -230,7 +230,7 @@ def test_run_once_writes_real_ml_detections(writer, checkpoint_store):
 
     honeyfile_detection = by_process_id[4321]
     assert honeyfile_detection["host_id"] == "airdr-target"
-    assert honeyfile_detection["model_version"] == "v3"
+    assert honeyfile_detection["model_version"] == "v4"
     assert 0.0 <= honeyfile_detection["anomaly_score"] <= 1.0
     assert honeyfile_detection["predicted_label"] in {"ransomware", "benign"}
 
@@ -250,7 +250,7 @@ def test_run_once_wires_fuse_and_sends_real_triggers(writer, checkpoint_store):
     {"high", "critical"} (both ARM_NOTIFIABLE_TIERS) regardless of the real
     model's anomaly_score, so every group whose RawEvents carry an
     indicator must produce a sent trigger - a deterministic way to prove
-    the wiring runs without depending on the real v3 model's exact score.
+    the wiring runs without depending on the real v4 model's exact score.
     Uses its own fixtures (not the module-level HONEY_EVENT/FS_EVENT/
     ORDINARY_EVENT, which deliberately don't all carry an ip - see
     test_run_once_extracts_indicators_only_from_groups_that_have_them
@@ -617,9 +617,28 @@ def test_run_once_fuse_output_unaffected_by_m2_wiring():
     )
 
     assert len(trigger_sender_without.sent) == len(trigger_sender_with.sent) == 1
-    assert trigger_sender_with.sent[0] == trigger_sender_without.sent[0]
-    assert trigger_sender_with.sent[0]["risk_tier"] == trigger_sender_without.sent[0]["risk_tier"]
-    assert trigger_sender_with.sent[0]["arm_signals"] == trigger_sender_without.sent[0]["arm_signals"]
+    fused_with = trigger_sender_with.sent[0]
+    fused_without = trigger_sender_without.sent[0]
+
+    # Every FUSION field (the actual thing this guarantee is about) must
+    # be byte-identical regardless of m2_client - risk_tier/arm_signals/
+    # dashboard_signals/fusion_line/host/entity/process_id/indicator.
+    assert {k: v for k, v in fused_with.items() if k != "ml_detection"} == {
+        k: v for k, v in fused_without.items() if k != "ml_detection"
+    }
+    assert fused_with["risk_tier"] == fused_without["risk_tier"]
+    assert fused_with["arm_signals"] == fused_without["arm_signals"]
+
+    # ml_detection (task "human-feedback training loop", 2026-10-15) is the
+    # ONE field expected to differ: it denormalizes score_events()'s own
+    # per-detection dict verbatim, including whatever m2_client attached to
+    # it (backend/irdp/pipeline.py's own "m2" key) - that's display-only
+    # bookkeeping riding along for the training-export audit trail, not a
+    # fuse()-time influence. Confirmed here, explicitly, rather than just
+    # excluded above without saying why.
+    assert "m2" not in fused_without["ml_detection"]
+    assert fused_with["ml_detection"]["m2"]["prediction"] == "ransomware"
+    assert {k: v for k, v in fused_with["ml_detection"].items() if k != "m2"} == fused_without["ml_detection"]
 
 
 def test_parse_ts_handles_real_colonless_utc_offset():

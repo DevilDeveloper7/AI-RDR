@@ -84,8 +84,14 @@ def _vt_response(status_code=200, malicious=0, extra_attributes=None):
 
 
 def test_malicious_match_sets_matched_true():
-    with patch("requests.get", return_value=_vt_response(malicious=3)) as mock_get:
+    # Real perf fix (backend-wide latency audit, 2026-10-15): one long-
+    # lived `requests.Session` (connection reuse) instead of a bare
+    # `requests.get()` per call - the x-apikey header is now set once on
+    # the session in __init__ rather than passed per-call, checked
+    # separately below.
+    with patch("requests.Session.get", return_value=_vt_response(malicious=3)) as mock_get:
         client = RealVirusTotalClient(api_key="test-key")
+        assert client._session.headers["x-apikey"] == "test-key"
         result = client.lookup({"ip": "1.2.3.4"})
 
     assert result.matched is True
@@ -96,12 +102,11 @@ def test_malicious_match_sets_matched_true():
     mock_get.assert_called_once()
     called_url = mock_get.call_args.args[0]
     assert called_url == "https://www.virustotal.com/api/v3/ip_addresses/1.2.3.4"
-    assert mock_get.call_args.kwargs["headers"] == {"x-apikey": "test-key"}
     assert mock_get.call_args.kwargs["timeout"] == 3.0
 
 
 def test_clean_result_sets_matched_false():
-    with patch("requests.get", return_value=_vt_response(malicious=0)):
+    with patch("requests.Session.get", return_value=_vt_response(malicious=0)):
         client = RealVirusTotalClient(api_key="test-key")
         result = client.lookup({"ip": "1.2.3.4"})
 
@@ -111,7 +116,7 @@ def test_clean_result_sets_matched_false():
 
 
 def test_hash_lookup_hits_files_endpoint():
-    with patch("requests.get", return_value=_vt_response(malicious=1)) as mock_get:
+    with patch("requests.Session.get", return_value=_vt_response(malicious=1)) as mock_get:
         client = RealVirusTotalClient(api_key="test-key")
         result = client.lookup({"hash": "deadbeef"})
 
@@ -122,7 +127,7 @@ def test_hash_lookup_hits_files_endpoint():
 
 
 def test_timeout_does_not_raise_and_reports_lookup_status():
-    with patch("requests.get", side_effect=requests.exceptions.Timeout()):
+    with patch("requests.Session.get", side_effect=requests.exceptions.Timeout()):
         client = RealVirusTotalClient(api_key="test-key")
         result = client.lookup({"ip": "1.2.3.4"})
 
@@ -132,7 +137,7 @@ def test_timeout_does_not_raise_and_reports_lookup_status():
 
 
 def test_rate_limited_429_does_not_raise_and_reports_lookup_status():
-    with patch("requests.get", return_value=_vt_response(status_code=429)):
+    with patch("requests.Session.get", return_value=_vt_response(status_code=429)):
         client = RealVirusTotalClient(api_key="test-key")
         result = client.lookup({"ip": "1.2.3.4"})
 
@@ -141,7 +146,7 @@ def test_rate_limited_429_does_not_raise_and_reports_lookup_status():
 
 
 def test_ordinary_http_failure_does_not_raise():
-    with patch("requests.get", return_value=_vt_response(status_code=500)):
+    with patch("requests.Session.get", return_value=_vt_response(status_code=500)):
         client = RealVirusTotalClient(api_key="test-key")
         result = client.lookup({"ip": "1.2.3.4"})
 
@@ -150,7 +155,7 @@ def test_ordinary_http_failure_does_not_raise():
 
 
 def test_connection_error_does_not_raise():
-    with patch("requests.get", side_effect=requests.exceptions.ConnectionError()):
+    with patch("requests.Session.get", side_effect=requests.exceptions.ConnectionError()):
         client = RealVirusTotalClient(api_key="test-key")
         result = client.lookup({"ip": "1.2.3.4"})
 
@@ -159,7 +164,7 @@ def test_connection_error_does_not_raise():
 
 
 def test_no_indicators_makes_no_http_call():
-    with patch("requests.get") as mock_get:
+    with patch("requests.Session.get") as mock_get:
         client = RealVirusTotalClient(api_key="test-key")
         result = client.lookup({})
 
@@ -171,7 +176,7 @@ def test_no_indicators_makes_no_http_call():
 
 def test_malware_family_falls_back_to_type_description_when_label_absent():
     with patch(
-        "requests.get",
+        "requests.Session.get",
         return_value=_vt_response(malicious=1, extra_attributes={"type_description": "Win32 EXE"}),
     ):
         client = RealVirusTotalClient(api_key="test-key")
@@ -182,7 +187,7 @@ def test_malware_family_falls_back_to_type_description_when_label_absent():
 
 def test_malware_family_prefers_suggested_threat_label_when_present():
     with patch(
-        "requests.get",
+        "requests.Session.get",
         return_value=_vt_response(
             malicious=1,
             extra_attributes={
@@ -300,7 +305,7 @@ def _ml(anomaly_score=None, host_id="airdr-target", process_id=42):
 
 
 def test_fuse_round_trip_with_virustotal_match_is_high():
-    with patch("requests.get", return_value=_vt_response(malicious=5)):
+    with patch("requests.Session.get", return_value=_vt_response(malicious=5)):
         client = RealVirusTotalClient(api_key="test-key")
         ti_result = client.lookup({"ip": "9.9.9.9"})
 
@@ -312,7 +317,7 @@ def test_fuse_round_trip_with_virustotal_match_is_high():
 
 
 def test_fuse_round_trip_with_virustotal_match_and_high_ml_is_critical():
-    with patch("requests.get", return_value=_vt_response(malicious=2)):
+    with patch("requests.Session.get", return_value=_vt_response(malicious=2)):
         client = RealVirusTotalClient(api_key="test-key")
         ti_result = client.lookup({"ip": "9.9.9.9"})
 
@@ -323,7 +328,7 @@ def test_fuse_round_trip_with_virustotal_match_and_high_ml_is_critical():
 
 
 def test_fuse_round_trip_with_virustotal_clean_result_is_capped_below_high():
-    with patch("requests.get", return_value=_vt_response(malicious=0)):
+    with patch("requests.Session.get", return_value=_vt_response(malicious=0)):
         client = RealVirusTotalClient(api_key="test-key")
         ti_result = client.lookup({"ip": "9.9.9.9"})
 
@@ -337,7 +342,7 @@ def test_fuse_round_trip_through_cache_hit_still_fuses_correctly():
     """Full stack: CachedThreatIntelClient wrapping RealVirusTotalClient,
     second lookup served from cache (zero additional HTTP calls), result
     still fuses into the same risk_tier."""
-    with patch("requests.get", return_value=_vt_response(malicious=4)) as mock_get:
+    with patch("requests.Session.get", return_value=_vt_response(malicious=4)) as mock_get:
         real_client = RealVirusTotalClient(api_key="test-key")
         cached_client = CachedThreatIntelClient(real_client, InMemoryThreatIntelCache(), ttl_seconds=3600)
 
@@ -358,7 +363,7 @@ def test_fuse_round_trip_through_cache_hit_still_fuses_correctly():
 
 
 def test_opensearch_cache_get_returns_none_on_connection_error():
-    with patch("requests.get", side_effect=requests.exceptions.ConnectionError()):
+    with patch("requests.Session.get", side_effect=requests.exceptions.ConnectionError()):
         cache = OpenSearchThreatIntelCache(host="opensearch.example", username="u", password="p")
         result = cache.get("ip", "1.2.3.4")
 
@@ -366,7 +371,7 @@ def test_opensearch_cache_get_returns_none_on_connection_error():
 
 
 def test_opensearch_cache_get_returns_none_on_timeout():
-    with patch("requests.get", side_effect=requests.exceptions.Timeout()):
+    with patch("requests.Session.get", side_effect=requests.exceptions.Timeout()):
         cache = OpenSearchThreatIntelCache(host="opensearch.example", username="u", password="p")
         result = cache.get("ip", "1.2.3.4")
 
@@ -374,7 +379,7 @@ def test_opensearch_cache_get_returns_none_on_timeout():
 
 
 def test_opensearch_cache_get_returns_none_on_404():
-    with patch("requests.get", return_value=_opensearch_response(status_code=404)):
+    with patch("requests.Session.get", return_value=_opensearch_response(status_code=404)):
         cache = OpenSearchThreatIntelCache(host="opensearch.example", username="u", password="p")
         result = cache.get("ip", "1.2.3.4")
 
@@ -382,7 +387,7 @@ def test_opensearch_cache_get_returns_none_on_404():
 
 
 def test_opensearch_cache_get_returns_none_on_500_without_raising():
-    with patch("requests.get", return_value=_opensearch_response(status_code=500)):
+    with patch("requests.Session.get", return_value=_opensearch_response(status_code=500)):
         cache = OpenSearchThreatIntelCache(host="opensearch.example", username="u", password="p")
         # Must not raise (the bug being fixed was an unguarded
         # raise_for_status() on exactly this case).
@@ -392,7 +397,7 @@ def test_opensearch_cache_get_returns_none_on_500_without_raising():
 
 
 def test_opensearch_cache_get_returns_none_on_403_without_raising():
-    with patch("requests.get", return_value=_opensearch_response(status_code=403)):
+    with patch("requests.Session.get", return_value=_opensearch_response(status_code=403)):
         cache = OpenSearchThreatIntelCache(host="opensearch.example", username="u", password="p")
         result = cache.get("ip", "1.2.3.4")
 
@@ -402,7 +407,7 @@ def test_opensearch_cache_get_returns_none_on_403_without_raising():
 def test_opensearch_cache_get_returns_none_on_unparseable_body():
     resp = _opensearch_response(status_code=200)
     resp.json.side_effect = ValueError("not json")
-    with patch("requests.get", return_value=resp):
+    with patch("requests.Session.get", return_value=resp):
         cache = OpenSearchThreatIntelCache(host="opensearch.example", username="u", password="p")
         result = cache.get("ip", "1.2.3.4")
 
@@ -410,20 +415,20 @@ def test_opensearch_cache_get_returns_none_on_unparseable_body():
 
 
 def test_opensearch_cache_put_does_not_raise_on_connection_error():
-    with patch("requests.put", side_effect=requests.exceptions.ConnectionError()):
+    with patch("requests.Session.put", side_effect=requests.exceptions.ConnectionError()):
         cache = OpenSearchThreatIntelCache(host="opensearch.example", username="u", password="p")
         # Must not raise.
         cache.put("ip", "1.2.3.4", ThreatIntelResult(matched=False, source="virustotal"), ttl_seconds=3600)
 
 
 def test_opensearch_cache_put_does_not_raise_on_timeout():
-    with patch("requests.put", side_effect=requests.exceptions.Timeout()):
+    with patch("requests.Session.put", side_effect=requests.exceptions.Timeout()):
         cache = OpenSearchThreatIntelCache(host="opensearch.example", username="u", password="p")
         cache.put("ip", "1.2.3.4", ThreatIntelResult(matched=False, source="virustotal"), ttl_seconds=3600)
 
 
 def test_opensearch_cache_put_does_not_raise_on_500():
-    with patch("requests.put", return_value=_opensearch_response(status_code=500)):
+    with patch("requests.Session.put", return_value=_opensearch_response(status_code=500)):
         cache = OpenSearchThreatIntelCache(host="opensearch.example", username="u", password="p")
         # Must not raise (the bug being fixed was an unguarded
         # raise_for_status() on exactly this case).

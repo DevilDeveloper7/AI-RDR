@@ -9,3 +9,4 @@ venv/
 # Runtime-generated state - not source
 backend/audit_log.jsonl
 backend/irdp_checkpoint.json
+backend/arm_trigger_dedupe.sqlite3

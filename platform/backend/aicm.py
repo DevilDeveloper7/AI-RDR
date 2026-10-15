@@ -64,6 +64,7 @@ caller overrides it (every test that needs isolation does, via
 from __future__ import annotations
 
 import datetime
+import threading
 import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -242,19 +243,29 @@ class CaseStore(ABC):
 class InMemoryCaseStore(CaseStore):
     """Default store for tests - no filesystem/network access, state lives
     only as long as the Python object does. Mirrors `InMemoryActionStore`
-    exactly (dict-backed, nothing fancier needed at this scale)."""
+    exactly (dict-backed, nothing fancier needed at this scale) - including
+    the lock `InMemoryActionStore` already had and this class had not -
+    real gap found in a backend-wide latency audit, 2026-10-15, while
+    confirming `backend/app.py`'s own threading assumptions: that module
+    has run multi-threaded all along (Flask's own `run()` default), so
+    this was a live, already-exploitable gap, not a future-proofing
+    measure."""
 
     def __init__(self) -> None:
         self._cases: Dict[str, Case] = {}
+        self._lock = threading.Lock()
 
     def get(self, case_id: str) -> Optional[Case]:
-        return self._cases.get(case_id)
+        with self._lock:
+            return self._cases.get(case_id)
 
     def put(self, case: Case) -> None:
-        self._cases[case.case_id] = case
+        with self._lock:
+            self._cases[case.case_id] = case
 
     def all(self) -> List[Case]:
-        return list(self._cases.values())
+        with self._lock:
+            return list(self._cases.values())
 
 
 def _case_to_doc(case: Case) -> Dict[str, Any]:
@@ -314,6 +325,19 @@ class OpenSearchCaseStore(CaseStore):
         self.index = index
         self.verify_ssl = verify_ssl
         self.timeout = timeout
+        # Real perf fix (backend-wide latency audit, 2026-10-15): every
+        # Real*/OpenSearch* class in this codebase previously opened a
+        # brand-new TCP+TLS connection on every single bare `requests.
+        # get/post/put()` call - one `Session` per store instance (itself
+        # long-lived, constructed once at app-creation time) gives real
+        # HTTP keep-alive/connection pooling instead. `requests.Session`
+        # is documented thread-safe for concurrent use, which matters now
+        # that `backend/app.py` actually runs threaded.
+        import requests  # lazy import - see RealXForceClient's own convention
+
+        self._session = requests.Session()
+        self._session.auth = (username, password)
+        self._session.verify = verify_ssl
 
     def _url(self, path: str) -> str:
         return f"https://{self.host}:{self.port}/{path}"
@@ -322,10 +346,8 @@ class OpenSearchCaseStore(CaseStore):
         import requests  # lazy import - see RealXForceClient's own convention
 
         try:
-            resp = requests.get(
+            resp = self._session.get(
                 self._url(f"{self.index}/_doc/{case_id}"),
-                auth=(self.username, self.password),
-                verify=self.verify_ssl,
                 timeout=self.timeout,
             )
         except requests.exceptions.Timeout:
@@ -351,10 +373,8 @@ class OpenSearchCaseStore(CaseStore):
         import requests  # lazy import - see RealXForceClient's own convention
 
         try:
-            resp = requests.put(
+            resp = self._session.put(
                 self._url(f"{self.index}/_doc/{case.case_id}"),
-                auth=(self.username, self.password),
-                verify=self.verify_ssl,
                 timeout=self.timeout,
                 json=_case_to_doc(case),
             )
@@ -370,10 +390,8 @@ class OpenSearchCaseStore(CaseStore):
         import requests  # lazy import - see RealXForceClient's own convention
 
         try:
-            resp = requests.post(
+            resp = self._session.post(
                 self._url(f"{self.index}/_search"),
-                auth=(self.username, self.password),
-                verify=self.verify_ssl,
                 timeout=self.timeout,
                 json={"size": 10000, "query": {"match_all": {}}},
             )

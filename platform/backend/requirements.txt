@@ -30,7 +30,7 @@ polars-lts-cpu>=1.0,<2.0
 pyarrow>=14.0
 
 # backend/ml_scoring.py (task 4.2, live ML inference) - loads the real
-# trained v3 model (models/registry/v3/*.joblib) and scores it via the same
+# trained v4 model (models/registry/v4/*.joblib) and scores it via the same
 # pipeline/training/model.py + pipeline/training/dataset.py code the
 # offline training pipeline uses (imported, never reimplemented).
 #
@@ -42,11 +42,13 @@ pyarrow>=14.0
 # that, so pip there can only ever see up to pandas 2.3.3/scikit-learn
 # 1.7.2 - not a broken index, a genuine Python-version gap between this
 # project's dev and production environments. The ranges below are widened
-# to cover both; empirically confirmed the v3 model (trained against
-# scikit-learn 1.9.1/xgboost 3.4.1, per models/registry/v3/metadata.json)
-# still scores correctly against scikit-learn 1.7.2/xgboost 3.2.0
+# to cover both; empirically confirmed for v3 AND v4 (both trained against
+# scikit-learn 1.9.1/xgboost 3.4.1, per each version's own
+# models/registry/vN/metadata.json) that the registry's joblib files still
+# score correctly against scikit-learn 1.7.2/xgboost 3.2.0
 # (InconsistentVersionWarning appears, nothing breaks) - full test suite
-# 80/80 on that combination.
+# 80/80 (v3, 2026-09-30) and 266/266 (v4, 2026-10-15) on that combination,
+# both runs directly on airdr-detect's own venv, not just the dev machine.
 numpy>=1.26,<3.0
 pandas>=2.0,<4.0
 scikit-learn>=1.5,<2.0

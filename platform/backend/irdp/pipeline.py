@@ -55,12 +55,10 @@ if TYPE_CHECKING:
 DEFAULT_CHECKPOINT_KEY = "irdp"
 
 
-def run_once(
-    source: WazuhEventSource,
-    checkpoint_store: CheckpointStore,
+def process_batch(
+    raw_events: List[RawEvent],
     writer: EventWriter,
     *,
-    checkpoint_key: str = DEFAULT_CHECKPOINT_KEY,
     threat_intel_client: Optional[ThreatIntelClient] = None,
     trigger_sender: Optional[TriggerSender] = None,
     pathpredict_writer: Optional[PathPredictWriter] = None,
@@ -68,20 +66,30 @@ def run_once(
     host_controller: Optional[HostController] = None,
     m2_client: Optional["M2Client"] = None,
 ) -> Dict[str, Any]:
-    """One poll-normalize-write-advance pass.
+    """The normalize-write-score-fuse-trigger body of a single batch of
+    already-fetched `RawEvent`s - extracted from `run_once()` (task
+    ml-event-driven-ingest; planning/ml-event-driven-architecture-spec.md)
+    so a second, push-based caller (the live-ingest Flask endpoint,
+    `backend/live_ingest.py`) can run the exact same, already-tested
+    pipeline body over a small per-entity buffer instead of a poll's full
+    batch, with zero duplicated logic. `run_once()` below is now a thin
+    wrapper: poll, call this, advance the checkpoint - this function itself
+    has no notion of a checkpoint at all (a push-based caller has no
+    watermark to advance).
 
-    Steps, matching irdp-pipeline-spec.md's "Implementation" list:
-      1. poll() new RawEvents since the stored checkpoint.
-      2. For each: write its own raw shape -
+    Steps, matching irdp-pipeline-spec.md's "Implementation" list (steps
+    2-4; step 1 "poll" and step 5 "advance the checkpoint" now live in
+    `run_once()` only):
+      1. For each event: write its own raw shape -
          ai-rdr-raw-wazuh-logs-* for kind="wazuh_alert", and
          ai-rdr-fs-events-* for kind="fs_event" OR any wazuh_alert that is
          fs-relevant (honey-file rule match) - see normalize.is_fs_relevant.
-      3. Group events into correlation_id buckets (host_id + time window)
+      2. Group events into correlation_id buckets (host_id + time window)
          and compute one ML-facing bitmask per bucket (Correction 2), then
          write one ai-rdr-normalized-events-* document per RawEvent, all
          documents in the same bucket sharing both correlation_id and the
          bucket's aggregate event_mask.
-      4. Score this batch's RawEvents against the real v3 model
+      3. Score this batch's RawEvents against the real v4 model
          (backend/ml_scoring.py, task 4.2) and write one
          ai-rdr-ml-detections-* document per (host, process, window) -
          `score_events()` does its own (sample_id, process_id, window_index)
@@ -92,9 +100,6 @@ def run_once(
          still gets scored - `build_feature_windows` forms one window from
          however many events actually landed in it, same as any offline
          source's last, possibly-partial window.
-      5. Advance the checkpoint to the max timestamp seen in this batch -
-         see checkpoint.py's docstring for the same-timestamp tiebreak
-         limitation this simple watermark accepts.
 
     `pathpredict_writer`/`incident_tracker_store`/`host_controller` (task
     3.4b; planning/pathpredict-deployment-spec.md Part 1) are all optional
@@ -135,8 +140,15 @@ def run_once(
     PathPredict's own wiring comment explicitly says "never calls
     backup_file()".
 
-    Returns a small summary dict, useful for tests and for whatever caller
-    eventually wraps this in a timer/loop.
+    Returns a small summary dict (the same shape `run_once()` returns, minus
+    `raw_events_processed`/`checkpoint`, which only `run_once()` knows how to
+    compute) - useful for tests and for whatever caller eventually wraps
+    this in a timer/loop or a push-based receiver.
+
+    `raw_events` must be non-empty - every caller (both `run_once()` and
+    `backend/live_ingest.py`) already guards this, matching
+    `score_events()`'s own "build one window from however many events
+    actually landed in it" contract, which assumes at least one event.
     """
     # Lazy import - breaks a real circular import (backend.ml_scoring
     # imports RawEvent from backend.irdp.event_source; backend/irdp/
@@ -147,22 +159,6 @@ def run_once(
     # not caught by the test suite because pytest's own collection order
     # happened to dodge it).
     from ..ml_scoring import score_events
-
-    since = checkpoint_store.get(checkpoint_key)
-    raw_events: List[RawEvent] = source.poll(since)
-
-    if not raw_events:
-        return {
-            "raw_events_processed": 0,
-            "raw_wazuh_logs_written": 0,
-            "fs_events_written": 0,
-            "normalized_events_written": 0,
-            "ml_detections_written": 0,
-            "triggers_sent": 0,
-            "pathpredict_predictions_written": 0,
-            "m2_scores_attached": 0,
-            "checkpoint": since,
-        }
 
     groups: Dict[str, List[RawEvent]] = defaultdict(list)
     for raw in raw_events:
@@ -242,6 +238,14 @@ def run_once(
         detections.append(detection)
         ml_detections_written += 1
 
+    # Single flush point for the whole batch (see EventWriter.flush()'s own
+    # docstring - a buffering writer needs exactly one call here, after every
+    # write_* call above has already buffered its document; a non-buffering
+    # writer's flush() is a no-op). Placed before Risk Fusion/ARM triggers
+    # fire below so every raw/fs/normalized/ml-detection document for this
+    # batch is durably written first, not racing the trigger it caused.
+    writer.flush()
+
     triggers_sent = 0
     pathpredict_predictions_written = 0
     if trigger_sender is not None:
@@ -260,6 +264,22 @@ def run_once(
                     break
 
             fused = fuse(detection, threat_intel_result, honey_file_triggered=honey_file_triggered)
+            # Attach the RAW ml_detection dict (task "human-feedback
+            # training loop", 2026-10-15) - never touches fuse()'s own
+            # contract/return shape (every existing fuse() test keeps
+            # asserting its exact output), just adds one more key onto the
+            # dict this function's own caller already owns. Carries the
+            # full feature vector (anomaly_score, file_mod_rate,
+            # write_read_ratio, etc. - see ml_scoring.score_windows()) all
+            # the way through _arm_payload() into the stored ARM action
+            # record, so a later human approve/deny decision on THIS
+            # action can be joined back to exactly what the model saw,
+            # with no fragile after-the-fact OpenSearch join needed. Never
+            # set for honey-file-sourced triggers (arm-trigger.py's own
+            # flat payload has no ml_detection at all) - correctly, since
+            # those never went through Risk Fusion's feature-based scoring
+            # in the first place.
+            fused["ml_detection"] = detection
             if send_trigger_if_needed(fused, trigger_sender) is not None:
                 triggers_sent += 1
 
@@ -314,13 +334,7 @@ def run_once(
                     incident_tracker_store.put(key, updated_state)
                     pathpredict_predictions_written += 1
 
-    new_checkpoint = max(raw.timestamp for raw in raw_events)
-    if since is not None:
-        new_checkpoint = max(new_checkpoint, since)
-    checkpoint_store.set(checkpoint_key, new_checkpoint)
-
     return {
-        "raw_events_processed": len(raw_events),
         "raw_wazuh_logs_written": raw_wazuh_logs_written,
         "fs_events_written": fs_events_written,
         "normalized_events_written": normalized_events_written,
@@ -328,5 +342,66 @@ def run_once(
         "triggers_sent": triggers_sent,
         "pathpredict_predictions_written": pathpredict_predictions_written,
         "m2_scores_attached": m2_scores_attached,
-        "checkpoint": new_checkpoint,
     }
+
+
+def run_once(
+    source: WazuhEventSource,
+    checkpoint_store: CheckpointStore,
+    writer: EventWriter,
+    *,
+    checkpoint_key: str = DEFAULT_CHECKPOINT_KEY,
+    threat_intel_client: Optional[ThreatIntelClient] = None,
+    trigger_sender: Optional[TriggerSender] = None,
+    pathpredict_writer: Optional[PathPredictWriter] = None,
+    incident_tracker_store: Optional[IncidentTrackerStore] = None,
+    host_controller: Optional[HostController] = None,
+    m2_client: Optional["M2Client"] = None,
+) -> Dict[str, Any]:
+    """One poll-advance pass: poll() new RawEvents since the stored
+    checkpoint, run them through `process_batch()` (the normalize-write-
+    score-fuse-trigger body, see that function's own docstring for the full
+    step list), then advance the checkpoint to the max timestamp seen in
+    this batch - see checkpoint.py's docstring for the same-timestamp
+    tiebreak limitation this simple watermark accepts.
+
+    Every keyword argument here is passed straight through to
+    `process_batch()` unchanged - see that function's docstring for what
+    each one does. Returns `process_batch()`'s summary dict plus this
+    function's own two fields, `raw_events_processed` and `checkpoint`.
+    """
+    since = checkpoint_store.get(checkpoint_key)
+    raw_events: List[RawEvent] = source.poll(since)
+
+    if not raw_events:
+        return {
+            "raw_events_processed": 0,
+            "raw_wazuh_logs_written": 0,
+            "fs_events_written": 0,
+            "normalized_events_written": 0,
+            "ml_detections_written": 0,
+            "triggers_sent": 0,
+            "pathpredict_predictions_written": 0,
+            "m2_scores_attached": 0,
+            "checkpoint": since,
+        }
+
+    result = process_batch(
+        raw_events,
+        writer,
+        threat_intel_client=threat_intel_client,
+        trigger_sender=trigger_sender,
+        pathpredict_writer=pathpredict_writer,
+        incident_tracker_store=incident_tracker_store,
+        host_controller=host_controller,
+        m2_client=m2_client,
+    )
+
+    new_checkpoint = max(raw.timestamp for raw in raw_events)
+    if since is not None:
+        new_checkpoint = max(new_checkpoint, since)
+    checkpoint_store.set(checkpoint_key, new_checkpoint)
+
+    result["raw_events_processed"] = len(raw_events)
+    result["checkpoint"] = new_checkpoint
+    return result

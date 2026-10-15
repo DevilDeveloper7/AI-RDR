@@ -15,7 +15,9 @@ from pipeline.training.model import DEFAULT_THRESHOLD
 from backend.arm import select_playbook
 from backend.risk_fusion import (
     ARM_NOTIFIABLE_TIERS,
+    InProcessTriggerSender,
     ThreatIntelResult,
+    _arm_payload,
     fuse,
     send_trigger_if_needed,
 )
@@ -140,6 +142,37 @@ def test_fusion_line_reflects_no_signals():
     assert "no threat-intel match" in fused["fusion_line"]
 
 
+# ---------------------------------------------------------------------------
+# _arm_payload()'s ml_detection pass-through (task "human-feedback training
+# loop", 2026-10-15) - fuse() itself never sets this key (it's attached by
+# process_batch()'s own trigger-loop, after fuse() returns - see that
+# module's wiring-site comment); _arm_payload() just forwards it when
+# present, same optional-field convention process_id/indicator already use.
+# ---------------------------------------------------------------------------
+
+
+def test_arm_payload_forwards_ml_detection_when_present():
+    fused = fuse(_ml(anomaly_score=DEFAULT_THRESHOLD + 0.1), MATCH)
+    fused["ml_detection"] = {"anomaly_score": 0.91, "file_mod_rate": 12.0}
+
+    payload = _arm_payload(fused)
+
+    assert payload["ml_detection"] == {"anomaly_score": 0.91, "file_mod_rate": 12.0}
+
+
+def test_arm_payload_omits_ml_detection_when_absent():
+    """Honey-file-sourced triggers (arm-trigger.py's own flat payload)
+    never go through fuse() with an ml_detection at all - the key must be
+    cleanly absent, not present-as-None, matching indicator's own
+    omit-rather-than-null convention just above it in _arm_payload()."""
+    fused = fuse(_ml(anomaly_score=DEFAULT_THRESHOLD + 0.1), MATCH)
+    assert "ml_detection" not in fused
+
+    payload = _arm_payload(fused)
+
+    assert "ml_detection" not in payload
+
+
 def test_fusion_line_reflects_corroborated_match():
     fused = fuse(_ml(anomaly_score=DEFAULT_THRESHOLD + 0.1), MATCH)
     assert "1.2.3.4" in fused["fusion_line"]
@@ -214,3 +247,57 @@ def test_medium_high_critical_all_trigger_sender():
 
     assert len(sender.sent) == 3
     assert [f["risk_tier"] for f in sender.sent] == ["medium", "high", "critical"]
+
+
+# ---------------------------------------------------------------------------
+# InProcessTriggerSender (task ml-event-driven-ingest) - the event-driven ML
+# ingest path's own TriggerSender, calling ARM's handle_trigger() directly
+# instead of HttpTriggerSender's real HTTP round trip.
+# ---------------------------------------------------------------------------
+
+
+class _FakeArm:
+    """Duck-typed ARM stand-in - InProcessTriggerSender never imports or
+    isinstance-checks backend.arm.ARM (see its own docstring), so a plain
+    object with a handle_trigger() method is a faithful enough double for
+    this test, same as every other Fake* in this test suite just records
+    the call it received."""
+
+    def __init__(self) -> None:
+        self.calls = []
+
+    def handle_trigger(self, trigger):
+        self.calls.append(trigger)
+        return {"status": "pending_approval", "action_id": "fake-action-1"}
+
+
+def test_in_process_trigger_sender_calls_handle_trigger_with_exact_arm_payload():
+    arm = _FakeArm()
+    sender = InProcessTriggerSender(arm)
+    fused = fuse(_ml(anomaly_score=DEFAULT_THRESHOLD + 0.2), MATCH)
+
+    result = sender.send(fused)
+
+    assert len(arm.calls) == 1
+    # Byte-for-byte the same payload HttpTriggerSender would have POSTed -
+    # the one place arm_signals maps onto "signals", reused here directly -
+    # PLUS the "source": "event_driven_push" tag this sender adds on top
+    # (task ml-event-driven-ingest's cross-path dedup fix, 2026-10-15 -
+    # see InProcessTriggerSender's own docstring: ARM's TriggerDedupeStore
+    # depends on this exact string).
+    assert arm.calls[0] == {**_arm_payload(fused), "source": "event_driven_push"}
+    assert result == {"status": "pending_approval", "action_id": "fake-action-1"}
+
+
+def test_in_process_trigger_sender_honors_send_trigger_if_needed_gating():
+    arm = _FakeArm()
+    sender = InProcessTriggerSender(arm)
+
+    low = fuse(_ml(anomaly_score=0.05), NO_MATCH)
+    assert send_trigger_if_needed(low, sender) is None
+    assert arm.calls == []
+
+    critical = fuse(_ml(anomaly_score=DEFAULT_THRESHOLD + 0.2), MATCH)
+    result = send_trigger_if_needed(critical, sender)
+    assert result is not None
+    assert len(arm.calls) == 1

@@ -355,7 +355,7 @@ def test_fuse_output_identical_with_and_without_m2_field():
         "host_id": "airdr-target",
         "process_id": 42,
         "anomaly_score": 0.9,
-        "model_version": "v3",
+        "model_version": "v4",
     }
     detection_with_m2 = dict(detection_without_m2)
     detection_with_m2["m2"] = {

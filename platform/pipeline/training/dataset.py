@@ -68,6 +68,20 @@ LIDDS_VALIDATION_SOURCE_NAME = "lidds_exploit"
 FLEET_SIEM_SOURCE_NAME = "fleet_siem_homelab"
 FLEET_SIEM_SOURCE_PATH = DATA_DIR / "fleet_siem_homelab_features.parquet"
 
+# live_airdr_human_feedback (task "human-feedback training loop", 2026-10-15;
+# pipeline/features/live_airdr_human_feedback.py) — unlike every other source above, this
+# one is NOT a pre-built, always-present static file: it's exported from ARM's own live
+# ActionStore as human approve/deny decisions actually accumulate in production, so the
+# parquet genuinely does not exist yet at the time this wiring ships (zero decisions so
+# far) and may stay absent for a long time. `load_all()` below checks existence
+# explicitly and treats "missing" as "zero rows, skip this source" — never a
+# FileNotFoundError that would crash every future training run just because nobody has
+# approved/denied an ARM action yet. A mixed source like EN2025 (both ransomware and
+# benign rows, not a single-label pure source like fleet_siem_homelab/elfen), so no
+# single-label assertion is made for it.
+LIVE_HUMAN_FEEDBACK_SOURCE_NAME = "live_airdr_human_feedback"
+LIVE_HUMAN_FEEDBACK_SOURCE_PATH = DATA_DIR / "live_airdr_human_feedback_features.parquet"
+
 # Validation-only — training_eligible=false in the file itself; never enters the split.
 VALIDATION_SOURCE_NAME = "linux_apt_2024"
 VALIDATION_SOURCE_PATH = DATA_DIR / "linux_apt_2024_features.parquet"
@@ -193,6 +207,26 @@ def load_all() -> tuple[dict[str, pd.DataFrame], pd.DataFrame, pd.DataFrame, dic
         "rows": int(len(fleet_siem_df)),
         "sha256_16": _sha256(FLEET_SIEM_SOURCE_PATH),
     }
+
+    if LIVE_HUMAN_FEEDBACK_SOURCE_PATH.exists():
+        live_feedback_df = load_source(LIVE_HUMAN_FEEDBACK_SOURCE_NAME, LIVE_HUMAN_FEEDBACK_SOURCE_PATH)
+        train_dfs[LIVE_HUMAN_FEEDBACK_SOURCE_NAME] = live_feedback_df
+        metadata["sources"][LIVE_HUMAN_FEEDBACK_SOURCE_NAME] = {
+            "path": str(
+                LIVE_HUMAN_FEEDBACK_SOURCE_PATH.relative_to(LIVE_HUMAN_FEEDBACK_SOURCE_PATH.parents[2])
+            ),
+            "rows": int(len(live_feedback_df)),
+            "sha256_16": _sha256(LIVE_HUMAN_FEEDBACK_SOURCE_PATH),
+        }
+    else:
+        # Expected for a long time after this feature ships — see this source's own
+        # module-level comment above. Recorded in metadata as present-but-empty rather
+        # than omitted, so a reproducibility record never has to guess whether this
+        # source was considered and found empty vs. not considered at all.
+        metadata["sources"][LIVE_HUMAN_FEEDBACK_SOURCE_NAME] = {
+            "rows": 0,
+            "role": "training (file not yet present — no human decisions exported yet)",
+        }
 
     validation_df = load_source(VALIDATION_SOURCE_NAME, VALIDATION_SOURCE_PATH)
     assert not validation_df["training_eligible"].any(), (

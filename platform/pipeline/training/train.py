@@ -34,14 +34,40 @@ that its raw/unbounded share of the pool would be even more extreme than LID-DS'
 regression). `run_one()` now applies `subsample_lidds_benign` at the already-fixed 1% share
 *first*, then `subsample_fleet_siem_benign` at whatever share this run is sweeping, so
 fleet_siem_homelab's share is always computed against the LID-DS-fixed pool, never the raw
-one. This module runs a sweep over candidate fleet_siem_homelab target shares
+one.
+
+**A real live-detection regression was found and is now a permanent, tracked part of this
+sweep** (not caught by any of the 6 offline metrics above): a first attempt picked 5%
+fleet_siem_homelab share purely from those 6 offline metrics, which looked like a clean win
+(Linux-APT-2024 FPR 91.23% -> 18.33%, EN2025/Lifecycle barely moved) - but
+`backend/tests/test_ml_scoring.py::test_busy_vs_quiet_real_model_behavior` caught that the
+*same* 5%-share model had collapsed its ability to tell a real ransomware-shaped write burst
+apart from quiet activity specifically in the narrow feature sub-space live auditd telemetry
+can ever produce (no byte-level entropy, `event_mask` limited to simple single-bit FILE_
+ACCESS/MODIFY/DELETE/ANOMALY_OTHER combinations - unlike the offline Tier-1 sources, several
+of which DO carry real entropy data). `fleet_siem_homelab` is 100% null-entropy + a single
+simple `event_mask` bit (PROCESS_SPAWN) + benign; at high enough share the ensemble
+overgeneralizes "null-entropy + simple single-bit event_mask -> benign" onto *every* simple
+single-bit pattern, including real write bursts - exactly the live-production shape this
+model actually has to score. None of the 6 offline metrics (all evaluated against sources
+that mostly DO carry entropy) can see this regression at all.
+
+`evaluate_live_telemetry_sensitivity()` below builds the same small set of synthetic,
+no-entropy/single-event_mask-bit feature vectors `test_busy_vs_quiet_real_model_behavior`
+uses (a "busy" write burst, a "quiet" no-file-touch case, and a 12-shape write-burst grid
+varying `n_events`/`file_mod_rate`), scores them against the candidate ensemble directly, and
+reports `live_busy_score`/`live_quiet_score`/`live_gap`/`live_burst_mean`/`live_burst_min` -
+now tracked alongside the 6 offline metrics for every sweep candidate, specifically so a
+future retrain can't win on offline metrics while blindly regressing exactly the feature
+subspace production actually scores.
+
+This module runs a sweep over candidate fleet_siem_homelab target shares
 (`CANDIDATE_FLEET_SIEM_BENIGN_SHARES`, the same share values v3's own sweep used, for direct
-comparability), prints every one of the 6 tracked metrics per candidate (Linux-APT-2024 FPR,
-EN2025 benign FPR, Lifecycle recall, LID-DS exploit FPR, LID-DS excess-benign FPR,
-fleet-siem-homelab excess-benign FPR), then does one final full run at
-`CHOSEN_FLEET_SIEM_BENIGN_SHARE` (picked after inspecting the sweep — see
-`models/registry/v4/metadata.json` for the full table and justification once saved) that
-actually saves to the registry as a new version.
+comparability), prints every tracked metric per candidate (the 6 offline ones plus the 5
+live-telemetry-sensitivity ones), then does one final full run at
+`CHOSEN_FLEET_SIEM_BENIGN_SHARE` (picked after inspecting the sweep, with the live-sensitivity
+numbers as a hard constraint, not an afterthought - see `models/registry/v4/metadata.json`
+for the full table and justification) that actually saves to the registry as a new version.
 
 Every number this prints is also what the saved metadata is written from — nothing is
 estimated separately from what this script actually measured.
@@ -66,31 +92,98 @@ CHOSEN_LIDDS_BENIGN_SHARE = 0.01
 
 # Candidate target shares of the (LID-DS-fixed) pooled training set that fleet_siem_homelab
 # benign rows are subsampled down to, from its raw/unbounded ~98.4% (1,435,285 rows against
-# a ~23,782-row LID-DS-fixed pool). Deliberately the same share values v3's own
-# CANDIDATE_LIDDS_BENIGN_SHARES used, for direct comparability between the two sweeps.
-CANDIDATE_FLEET_SIEM_BENIGN_SHARES = [0.01, 0.02, 0.05, 0.10, 0.15, 0.20, 0.25, 0.40, 0.50]
+# a ~23,782-row LID-DS-fixed pool). v3's own CANDIDATE_LIDDS_BENIGN_SHARES values (0.01-0.50)
+# are kept for comparability, plus a finer low-end grid (0.001-0.015) added after the
+# live-telemetry-sensitivity cliff (see CHOSEN_FLEET_SIEM_BENIGN_SHARE's comment below) was
+# found to sit between 1.0% and 1.5% - too narrow a gap for the original 9-candidate grid to
+# have ever located on its own.
+CANDIDATE_FLEET_SIEM_BENIGN_SHARES = [
+    0.001, 0.002, 0.005, 0.01, 0.012, 0.015, 0.02, 0.05, 0.10, 0.15, 0.20, 0.25, 0.40, 0.50,
+]
 
-# Picked after running the sweep above (9 candidates, LID-DS held fixed at v3's 1%) and a
-# 5-random-state robustness check at 2%/5%/10% (random_state in {1, 7, 42, 123, 999} — same
+# Picked after running the 9-candidate offline sweep, then (once the live-telemetry-
+# sensitivity regression above was found) a FINE-GRAINED sweep from 0.1% to 5% tracking
+# the 5 live-sensitivity metrics alongside the 6 offline ones, then a 5-random-state
+# robustness check at the chosen share (random_state in {1, 7, 42, 123, 999} — same
 # project-standard check v3 ran for its own chosen share):
 #
-#   share  APT FPR (5 seeds)         EN2025 FPR (5 seeds)      Lifecycle recall (5 seeds)
-#   2%     31.4-39.7%                5.44-5.59%                88.9-90.2%
-#   5%     18.3-28.2%                6.34-6.95%                90.1-90.8%
-#   10%    35.9-36.5%                11.3-11.8%                97.5-97.8%
+#   share   APT FPR   EN2025 FPR   LC recall   live busy score   live gap   live burst_min
+#   0.5%    47.9%     5.59%        89.5%       0.953             0.231      0.949
+#   1.0%    36.6%     5.74%        89.4%       0.940             0.317      0.934
+#   1.5%    45.7%     5.89%        89.7%       0.814             0.075      0.809   <- cliff starts
+#   2.0%    32.3%     5.59%        89.7%       0.789             0.115      0.773
+#   5.0%    18.3%     6.65%        90.1%       0.629            -0.001      0.570   <- collapsed
 #
-# 5% is the only share where APT FPR drops dramatically and robustly below both v1's
-# 98.38% and v3's own 91.23% baseline at EVERY seed tested (worst seed 28.24%, best seed
-# 18.33% at random_state=42) — 2% doesn't improve on v3 nearly as much (31-40%, still much
-# better than v3 but clearly worse than 5% at every matching seed) and 10% is both worse on
-# APT FPR than 5% AND regresses EN2025 FPR to roughly double v1/v3's baseline. At 5%,
-# EN2025 FPR stays within ~1.2pp of v1's 5.74%/v3's 5.59% baseline (a real but small,
-# disclosed cost) and Lifecycle recall (90.1-90.8%) actually matches or slightly exceeds
-# v1's 90.3% — clearly better than v3's own 89.44%. This is the first candidate in this
-# project's history (v1/v2/v3/Phase-4-sweep) to improve Linux-APT-2024 FPR by this much
-# while NOT meaningfully regressing EN2025 FPR or Lifecycle recall — see
-# models/registry/v4/metadata.json for the full sweep/seed numbers once saved.
-CHOSEN_FLEET_SIEM_BENIGN_SHARE = 0.05
+# There is a hard cliff between 1.0% and 1.5% share: below it, the ensemble still scores a
+# real write burst in the 0.90-0.96 range (matching v3's own 0.94-0.98, comfortably above
+# DEFAULT_THRESHOLD=0.65) regardless of exact n_events/file_mod_rate; at or above it, that
+# same write-burst shape starts scoring as low as 0.57-0.68 - a live false negative v3 never
+# had. 5% share (this task's FIRST, offline-metrics-only pick, now rejected) sits well past
+# that cliff: its headline 18.33% Linux-APT-2024 FPR looked like the best offline result in
+# this project's history, but it bought that number by making the live detector
+# meaningfully LESS sensitive to real ransomware-shaped activity - an unacceptable trade,
+# not a disclosed-and-accepted one like LID-DS's own excess-benign FPR cost in v3.
+#
+# 1.0% is the highest share that stays clearly on the safe side of the cliff (burst_min
+# 0.905-0.940 across all 5 random_states, every seed comfortably above threshold) while
+# still delivering a large, robust Linux-APT-2024 FPR improvement (33.2-48.1% across 5
+# seeds - every seed beats v1's 98.38%/v3's 91.23% baseline by a wide margin, just not by
+# as much as 5%'s now-rejected number) with EN2025 FPR (5.59-5.89%) and Lifecycle recall
+# (88.8-90.1%) both staying within v1/v3's own historical range. This is the
+# "fix Linux-APT-2024 without regressing anything else that matters" result the project
+# wants, where "anything else that matters" now explicitly includes live detection
+# sensitivity, not just the 6 offline metrics that were the only thing checked originally —
+# see models/registry/v4/metadata.json for the full sweep/seed numbers.
+CHOSEN_FLEET_SIEM_BENIGN_SHARE = 0.01
+
+# The live-detection-regression canary (see module docstring): synthetic feature vectors in
+# the narrow sub-space live auditd telemetry can ever produce (no byte-level entropy,
+# event_mask limited to single simple FILE_ACCESS(1)/FILE_MODIFY(2)/FILE_DELETE(4)/
+# ANOMALY_OTHER(4096) bits) - exactly mirroring
+# backend/tests/test_ml_scoring.py::test_busy_vs_quiet_real_model_behavior's own two
+# vectors, plus a 12-shape write-burst grid (varying n_events/file_mod_rate, same
+# event_mask=2/unique_extensions_touched=1 shape) added here so this check isn't just a
+# 2-point fluke. Built directly as feature-vector dicts (not via backend.ml_scoring's
+# RawEvent plumbing) - pipeline/training must not import from backend/, the wrong
+# direction for this project's dependency graph.
+_LIVE_QUIET_ROW = dict(
+    n_events=2, file_mod_rate=0, write_read_ratio=0, rename_rate=0,
+    unique_extensions_touched=0, event_mask=4096, entropy_score=np.nan, encryption_rate=np.nan,
+)
+_LIVE_BUSY_ROW = dict(
+    n_events=6, file_mod_rate=12, write_read_ratio=6, rename_rate=0,
+    unique_extensions_touched=1, event_mask=2, entropy_score=np.nan, encryption_rate=np.nan,
+)
+_LIVE_BURST_ROWS = [
+    dict(
+        n_events=n_events, file_mod_rate=fmr, write_read_ratio=fmr, rename_rate=0,
+        unique_extensions_touched=1, event_mask=2, entropy_score=np.nan, encryption_rate=np.nan,
+    )
+    for n_events in (6, 20, 60, 150)
+    for fmr in (6, 20, 60)
+]
+
+
+def evaluate_live_telemetry_sensitivity(rf, xgb) -> dict:
+    """Scores the live-detection-regression canary rows above against a trained candidate
+    ensemble. Returns live_busy_score/live_quiet_score/live_gap (the exact pair + gap
+    `test_busy_vs_quiet_real_model_behavior` asserts on, so a sweep candidate's printed
+    numbers here predict that test's pass/fail before it's ever run) plus
+    live_burst_mean/live_burst_min across the broader 12-shape grid, so a single lucky (or
+    unlucky) pair can't hide how systematic the effect is."""
+    rows = [_LIVE_BUSY_ROW, _LIVE_QUIET_ROW, *_LIVE_BURST_ROWS]
+    df = pd.DataFrame(rows)[dataset.FEATURE_COLUMNS]
+    X = df.astype("Float64").to_numpy(dtype="float64", na_value=np.nan)
+    scores = model.ensemble_proba(rf, xgb, X)
+    busy_score, quiet_score = float(scores[0]), float(scores[1])
+    burst_scores = scores[2:]
+    return {
+        "live_busy_score": busy_score,
+        "live_quiet_score": quiet_score,
+        "live_gap": busy_score - quiet_score,
+        "live_burst_mean": float(burst_scores.mean()),
+        "live_burst_min": float(burst_scores.min()),
+    }
 
 
 def run_one(
@@ -180,6 +273,15 @@ def run_one(
 
     rf = model.train_rf(X_train, y_train)
     xgb = model.train_xgb(X_train, y_train, scale_pos_weight)
+
+    # --- live-telemetry-sensitivity canary (see module docstring - caught a real
+    # regression the 6 offline metrics below can't see at all) ---
+    live_sensitivity = evaluate_live_telemetry_sensitivity(rf, xgb)
+    print(
+        f"[train] [{label}] live-telemetry sensitivity: busy={live_sensitivity['live_busy_score']:.4f} "
+        f"quiet={live_sensitivity['live_quiet_score']:.4f} gap={live_sensitivity['live_gap']:.4f} "
+        f"burst_mean={live_sensitivity['live_burst_mean']:.4f} burst_min={live_sensitivity['live_burst_min']:.4f}"
+    )
 
     # --- overall pooled test evaluation ---
     overall_score = model.ensemble_proba(rf, xgb, X_test)
@@ -281,6 +383,7 @@ def run_one(
         "fleet_siem_achieved_benign_share": fleet_siem_achieved_share,
         "fleet_siem_kept": fleet_siem_kept,
         "fleet_siem_excess": fleet_siem_excess,
+        **live_sensitivity,
         "rf": rf,
         "xgb": xgb,
         "scale_pos_weight": scale_pos_weight,
@@ -310,7 +413,7 @@ def print_sweep_summary(results: list[dict]) -> None:
     print(
         f"{'target':>8} {'achieved':>9} {'APT FPR':>9} {'EN2025 FPR':>11} "
         f"{'Lifecycle recall':>17} {'LIDDS exploit FPR':>18} {'LIDDS excess FPR':>17} "
-        f"{'fleet excess FPR':>17}"
+        f"{'fleet excess FPR':>17} {'live busy':>10} {'live gap':>9} {'live burst_min':>15}"
     )
     for r in results:
         print(
@@ -318,7 +421,8 @@ def print_sweep_summary(results: list[dict]) -> None:
             f"{_fmt(r['apt_fpr']):>9} {_fmt(r['per_source_eval']['en2025']['false_positive_rate']):>11} "
             f"{_fmt(r['per_source_eval']['lifecycle']['recall']):>17} "
             f"{_fmt(r['lidds_exploit_fpr']):>18} {_fmt(r['lidds_excess_benign_fpr']):>17} "
-            f"{_fmt(r['fleet_siem_excess_benign_fpr']):>17}"
+            f"{_fmt(r['fleet_siem_excess_benign_fpr']):>17} {_fmt(r['live_busy_score']):>10} "
+            f"{_fmt(r['live_gap']):>9} {_fmt(r['live_burst_min']):>15}"
         )
 
 
@@ -410,9 +514,22 @@ def main() -> None:
                 "lidds_exploit_fpr": r["lidds_exploit_fpr"],
                 "lidds_excess_benign_fpr": r["lidds_excess_benign_fpr"],
                 "fleet_siem_excess_benign_fpr": r["fleet_siem_excess_benign_fpr"],
+                "live_busy_score": r["live_busy_score"],
+                "live_quiet_score": r["live_quiet_score"],
+                "live_gap": r["live_gap"],
+                "live_burst_mean": r["live_burst_mean"],
+                "live_burst_min": r["live_burst_min"],
             }
             for r in sweep_results
         ],
+        "live_telemetry_sensitivity_note": "evaluate_live_telemetry_sensitivity() scores "
+        "synthetic no-entropy/single-event_mask-bit feature vectors - the narrow subspace "
+        "live auditd telemetry can ever produce - mirroring "
+        "backend/tests/test_ml_scoring.py::test_busy_vs_quiet_real_model_behavior. Found a "
+        "real regression at high fleet_siem_homelab share (a hard cliff between 1.0% and "
+        "1.5% share: live_burst_min drops from ~0.93 to ~0.81) that none of the 6 offline "
+        "metrics above can see - see this module's CHOSEN_FLEET_SIEM_BENIGN_SHARE comment "
+        "for the full writeup.",
     }
     dataset_metadata["evaluation"] = {
         "overall_pooled_test": final["overall_eval"],
@@ -425,6 +542,13 @@ def main() -> None:
         "lidds_excess_benign_validation_n": final["lidds_excess_benign_n"],
         "fleet_siem_excess_benign_validation_fpr": final["fleet_siem_excess_benign_fpr"],
         "fleet_siem_excess_benign_validation_n": final["fleet_siem_excess_benign_n"],
+        "live_telemetry_sensitivity": {
+            "live_busy_score": final["live_busy_score"],
+            "live_quiet_score": final["live_quiet_score"],
+            "live_gap": final["live_gap"],
+            "live_burst_mean": final["live_burst_mean"],
+            "live_burst_min": final["live_burst_min"],
+        },
         "rf_feature_importance": final["rf_importance"],
         "xgb_feature_importance": final["xgb_importance"],
     }

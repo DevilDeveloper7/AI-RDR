@@ -4,7 +4,7 @@ adapter that turns a batch of IRDP's live `RawEvent`s into the exact
 windowing-contract shape every offline Tier-1 loader already produces
 (pipeline/features/windowing.py's own "Caller contract" docstring), runs the
 real 30-second `build_feature_windows()` aggregation, and scores the result
-with the real trained v3 ensemble already on disk (models/registry/v3/) —
+with the real trained v4 ensemble already on disk (models/registry/v4/) —
 producing one ai-rdr-ml-detections-*-shaped dict per (host, process, window).
 
 Phase A only, per this task's scope: takes a `list[RawEvent]` IRDP has
@@ -22,7 +22,7 @@ ABC+fake+real triple (a live event *source*, a checkpoint *store*, a
 normalization *ruleset*, a *writer*, an *orchestrator*). This task has one
 concern - adapt RawEvents into the windowing contract, then score - with no
 ABC and no live-vs-fake split to make (the "live" dependency here,
-models/registry/v3/, is a static file loaded read-only, not a network
+models/registry/v4/, is a static file loaded read-only, not a network
 resource needing a fake/real pair), so one file matches the actual shape of
 the problem instead of manufacturing structure it doesn't need.
 """
@@ -50,8 +50,8 @@ from pipeline.training.model import DEFAULT_THRESHOLD, ensemble_proba
 # Registry / windowing constants
 # ---------------------------------------------------------------------------
 
-MODEL_VERSION = "v3"
-"""Matches models/registry/v3/metadata.json's own "version" field. In this
+MODEL_VERSION = "v4"
+"""Matches models/registry/v4/metadata.json's own "version" field. In this
 project's convention the registry directory name IS the version string - not
 a separately tracked value that could drift from it."""
 
@@ -234,13 +234,13 @@ def build_live_windows(events: Sequence[RawEvent], *, window_sec: int = WINDOW_S
 
 
 # ---------------------------------------------------------------------------
-# Step 3: load the real v3 model + score
+# Step 3: load the real v4 model + score
 # ---------------------------------------------------------------------------
 
 
 @lru_cache(maxsize=1)
 def _load_models(registry_dir: str = str(REGISTRY_DIR)) -> Tuple[Any, Any]:
-    """Loads the real rf_model.joblib/xgb_model.joblib from the v3 registry,
+    """Loads the real rf_model.joblib/xgb_model.joblib from the v4 registry,
     read-only (task scope: never retrain/re-evaluate/touch anything under
     models/ or pipeline/training/ - this only ever calls `joblib.load`).
     Cached (one process, one registry dir): rf_model.joblib alone is ~13MB,
@@ -302,7 +302,7 @@ def score_windows(windows: pl.DataFrame, *, threshold: float = DEFAULT_THRESHOLD
     `build_live_windows`'s output - or any offline Tier-1 parquet, this
     function doesn't care where the rows came from as long as they carry the
     SDD Table 5.1a feature columns plus sample_id/process_id/window_index)
-    against the real v3 ensemble, returning one
+    against the real v4 ensemble, returning one
     ai-rdr-ml-detections-*-shaped dict per row.
 
     Feature extraction reuses `pipeline.training.dataset.to_feature_matrix`
@@ -330,6 +330,11 @@ def score_windows(windows: pl.DataFrame, *, threshold: float = DEFAULT_THRESHOLD
         encryption_rate = pdf.iloc[i]["encryption_rate"]
         file_mod_rate = pdf.iloc[i]["file_mod_rate"]
         process_id = pdf.iloc[i]["process_id"]
+
+        def _nullable_float(col: str) -> Optional[float]:
+            v = pdf.iloc[i][col]
+            return None if pd.isna(v) else float(v)
+
         results.append(
             {
                 "model_version": MODEL_VERSION,
@@ -358,6 +363,21 @@ def score_windows(windows: pl.DataFrame, *, threshold: float = DEFAULT_THRESHOLD
                 # downstream consumer that needs this entity's own windowed
                 # rate directly, not re-derived.
                 "file_mod_rate": None if pd.isna(file_mod_rate) else float(file_mod_rate),
+                # The REMAINING FEATURE_COLUMNS (task "human-feedback
+                # training loop", 2026-10-15) - previously computed as
+                # model inputs but dropped before this dict was returned,
+                # same as file_mod_rate used to be. Needed so a later
+                # human approve/deny decision on the ARM trigger this
+                # detection produces can be exported as a COMPLETE
+                # training row (pipeline/features/live_airdr_human_
+                # feedback.py), not a partial one missing half of
+                # pipeline.training.dataset.FEATURE_COLUMNS.
+                "n_events": int(pdf.iloc[i]["n_events"]),
+                "write_read_ratio": _nullable_float("write_read_ratio"),
+                "rename_rate": _nullable_float("rename_rate"),
+                "unique_extensions_touched": int(pdf.iloc[i]["unique_extensions_touched"]),
+                "event_mask": int(pdf.iloc[i]["event_mask"]),
+                "entropy_score": _nullable_float("entropy_score"),
             }
         )
     return results
@@ -370,7 +390,7 @@ def score_events(
     threshold: float = DEFAULT_THRESHOLD,
 ) -> List[Dict[str, Any]]:
     """The full adapter, end to end: RawEvents -> windowing-contract frame ->
-    real `build_feature_windows()` -> real v3 model score -> one
+    real `build_feature_windows()` -> real v4 model score -> one
     ai-rdr-ml-detections-*-shaped dict per (host, process, window). This is
     the one function a later live-wiring phase should call; every other
     function in this module is exposed so each stage can be tested (and

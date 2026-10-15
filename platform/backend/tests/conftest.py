@@ -33,4 +33,5 @@ def arm(tmp_path, controller) -> ARM:
         controller=controller,
         audit_log_path=tmp_path / "audit_log.jsonl",
         allow_list_path=tmp_path / "critical_assets.yml",  # doesn't exist -> empty allow-list
+        trigger_dedupe_db_path=tmp_path / "trigger_dedupe.sqlite3",
     )
