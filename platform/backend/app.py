@@ -28,14 +28,22 @@ that was a live, already-exploitable gap, not a future-proofing measure;
 both are fixed now (see their own docstrings in backend/aicm.py/
 backend/risk_fusion.py).
 
-Routes:
+Routes - "auth" column per task B0.5 (planning/dashboard-implementation-
+task-breakdown.md's Open Decision #1; backend/auth.py's own module
+docstring has the full scope-boundary reasoning for which routes are
+gated and why):
+  POST /api/auth/login                   [no auth - this IS the login]
+  GET  /api/auth/me                      [auth required, any role]
   POST /api/arm/trigger              - synthetic trigger payload (S4 of the
                                         spec): {risk_tier, entity, host,
                                         signals, process_id, ...}
-  POST /api/actions/<action_id>/approve
-  POST /api/actions/<action_id>/deny
-  POST /api/actions/<action_id>/undo
+                                        [no auth - service-to-service,
+                                        see backend/auth.py's docstring]
+  POST /api/actions/<action_id>/approve  [auth required, any role]
+  POST /api/actions/<action_id>/deny     [auth required, any role]
+  POST /api/actions/<action_id>/undo     [auth required, any role]
   GET  /api/actions[?status=...]     - list pending/executed/... actions
+                                        [auth required, any role]
   POST /api/ingest/raw-alert         - event-driven ML ingest (task
                                         ml-event-driven-ingest; planning/
                                         ml-event-driven-architecture-spec.md
@@ -46,19 +54,33 @@ Routes:
                                         (100100/103) `arm-trigger.py` already
                                         uses - see backend/live_ingest.py's
                                         module docstring for the full design.
-  GET  /health
+                                        [no auth - service-to-service]
+  GET  /api/detections[?limit=&before=] - task "detection feed endpoint"
+                                        (B0.1, planning/dashboard-
+                                        implementation-task-breakdown.md):
+                                        every ML-scored window, not just the
+                                        ones that crossed ARM's trigger
+                                        threshold - see backend/
+                                        detections.py's module docstring.
+                                        [auth required, any role]
+  GET  /health                           [no auth - liveness check, incl.
+                                        this project's own deploy script]
 """
 
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Any, Dict, Optional
 
-from flask import Flask, jsonify, request
+from flask import Flask, current_app, g, jsonify, request
+from functools import wraps
 
 from . import aicm
 from .aicm import CaseStore, OpenSearchCaseStore
 from .arm import ARM, ActionStore, OpenSearchActionStore, OpenSearchResponseAuditWriter, ResponseAuditWriter
+from .auth import DEFAULT_USERS_PATH, InMemoryUserStore, UserStore, YamlUserStore, decode_token, issue_token, verify_password
+from .detections import DetectionStore, InMemoryDetectionStore, OpenSearchDetectionStore
 from .host_controller import HostController, SSHHostController
 from .irdp.writer import EventWriter, OpenSearchEventWriter
 from .live_ingest import LiveWindowBuffer, ingest_raw_alert
@@ -227,6 +249,97 @@ def _default_m2_client() -> Optional[M2Client]:
     return RealM2Client(base_url=base_url)
 
 
+def _default_user_store() -> UserStore:
+    # Task B0.5 (dashboard auth) - always a real, non-None store, unlike
+    # the optional OpenSearch-backed ones above: auth should always exist
+    # regardless of configuration. A missing/absent users.yml means an
+    # empty InMemoryUserStore (nobody can log in - the safe, deny-by-
+    # default direction), never "skip auth entirely". AIRDR_USERS_FILE
+    # lets a deployment point at a different path; unset falls back to
+    # backend/users.yml (DEFAULT_USERS_PATH, same sibling-file convention
+    # critical_assets.yml already uses).
+    path = Path(os.environ.get("AIRDR_USERS_FILE", str(DEFAULT_USERS_PATH)))
+    if not path.exists():
+        return InMemoryUserStore()
+    return YamlUserStore(path)
+
+
+def _default_jwt_secret_key() -> str:
+    # Task B0.5 (dashboard auth). A real, persisted JWT_SECRET_KEY (set via
+    # the Ansible-provisioned dashboard_auth.env, same "generate on-host,
+    # push to Infisical, wire into the service env" pattern every other
+    # credential here uses) is what production MUST set - without it,
+    # every process restart generates a fresh random key and silently
+    # invalidates every existing session, logging every analyst out. The
+    # random fallback below exists ONLY so local dev/tests never need a
+    # real secret configured - matches every other credential's "None ->
+    # a safe local default" convention, except here "safe" means "random,
+    # not a fixed/guessable value" rather than "absent".
+    configured = os.environ.get("JWT_SECRET_KEY")
+    if configured:
+        return configured
+    import secrets
+
+    return secrets.token_hex(32)
+
+
+def require_auth(roles: Optional[set] = None):
+    """Route decorator - task B0.5. Checks `Authorization: Bearer <token>`,
+    decodes it against this app's own `JWT_SECRET_KEY` (via
+    `current_app.config`, not a closed-over variable, so this one
+    module-level decorator works for every Flask app instance
+    `create_app()` ever builds - tests build several in one process).
+    401 for a missing/malformed header or an invalid/expired token - 403
+    only when the token is genuinely valid but the role doesn't match
+    (a real, if currently unused, distinction: no route today is
+    administrator-only, but this is ready for the System Control Panel
+    routes task-breakdown.md S5.7 will eventually add)."""
+
+    def decorator(view):
+        @wraps(view)
+        def wrapped(*args: Any, **kwargs: Any) -> Any:
+            header = request.headers.get("Authorization", "")
+            if not header.startswith("Bearer "):
+                return jsonify({"error": "missing or malformed Authorization header"}), 401
+            token = header[len("Bearer "):]
+            claims = decode_token(token, current_app.config["JWT_SECRET_KEY"])
+            if claims is None:
+                return jsonify({"error": "invalid or expired token"}), 401
+            if roles is not None and claims.get("role") not in roles:
+                return jsonify({"error": "insufficient role"}), 403
+            g.current_user = {"username": claims.get("sub"), "role": claims.get("role")}
+            return view(*args, **kwargs)
+
+        return wrapped
+
+    return decorator
+
+
+def _default_detection_store() -> Optional[DetectionStore]:
+    # Task "detection feed endpoint" (B0.1) - deliberately a NEW, separately
+    # provisioned, READ-ONLY credential (ML_DETECTIONS_READ_OPENSEARCH_*),
+    # never IRDP_OPENSEARCH_*: that credential (irdp-writer) is scoped to
+    # write-only on ai-rdr-* (confirmed live - it cannot read
+    # ai-rdr-ml-detections-* today, "no permissions for
+    # [indices:data/read/search]") and widening it would give the writer
+    # path read access it has never needed, the same least-privilege
+    # reasoning every other _default_*() credential split in this file
+    # already follows. None when the 3 required env vars aren't set - see
+    # create_app()'s own InMemoryDetectionStore() fallback for what that
+    # means in practice (an always-empty feed, not a crash).
+    host = os.environ.get("ML_DETECTIONS_READ_OPENSEARCH_HOST")
+    username = os.environ.get("ML_DETECTIONS_READ_OPENSEARCH_USER")
+    password = os.environ.get("ML_DETECTIONS_READ_OPENSEARCH_PASSWORD")
+    if not (host and username and password):
+        return None
+    return OpenSearchDetectionStore(
+        host=host,
+        username=username,
+        password=password,
+        port=int(os.environ.get("ML_DETECTIONS_READ_OPENSEARCH_PORT", "9200")),
+    )
+
+
 def create_app(
     controller: Optional[HostController] = None,
     arm_instance: Optional[ARM] = None,
@@ -236,6 +349,9 @@ def create_app(
     pathpredict_writer: Optional[PathPredictWriter] = None,
     incident_tracker_store: Optional[IncidentTrackerStore] = None,
     m2_client: Optional[M2Client] = None,
+    detection_store: Optional[DetectionStore] = None,
+    user_store: Optional[UserStore] = None,
+    jwt_secret_key: Optional[str] = None,
     **arm_kwargs: Any,
 ) -> Flask:
     """Build the Flask app. Tests should pass a fake `controller` (see
@@ -243,6 +359,12 @@ def create_app(
     always pass `audit_log_path=`/`allow_list_path=` pointing at a tmp_path so
     test runs don't write into the real backend/ package directory."""
     app = Flask(__name__)
+
+    # Task B0.5 (dashboard auth) - always real/non-None (see each
+    # _default_*() helper's own docstring for why).
+    app.config["JWT_SECRET_KEY"] = jwt_secret_key or _default_jwt_secret_key()
+    live_user_store = user_store or _default_user_store()
+
     action_store = arm_kwargs.pop("action_store", None) or _default_action_store()
     response_audit_writer = arm_kwargs.pop("response_audit_writer", None) or _default_response_audit_writer()
     arm = arm_instance or ARM(
@@ -303,6 +425,39 @@ def create_app(
     live_incident_tracker_store = incident_tracker_store or _default_incident_tracker_store()
     live_m2_client = m2_client or _default_m2_client()
 
+    # Detection feed (task "detection feed endpoint", B0.1) - always a real,
+    # non-None store (falls back to an always-empty InMemoryDetectionStore,
+    # matching ARM's own action_store default - never a 503, this is a read
+    # path with a harmless empty-feed degraded mode, not a write path with
+    # nothing useful to do without real infra).
+    live_detection_store = detection_store or _default_detection_store() or InMemoryDetectionStore()
+
+    @app.post("/api/auth/login")
+    def login() -> Any:
+        body: Dict[str, Any] = request.get_json(force=True, silent=True) or {}
+        username = body.get("username")
+        password = body.get("password")
+        user = live_user_store.get(username) if username else None
+        # Generic failure message either way - never discloses whether
+        # the username existed at all (standard practice, avoids username
+        # enumeration via response differences).
+        if user is None or not verify_password(password or "", user.password_hash):
+            return jsonify({"error": "invalid credentials"}), 401
+        token = issue_token(user, app.config["JWT_SECRET_KEY"])
+        return jsonify({"token": token, "username": user.username, "role": user.role})
+
+    @app.get("/api/auth/me")
+    @require_auth()
+    def me() -> Any:
+        return jsonify(g.current_user)
+
+    # Task B0.5 (dashboard auth) - POST /api/arm/trigger and POST
+    # /api/ingest/raw-alert are deliberately NOT gated behind @require_auth:
+    # both are service-to-service calls from Wazuh active-response scripts
+    # on airdr-siem (arm-trigger.py / the ML-ingest sibling script), not
+    # human dashboard sessions - see backend/auth.py's own module docstring
+    # for the full scope-boundary reasoning. Likewise GET /health below
+    # (this project's own deploy script's health check hits it).
     @app.post("/api/arm/trigger")
     def trigger() -> Any:
         payload: Dict[str, Any] = request.get_json(force=True, silent=True) or {}
@@ -311,11 +466,13 @@ def create_app(
         return jsonify(result), status_code
 
     @app.post("/api/actions/<action_id>/approve")
+    @require_auth()
     def approve(action_id: str) -> Any:
         result = arm.approve(action_id)
         return jsonify(result), 404 if result.get("status") == "not_found" else 200
 
     @app.post("/api/actions/<action_id>/deny")
+    @require_auth()
     def deny(action_id: str) -> Any:
         # denial_reason (task "human-feedback training loop", 2026-10-15) -
         # optional, free-form body field: {"denial_reason": "false_positive"}.
@@ -327,17 +484,43 @@ def create_app(
         return jsonify(result), 404 if result.get("status") == "not_found" else 200
 
     @app.post("/api/actions/<action_id>/undo")
+    @require_auth()
     def undo(action_id: str) -> Any:
         result = arm.undo(action_id)
         return jsonify(result), 404 if result.get("status") == "not_found" else 200
 
     @app.get("/api/actions")
+    @require_auth()
     def list_actions() -> Any:
         status_filter = request.args.get("status")
         records = arm.list_actions()
         if status_filter:
             records = [r for r in records if r["status"] == status_filter]
         return jsonify({"actions": records})
+
+    @app.get("/api/detections")
+    @require_auth()
+    def list_detections() -> Any:
+        # limit: clamp to a sane range rather than trusting an arbitrary
+        # client-supplied value straight into an OpenSearch `size` - a
+        # request for size=10_000_000 would otherwise reach the indexer
+        # unchanged. before: an opaque cursor (the previous page's last
+        # item's own "@timestamp") - invalid/missing values are simply
+        # ignored (treated as "no cursor"), never a 400, matching this
+        # project's "degrade gracefully on a read path" convention.
+        try:
+            limit = int(request.args.get("limit", 50))
+        except (TypeError, ValueError):
+            limit = 50
+        limit = max(1, min(limit, 500))
+        # Note for API consumers: @timestamp cursors always contain a "+"
+        # (the UTC offset, e.g. "...+00:00") - a query string's "+" means
+        # "space", so this value must be percent-encoded ("%2B") by
+        # whatever builds the URL, or it silently arrives here as a space
+        # instead (found live writing this route's own test).
+        before = request.args.get("before") or None
+        detections = live_detection_store.list(limit=limit, before=before)
+        return jsonify({"detections": detections})
 
     @app.post("/api/ingest/raw-alert")
     def ingest_raw_alert_route() -> Any:

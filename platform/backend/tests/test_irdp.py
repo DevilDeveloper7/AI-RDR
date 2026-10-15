@@ -235,6 +235,29 @@ def test_run_once_writes_real_ml_detections(writer, checkpoint_store):
     assert honeyfile_detection["predicted_label"] in {"ransomware", "benign"}
 
 
+def test_run_once_stamps_every_ml_detection_with_a_write_time_timestamp(writer, checkpoint_store):
+    """Task "detection feed endpoint" (B0.1) - score_events()'s own output
+    carries no absolute time at all (confirmed live: a real
+    ai-rdr-ml-detections-* document has no timestamp field of any kind).
+    Every detection written must be stamped with "@timestamp" at write
+    time, matching normalize.py's own @timestamp-denormalization
+    precedent, so a dashboard feed endpoint has something real to sort/
+    paginate by."""
+    import datetime
+
+    source = FakeEventSource([HONEY_EVENT, ORDINARY_EVENT, FS_EVENT])
+
+    before = datetime.datetime.now(datetime.timezone.utc)
+    run_once(source, checkpoint_store, writer)
+    after = datetime.datetime.now(datetime.timezone.utc)
+
+    assert len(writer.ml_detections) == 2
+    for detection in writer.ml_detections:
+        assert "@timestamp" in detection
+        stamped = datetime.datetime.fromisoformat(detection["@timestamp"])
+        assert before <= stamped <= after
+
+
 def test_run_once_skips_risk_fusion_entirely_when_no_trigger_sender(writer, checkpoint_store):
     """Backward-compat guarantee: existing callers that don't pass
     trigger_sender (every test above, and any caller written before task
@@ -636,9 +659,21 @@ def test_run_once_fuse_output_unaffected_by_m2_wiring():
     # bookkeeping riding along for the training-export audit trail, not a
     # fuse()-time influence. Confirmed here, explicitly, rather than just
     # excluded above without saying why.
+    #
+    # "@timestamp" (task "detection feed endpoint", B0.1, 2026-10-15) also
+    # legitimately differs between these two independent run_once() calls -
+    # it's stamped fresh, write-time, on every detection (see this module's
+    # own comment at the stamping site) and these two calls happen
+    # microseconds apart, not the same instant. Excluded from the strict
+    # equality below for the same reason "m2" is: a real, expected,
+    # disclosed difference, not a bug.
     assert "m2" not in fused_without["ml_detection"]
     assert fused_with["ml_detection"]["m2"]["prediction"] == "ransomware"
-    assert {k: v for k, v in fused_with["ml_detection"].items() if k != "m2"} == fused_without["ml_detection"]
+    assert {
+        k: v for k, v in fused_with["ml_detection"].items() if k not in ("m2", "@timestamp")
+    } == {k: v for k, v in fused_without["ml_detection"].items() if k != "@timestamp"}
+    assert "@timestamp" in fused_with["ml_detection"]
+    assert "@timestamp" in fused_without["ml_detection"]
 
 
 def test_parse_ts_handles_real_colonless_utc_offset():

@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
+from .. import actions
 from ..host_controller import HostController
 from ..pathpredict import (
     IncidentTrackerStore,
@@ -204,6 +205,22 @@ def process_batch(
     m2_scores_attached = 0
     detections: List[Dict[str, Any]] = []
     for detection in score_events(raw_events):
+        # Task "detection feed endpoint" (B0.1, planning/dashboard-
+        # implementation-task-breakdown.md): every offline Tier-1 window
+        # is deliberately relative-time-only (pipeline/features/
+        # windowing.py's own docstring - 5 incompatible source clocks,
+        # unified onto a per-entity relative axis, never an absolute
+        # timestamp), so score_events()'s own output carries no absolute
+        # time at all. A live detection feed needs one to sort/paginate by
+        # - confirmed live by querying a real document directly
+        # (ai-rdr-ml-detections-2026.10.15, 6,143 docs): no timestamp
+        # field of any kind exists in what's written today. Write-time
+        # ("now", when this detection was actually scored) is the only
+        # honest signal available here - matches `to_normalized_event_doc`'s
+        # own `@timestamp` denormalization precedent one layer up in this
+        # same pipeline (backend/irdp/normalize.py), just using write-time
+        # instead of the (here, nonexistent) source event's own time.
+        detection["@timestamp"] = actions.now_iso()
         # Task m2-integration (planning/m2-integration-spec.md Part 1): a
         # second, parallel, display-only ML opinion, attached to THIS SAME
         # ai-rdr-ml-detections-* document before it is written - denormalized

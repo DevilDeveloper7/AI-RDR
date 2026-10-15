@@ -4,7 +4,21 @@ No live infra: the Flask test client calls in-process."""
 import pytest
 
 from backend.app import create_app
+from backend.auth import User, issue_token
 from backend.tests.fakes import FakeHostController
+
+TEST_JWT_SECRET_KEY = "test-secret-key-at-least-32-bytes-long-for-this-whole-file"
+
+
+def _bearer_header(app, role: str = "analyst") -> dict:
+    """Task B0.5 (dashboard auth) - mints a throwaway, valid token directly
+    against this app's own JWT_SECRET_KEY, without needing a real
+    registered user in any UserStore: @require_auth() only ever decodes
+    the token and checks its role claim, it never looks the user back up
+    in a store. Good enough for every test below that isn't itself
+    testing the login flow (test_auth_login_* is)."""
+    token = issue_token(User(username="test-user", password_hash="unused", role=role), app.config["JWT_SECRET_KEY"])
+    return {"Authorization": f"Bearer {token}"}
 
 
 @pytest.fixture
@@ -12,6 +26,7 @@ def client(tmp_path):
     controller = FakeHostController()
     app = create_app(
         controller=controller,
+        jwt_secret_key=TEST_JWT_SECRET_KEY,
         audit_log_path=tmp_path / "audit.jsonl",
         allow_list_path=tmp_path / "critical_assets.yml",
         trigger_dedupe_db_path=tmp_path / "trigger_dedupe.sqlite3",
@@ -19,6 +34,16 @@ def client(tmp_path):
     app.config["TESTING"] = True
     with app.test_client() as c:
         c.fake_controller = controller  # stash for assertions
+        # Every existing test in this file (written before task B0.5)
+        # calls a now-gated route with no Authorization header at all -
+        # rather than touch every one of those call sites, attach a
+        # valid token to every request this client ever makes
+        # (werkzeug's own environ_base mechanism, merged into every
+        # request's WSGI environ). Dedicated auth tests below build their
+        # own client instead of using this fixture, specifically to
+        # exercise the unauthenticated/invalid-token paths this default
+        # would otherwise hide.
+        c.environ_base["HTTP_AUTHORIZATION"] = f"Bearer {issue_token(User(username='test-user', password_hash='unused', role='analyst'), TEST_JWT_SECRET_KEY)}"
         yield c
 
 
@@ -128,6 +153,133 @@ def test_list_actions_filter_by_status(client):
     executed = client.get("/api/actions?status=executed").get_json()["actions"]
     assert len(pending) == 1
     assert len(executed) == 1
+
+
+def test_list_detections_empty_by_default(client):
+    """No detection_store= injected and no ML_DETECTIONS_READ_OPENSEARCH_*
+    env vars - create_app() must fall back to an always-empty
+    InMemoryDetectionStore (never a 500/503 on this read path)."""
+    resp = client.get("/api/detections")
+    assert resp.status_code == 200
+    assert resp.get_json() == {"detections": []}
+
+
+def test_list_detections_returns_injected_store_contents(tmp_path):
+    from backend.app import create_app
+    from backend.detections import InMemoryDetectionStore
+    from backend.tests.fakes import FakeHostController
+
+    store = InMemoryDetectionStore()
+    store.add({"@timestamp": "2026-10-15T10:00:00+00:00", "host_id": "airdr-target", "anomaly_score": 0.2})
+    store.add({"@timestamp": "2026-10-15T10:00:05+00:00", "host_id": "airdr-target", "anomaly_score": 0.9})
+
+    app = create_app(
+        controller=FakeHostController(),
+        detection_store=store,
+        audit_log_path=tmp_path / "audit.jsonl",
+        allow_list_path=tmp_path / "critical_assets.yml",
+        trigger_dedupe_db_path=tmp_path / "trigger_dedupe.sqlite3",
+    )
+    with app.test_client() as c:
+        resp = c.get("/api/detections", headers=_bearer_header(app))
+        body = resp.get_json()
+
+    assert resp.status_code == 200
+    assert [d["anomaly_score"] for d in body["detections"]] == [0.9, 0.2]
+
+
+def test_list_detections_clamps_limit_to_sane_range(tmp_path):
+    """A client-supplied limit must never reach the store unclamped - a
+    request for size=10_000_000 would otherwise be passed straight
+    through to whatever backs the store (an OpenSearch `size`, in the
+    real implementation)."""
+    from backend.app import create_app
+    from backend.detections import DetectionStore
+    from backend.tests.fakes import FakeHostController
+
+    class _RecordingDetectionStore(DetectionStore):
+        def __init__(self):
+            self.seen_limit = None
+
+        def list(self, limit=50, before=None):
+            self.seen_limit = limit
+            return []
+
+    store = _RecordingDetectionStore()
+    app = create_app(
+        controller=FakeHostController(),
+        detection_store=store,
+        audit_log_path=tmp_path / "audit.jsonl",
+        allow_list_path=tmp_path / "critical_assets.yml",
+        trigger_dedupe_db_path=tmp_path / "trigger_dedupe.sqlite3",
+    )
+    with app.test_client() as c:
+        headers = _bearer_header(app)
+        c.get("/api/detections?limit=10000000", headers=headers)
+        assert store.seen_limit == 500  # clamped to the max
+
+        c.get("/api/detections?limit=not-a-number", headers=headers)
+        assert store.seen_limit == 50  # invalid value -> the default, not a 400
+
+        c.get("/api/detections?limit=10", headers=headers)
+        assert store.seen_limit == 10
+
+
+def test_list_detections_passes_before_cursor_through(tmp_path):
+    from backend.app import create_app
+    from backend.detections import DetectionStore
+    from backend.tests.fakes import FakeHostController
+
+    class _RecordingDetectionStore(DetectionStore):
+        def __init__(self):
+            self.seen_before = "unset"
+
+        def list(self, limit=50, before=None):
+            self.seen_before = before
+            return []
+
+    store = _RecordingDetectionStore()
+    app = create_app(
+        controller=FakeHostController(),
+        detection_store=store,
+        audit_log_path=tmp_path / "audit.jsonl",
+        allow_list_path=tmp_path / "critical_assets.yml",
+        trigger_dedupe_db_path=tmp_path / "trigger_dedupe.sqlite3",
+    )
+    with app.test_client() as c:
+        headers = _bearer_header(app)
+        # query_string=, not a hand-built "?before=..." string: an ISO
+        # timestamp's "+00:00" UTC offset must be percent-encoded in a
+        # query string (a literal "+" means "space" there) - werkzeug's
+        # query_string= dict does this correctly; a real client/frontend
+        # must do the same (found live writing this exact test: a raw
+        # "+00:00" in the URL silently arrived as " 00:00" server-side).
+        c.get("/api/detections", query_string={"before": "2026-10-15T10:00:00+00:00"}, headers=headers)
+        assert store.seen_before == "2026-10-15T10:00:00+00:00"
+
+        c.get("/api/detections", headers=headers)
+        assert store.seen_before is None
+
+
+def test_default_detection_store_none_without_env_vars(monkeypatch):
+    from backend.app import _default_detection_store
+
+    monkeypatch.delenv("ML_DETECTIONS_READ_OPENSEARCH_HOST", raising=False)
+    monkeypatch.delenv("ML_DETECTIONS_READ_OPENSEARCH_USER", raising=False)
+    monkeypatch.delenv("ML_DETECTIONS_READ_OPENSEARCH_PASSWORD", raising=False)
+    assert _default_detection_store() is None
+
+
+def test_default_detection_store_built_when_env_vars_present(monkeypatch):
+    from backend.app import _default_detection_store
+    from backend.detections import OpenSearchDetectionStore
+
+    monkeypatch.setenv("ML_DETECTIONS_READ_OPENSEARCH_HOST", "airdr-siem.example")
+    monkeypatch.setenv("ML_DETECTIONS_READ_OPENSEARCH_USER", "ml-detections-reader")
+    monkeypatch.setenv("ML_DETECTIONS_READ_OPENSEARCH_PASSWORD", "secret")
+    store = _default_detection_store()
+    assert isinstance(store, OpenSearchDetectionStore)
+    assert store.host == "airdr-siem.example"
 
 
 def test_default_action_store_none_without_env_vars(monkeypatch):
@@ -446,3 +598,179 @@ def test_create_app_wires_explicit_m2_client_and_event_writer_into_the_live_inge
     assert len(m2_client.calls) == 1
     assert len(fake_writer.ml_detections) == 1
     assert fake_writer.ml_detections[0]["m2"]["prediction"] == "ransomware"
+
+
+# ---------------------------------------------------------------------------
+# Dashboard auth (task B0.5; SDD S9.2's RBAC requirement) - the HTTP-level
+# round trip (login, the gating decorator, the scope boundary around
+# service-to-service routes). backend/tests/test_auth.py covers auth.py's
+# own pure logic in isolation; this section is specifically about what a
+# real HTTP request sees.
+# ---------------------------------------------------------------------------
+
+
+def _app_with_one_user(tmp_path, *, role: str = "analyst"):
+    from backend.auth import InMemoryUserStore, User, hash_password
+
+    user_store = InMemoryUserStore()
+    user_store.add(User(username="alice", password_hash=hash_password("correct-password"), role=role))
+    app = create_app(
+        controller=FakeHostController(),
+        user_store=user_store,
+        jwt_secret_key=TEST_JWT_SECRET_KEY,
+        audit_log_path=tmp_path / "audit.jsonl",
+        allow_list_path=tmp_path / "critical_assets.yml",
+        trigger_dedupe_db_path=tmp_path / "trigger_dedupe.sqlite3",
+    )
+    return app
+
+
+def test_login_succeeds_with_correct_credentials_and_returns_a_usable_token(tmp_path):
+    app = _app_with_one_user(tmp_path)
+    with app.test_client() as c:
+        login_resp = c.post("/api/auth/login", json={"username": "alice", "password": "correct-password"})
+        assert login_resp.status_code == 200
+        body = login_resp.get_json()
+        assert body["username"] == "alice"
+        assert body["role"] == "analyst"
+        token = body["token"]
+
+        # The token this endpoint issued must actually work against a real
+        # gated route, not just look plausible.
+        me_resp = c.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
+        assert me_resp.status_code == 200
+        assert me_resp.get_json() == {"username": "alice", "role": "analyst"}
+
+
+def test_login_rejects_wrong_password(tmp_path):
+    app = _app_with_one_user(tmp_path)
+    with app.test_client() as c:
+        resp = c.post("/api/auth/login", json={"username": "alice", "password": "wrong-password"})
+        assert resp.status_code == 401
+        assert "token" not in resp.get_json()
+
+
+def test_login_rejects_unknown_username(tmp_path):
+    app = _app_with_one_user(tmp_path)
+    with app.test_client() as c:
+        resp = c.post("/api/auth/login", json={"username": "nobody", "password": "anything"})
+        assert resp.status_code == 401
+
+
+def test_login_error_message_is_identical_for_wrong_password_and_unknown_username(tmp_path):
+    """Must never disclose which half was wrong (standard practice, avoids
+    username enumeration via a response difference)."""
+    app = _app_with_one_user(tmp_path)
+    with app.test_client() as c:
+        wrong_password = c.post("/api/auth/login", json={"username": "alice", "password": "wrong"}).get_json()
+        unknown_user = c.post("/api/auth/login", json={"username": "nobody", "password": "wrong"}).get_json()
+        assert wrong_password == unknown_user
+
+
+def test_login_rejects_missing_fields(tmp_path):
+    app = _app_with_one_user(tmp_path)
+    with app.test_client() as c:
+        assert c.post("/api/auth/login", json={}).status_code == 401
+        assert c.post("/api/auth/login", json={"username": "alice"}).status_code == 401
+
+
+def test_gated_route_rejects_a_request_with_no_authorization_header(tmp_path):
+    app = _app_with_one_user(tmp_path)
+    with app.test_client() as c:
+        resp = c.get("/api/actions")
+        assert resp.status_code == 401
+
+
+def test_gated_route_rejects_a_malformed_authorization_header(tmp_path):
+    app = _app_with_one_user(tmp_path)
+    with app.test_client() as c:
+        resp = c.get("/api/actions", headers={"Authorization": "NotBearer sometoken"})
+        assert resp.status_code == 401
+
+
+def test_gated_route_rejects_an_invalid_token(tmp_path):
+    app = _app_with_one_user(tmp_path)
+    with app.test_client() as c:
+        resp = c.get("/api/actions", headers={"Authorization": "Bearer not-a-real-token"})
+        assert resp.status_code == 401
+
+
+def test_gated_route_rejects_a_token_signed_with_a_different_secret(tmp_path):
+    from backend.auth import User, issue_token
+
+    app = _app_with_one_user(tmp_path)
+    token = issue_token(User(username="alice", password_hash="x", role="analyst"), "a-totally-different-secret-key-also-32-bytes-long")
+    with app.test_client() as c:
+        resp = c.get("/api/actions", headers={"Authorization": f"Bearer {token}"})
+        assert resp.status_code == 401
+
+
+def test_gated_route_accepts_a_valid_token(tmp_path):
+    app = _app_with_one_user(tmp_path)
+    with app.test_client() as c:
+        token = c.post("/api/auth/login", json={"username": "alice", "password": "correct-password"}).get_json()["token"]
+        resp = c.get("/api/actions", headers={"Authorization": f"Bearer {token}"})
+        assert resp.status_code == 200
+
+
+def test_every_dashboard_facing_route_requires_auth(tmp_path):
+    """Every route backend/app.py's own docstring documents as "auth
+    required" must actually 401 with no token - a single, explicit
+    regression test over the whole gated surface, rather than trusting
+    each route's own docstring comment is accurate."""
+    app = _app_with_one_user(tmp_path)
+    with app.test_client() as c:
+        assert c.get("/api/actions").status_code == 401
+        assert c.get("/api/detections").status_code == 401
+        assert c.post("/api/actions/some-id/approve").status_code == 401
+        assert c.post("/api/actions/some-id/deny").status_code == 401
+        assert c.post("/api/actions/some-id/undo").status_code == 401
+        assert c.get("/api/auth/me").status_code == 401
+
+
+def test_service_to_service_routes_never_require_auth(tmp_path):
+    """The deliberate scope boundary (backend/auth.py's own module
+    docstring): /api/arm/trigger, /api/ingest/raw-alert, and /health must
+    keep working with NO Authorization header at all - gating them would
+    break the live Wazuh active-response pipeline and this project's own
+    deploy-script health check."""
+    app = _app_with_one_user(tmp_path)
+    with app.test_client() as c:
+        trigger_resp = c.post(
+            "/api/arm/trigger",
+            json={"host": "airdr-target", "entity": "app-e9", "risk_tier": "low", "process_id": 9},
+        )
+        assert trigger_resp.status_code == 200
+
+        ingest_resp = c.post("/api/ingest/raw-alert", json={"timestamp": "2026-10-15T09:00:00.000+0000"})
+        assert ingest_resp.status_code in (200, 503)  # 503 = no event writer configured, not a 401
+
+        assert c.get("/health").status_code == 200
+
+
+def test_default_user_store_is_empty_when_no_users_file_configured(monkeypatch, tmp_path):
+    """Points AIRDR_USERS_FILE at a path that doesn't exist - must fall
+    back to an empty InMemoryUserStore (nobody can log in), the safe
+    deny-by-default direction, never a crash."""
+    from backend.app import _default_user_store
+
+    monkeypatch.setenv("AIRDR_USERS_FILE", str(tmp_path / "does_not_exist.yml"))
+    store = _default_user_store()
+    assert store.get("anyone") is None
+
+
+def test_default_jwt_secret_key_uses_env_var_when_set(monkeypatch):
+    from backend.app import _default_jwt_secret_key
+
+    monkeypatch.setenv("JWT_SECRET_KEY", "a-real-persisted-secret")
+    assert _default_jwt_secret_key() == "a-real-persisted-secret"
+
+
+def test_default_jwt_secret_key_generates_a_random_fallback_when_unset(monkeypatch):
+    from backend.app import _default_jwt_secret_key
+
+    monkeypatch.delenv("JWT_SECRET_KEY", raising=False)
+    first = _default_jwt_secret_key()
+    second = _default_jwt_secret_key()
+    assert len(first) >= 32
+    assert first != second  # genuinely random, not a fixed fallback value

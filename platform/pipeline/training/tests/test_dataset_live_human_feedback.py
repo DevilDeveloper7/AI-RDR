@@ -19,6 +19,22 @@ import pytest
 
 from pipeline.training import dataset
 
+# load_all() hard-asserts exact row counts (23,544 / 2,040 / ...) against the
+# full local research corpus in data/features/ - a real, locally-generated
+# directory that is deliberately NOT part of this git repo (see its own
+# untracked status) and is therefore absent on airdr-detect (which only
+# needs the already-trained model, never the training corpus). Calling
+# load_all() at all - the only way to exercise this task's missing-file
+# wiring in its real integration point, rather than re-testing it in
+# isolation - is only possible where that corpus exists (this dev machine).
+# Skipping cleanly here, rather than failing, documents that gap honestly
+# instead of treating a missing research dataset as a code regression.
+pytestmark = pytest.mark.skipif(
+    not dataset.TRAIN_SOURCES["elfen"].exists(),
+    reason="load_all() requires the full local data/features/ research corpus, "
+    "which is not part of this repo and is absent on deploy targets",
+)
+
 
 @pytest.fixture
 def _missing_live_feedback_path(tmp_path, monkeypatch):
