@@ -29,6 +29,8 @@ makes a real HTTP call in this phase - both explicitly deferred to Phase B
 
 from __future__ import annotations
 
+import json
+import statistics
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -642,6 +644,482 @@ class CachedThreatIntelClient(ThreatIntelClient):
 
 
 # ---------------------------------------------------------------------------
+# Network-layer signal seam (task 2.7; planning/task-breakdown.md's own
+# §2.7 section - Phase A only, same disclosed-not-proven status as
+# RealXForceClient above: no live Zeek, no live wiring into run_once() in
+# this phase). Mirrors ThreatIntelClient/ThreatIntelResult's exact shape on
+# purpose (one ABC, one real-but-stub implementation, one fake for tests)
+# rather than inventing a parallel shape - `fuse()` already knows how to
+# treat a `matched: bool` + `indicator: Optional[str]` result as a
+# corroborating signal, so this reuses that same mental model instead of a
+# bespoke one.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class NetworkSignalResult:
+    """One network-layer check's outcome, covering §2.7's three named
+    heuristics at once (beaconing / exfiltration-volume / lateral-movement) -
+    deliberately NOT three separate result types, since `fuse()` only ever
+    needs to know "did anything network-side corroborate this entity",
+    exactly the same granularity `ThreatIntelResult.matched` already gives
+    it for threat-intel.
+
+    matched    - True iff at least one of the three heuristics below fired.
+                 False (not None) is the normal "checked, clean" result,
+                 identical in spirit to `ThreatIntelResult.matched`.
+    indicator  - the suspicious destination (IP/domain) that triggered a
+                 match, for the dashboard note and audit trail. None when
+                 matched is False.
+    source     - free-text provenance ("zeek" for a real check, "fake" for
+                 test fixtures) - never used for control flow.
+    raw        - the per-heuristic breakdown, always populated when matched
+                 (`{"beaconing_detected": bool, "exfil_volume_anomaly":
+                 bool, "lateral_movement_detected": bool}`) so a caller can
+                 see *which* heuristic(s) fired, even though `fuse()` itself
+                 only reads `matched`/`indicator` - same "detail lives in
+                 raw, control flow doesn't" convention as
+                 `ThreatIntelResult.raw`.
+    """
+
+    matched: bool
+    indicator: Optional[str] = None
+    source: str = "unknown"
+    raw: Optional[Dict[str, Any]] = None
+
+
+class NetworkSignalSource(ABC):
+    """Abstract network-layer check, mirroring `ThreatIntelClient` exactly:
+    one ABC, one real stub (`ZeekNetworkSignalSource`, parameterized but
+    never exercised live here), one fake for tests
+    (`backend.tests.fakes.FakeNetworkSignalSource`)."""
+
+    @abstractmethod
+    def check(self, host_id: str) -> NetworkSignalResult:
+        """Check `host_id` for the three §2.7 heuristics. Must return a
+        `NetworkSignalResult`, never raise for an ordinary "nothing
+        suspicious" result (only for a genuine transport/backend failure -
+        same never-raise discipline every other real client in this
+        codebase already follows)."""
+
+
+#: Real `host_id` -> IP mapping. This project's second, disclosed, explicit
+#: hardcoded-host-list pattern (the first being `ansible-devops-staff`'s own
+#: inventory) - airdr-target is the project's only monitored target today
+#: (user-confirmed, task-breakdown.md S2.7's "flat-LAN question resolved"
+#: note, 2026-10-20); extend this dict, not the class's own logic, once a
+#: second target host exists.
+DEFAULT_HOST_IP_MAP: Dict[str, str] = {"airdr-target": "10.20.0.64"}
+
+#: airdr-target's only legitimate network peers today - its own monitoring
+#: infrastructure. Anything else it talks to is suspicious by definition in
+#: this environment (no generic internal/external LAN heuristic needed with
+#: a single target - same S2.7 note as above).
+DEFAULT_KNOWN_GOOD_PEER_IPS: frozenset = frozenset({
+    "10.20.0.62",  # airdr-siem - Wazuh agent reporting
+    "10.20.0.63",  # airdr-detect - arm-executor SSH control channel
+})
+
+#: Need at least this many connections to the SAME external destination
+#: before jitter is even a meaningful statistic (3 intervals from 4 points) -
+#: fewer than this is "not enough data," not "clean."
+_BEACONING_MIN_CONNECTIONS = 4
+
+_EXFIL_RECENT_WINDOW_SECONDS = 300.0  # last 5 minutes
+_EXFIL_BASELINE_WINDOW_SECONDS = 3600.0  # the 1 hour preceding the recent window
+
+
+def _iter_conn_log_lines(zeek_log_dir: str):
+    """Yields parsed JSON dicts from conn.log, skipping any line that isn't
+    valid JSON (a partially-written line at the exact moment Zeek is
+    rotating/writing is a real, expected occurrence, not a fatal error) and
+    the whole file when it doesn't exist yet (fresh install, Zeek not
+    started, or Phase B's own install never having run) - never raises,
+    same never-raise discipline every other real client in this codebase
+    follows."""
+    path = f"{zeek_log_dir}/conn.log"
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    yield json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+    except OSError:
+        return
+
+
+# ---------------------------------------------------------------------------
+# Shared heuristic logic (task 2.7 Phase C) - module-level, not bound to
+# either ZeekNetworkSignalSource (local file) or OpenSearchNetworkSignalSource
+# (real live default - see that class's own docstring for why the local-file
+# version can't be the live default: IRDP runs on airdr-detect, Zeek runs on
+# airdr-target, different hosts, no local file access). Both classes fetch
+# `conns` (a list of dicts shaped like one raw conn.log JSON line -
+# `id.orig_h`/`id.resp_h`/`ts`/`orig_bytes`/`orig_ip_bytes`) from their own
+# different source and hand it to the SAME two functions below - the
+# detection logic itself must not care where the rows came from.
+# ---------------------------------------------------------------------------
+
+
+def _detect_beaconing(
+    conns: List[Dict[str, Any]],
+    host_ip: str,
+    known_good_peer_ips: "frozenset[str]",
+    jitter_threshold: float,
+) -> Optional[str]:
+    by_dest: Dict[str, List[float]] = {}
+    for c in conns:
+        if c.get("id.orig_h") != host_ip:
+            continue
+        dest = c.get("id.resp_h")
+        ts = c.get("ts")
+        if dest is None or ts is None or dest in known_good_peer_ips or dest == host_ip:
+            continue
+        by_dest.setdefault(dest, []).append(float(ts))
+
+    for dest, timestamps in by_dest.items():
+        if len(timestamps) < _BEACONING_MIN_CONNECTIONS:
+            continue
+        timestamps.sort()
+        deltas = [b - a for a, b in zip(timestamps, timestamps[1:])]
+        mean_delta = statistics.fmean(deltas)
+        if mean_delta <= 0:
+            continue
+        jitter = statistics.pstdev(deltas) / mean_delta
+        if jitter <= jitter_threshold:
+            return dest
+    return None
+
+
+def _detect_exfil_volume(
+    conns: List[Dict[str, Any]],
+    host_ip: str,
+    now: float,
+    baseline_multiplier: float,
+) -> bool:
+    recent_bytes = 0.0
+    baseline_bytes = 0.0
+    for c in conns:
+        if c.get("id.orig_h") != host_ip:
+            continue
+        ts = c.get("ts")
+        if ts is None:
+            continue
+        ts = float(ts)
+        # orig_bytes (app-layer payload) is preferred when Zeek could
+        # actually reconstruct it; orig_ip_bytes (raw on-wire bytes,
+        # always populated) is the fallback - matches conn.log's own
+        # documented field semantics, never guessed.
+        sent = c.get("orig_bytes")
+        if sent is None:
+            sent = c.get("orig_ip_bytes", 0)
+        age = now - ts
+        if 0 <= age <= _EXFIL_RECENT_WINDOW_SECONDS:
+            recent_bytes += float(sent)
+        elif _EXFIL_RECENT_WINDOW_SECONDS < age <= (
+            _EXFIL_RECENT_WINDOW_SECONDS + _EXFIL_BASELINE_WINDOW_SECONDS
+        ):
+            baseline_bytes += float(sent)
+
+    if baseline_bytes <= 0:
+        # No real baseline yet (fresh install, or a genuinely quiet host) -
+        # "anomalous against a baseline that doesn't exist" is not a
+        # meaningful claim, so this deliberately does NOT flag, even if
+        # recent_bytes is nonzero. Matches ThreatIntelResult's own "no data
+        # is not a match" convention.
+        return False
+
+    baseline_rate = baseline_bytes / _EXFIL_BASELINE_WINDOW_SECONDS
+    recent_rate = recent_bytes / _EXFIL_RECENT_WINDOW_SECONDS
+    return recent_rate > baseline_rate * baseline_multiplier
+
+
+def _network_signal_result_from_conns(
+    conns: List[Dict[str, Any]],
+    host_ip: str,
+    *,
+    now: float,
+    known_good_peer_ips: "frozenset[str]",
+    beaconing_jitter_threshold: float,
+    exfil_volume_baseline_multiplier: float,
+    source: str,
+) -> NetworkSignalResult:
+    """Runs both implemented heuristics and assembles the one
+    `NetworkSignalResult` both real `NetworkSignalSource` implementations
+    return - the shared "glue" so neither class duplicates this assembly
+    logic, only how `conns` gets fetched."""
+    beaconing_dest = _detect_beaconing(conns, host_ip, known_good_peer_ips, beaconing_jitter_threshold)
+    exfil_anomaly = _detect_exfil_volume(conns, host_ip, now, exfil_volume_baseline_multiplier)
+    matched = beaconing_dest is not None or exfil_anomaly
+
+    return NetworkSignalResult(
+        matched=matched,
+        indicator=beaconing_dest if beaconing_dest is not None else None,
+        source=source,
+        raw=(
+            {
+                "beaconing_detected": beaconing_dest is not None,
+                "exfil_volume_anomaly": exfil_anomaly,
+                "lateral_movement_detected": False,  # deliberately not implemented, see class docstrings
+            }
+            if matched
+            else None
+        ),
+    )
+
+
+class ZeekNetworkSignalSource(NetworkSignalSource):
+    """Real implementation, reading Zeek's JSON-formatted `conn.log` directly
+    off the local filesystem. **Not this project's live default** (task 2.7
+    Phase C, 2026-10-20) - IRDP's `run_once()` runs on `airdr-detect`, while
+    Zeek itself runs on `airdr-target`, a different host; a local file read
+    here can never see the real log. `OpenSearchNetworkSignalSource` below
+    is the real live default, reading the SAME shape of data shipped into a
+    new `ai-rdr-network-events-*` index instead. This class is kept (not
+    deleted) because it's still correct for a same-host deployment (a future
+    environment where IRDP and Zeek co-locate) and its tests exercise the
+    shared heuristic functions without needing an OpenSearch mock.
+
+    Evaluates two of §2.7's three heuristics for real:
+
+      - **C2 beaconing**: >= `_BEACONING_MIN_CONNECTIONS` connections from
+        this host to the SAME external (not in `known_good_peer_ips`)
+        destination, with low jitter (coefficient of variation of the
+        inter-connection time deltas) <= `beaconing_jitter_threshold`.
+      - **Exfiltration volume**: outbound bytes/second from this host over
+        the last `_EXFIL_RECENT_WINDOW_SECONDS` exceeding the preceding
+        `_EXFIL_BASELINE_WINDOW_SECONDS` baseline rate by more than
+        `exfil_volume_baseline_multiplier`x.
+
+    **Lateral movement is deliberately NOT implemented** - it inherently
+    requires movement BETWEEN target hosts, which cannot happen or be
+    tested with only one real target (task-breakdown.md S2.7's own
+    "lateral-movement heuristic deferred" note, 2026-10-20). Add it once a
+    second target host exists - guessing at it now with no second host to
+    ever validate against would be exactly the "guess once and leave it"
+    S2.7's own text explicitly warned against.
+
+    Never raises for an ordinary "nothing suspicious" or "no data yet"
+    result - `_iter_conn_log_lines()` already degrades a missing/unreadable
+    log file to an empty iterator, and both heuristics below treat "not
+    enough data" as "clean, not a match," not an error.
+    """
+
+    def __init__(
+        self,
+        zeek_log_dir: str = "/opt/zeek/logs/current",
+        beaconing_jitter_threshold: float = 0.1,
+        exfil_volume_baseline_multiplier: float = 5.0,
+        lateral_movement_host_count_threshold: int = 3,
+        host_ip_map: Optional[Dict[str, str]] = None,
+        known_good_peer_ips: Optional["frozenset[str]"] = None,
+        now: Optional[float] = None,
+    ) -> None:
+        self.zeek_log_dir = zeek_log_dir
+        self.beaconing_jitter_threshold = beaconing_jitter_threshold
+        self.exfil_volume_baseline_multiplier = exfil_volume_baseline_multiplier
+        # Not read by check() yet - kept as a real, disclosed constructor
+        # parameter (not silently dropped) so a caller who later adds
+        # lateral-movement logic doesn't need to touch this class's own
+        # __init__ signature or any already-wired caller.
+        self.lateral_movement_host_count_threshold = lateral_movement_host_count_threshold
+        self.host_ip_map = dict(host_ip_map) if host_ip_map is not None else dict(DEFAULT_HOST_IP_MAP)
+        self.known_good_peer_ips = (
+            frozenset(known_good_peer_ips) if known_good_peer_ips is not None else DEFAULT_KNOWN_GOOD_PEER_IPS
+        )
+        self._now = now  # test seam only; None means "use real time.time()"
+
+    def _current_time(self) -> float:
+        return self._now if self._now is not None else time.time()
+
+    def check(self, host_id: str) -> NetworkSignalResult:
+        host_ip = self.host_ip_map.get(host_id)
+        if host_ip is None:
+            # No real IP mapping for this host_id - nothing to check against,
+            # not an error (matches every other real client's "no data yet"
+            # convention in this codebase).
+            return NetworkSignalResult(
+                matched=False, source="zeek", raw={"error": f"no host_ip_map entry for {host_id!r}"}
+            )
+
+        conns = list(_iter_conn_log_lines(self.zeek_log_dir))
+        return _network_signal_result_from_conns(
+            conns,
+            host_ip,
+            now=self._current_time(),
+            known_good_peer_ips=self.known_good_peer_ips,
+            beaconing_jitter_threshold=self.beaconing_jitter_threshold,
+            exfil_volume_baseline_multiplier=self.exfil_volume_baseline_multiplier,
+            source="zeek",
+        )
+
+
+class NullNetworkSignalSource(NetworkSignalSource):
+    """Real, no-op `NetworkSignalSource` implementation - mirrors
+    `NullThreatIntelClient` exactly. Always returns an unmatched result
+    regardless of `host_id`, so every real fused result produced through
+    this source is identical to today's (pre-task-2.7) behavior - this is
+    the live default for as long as Phase B (real Zeek) doesn't exist.
+    Swapping in `ZeekNetworkSignalSource` later needs zero `fuse()`/pipeline
+    changes, same constructor-is-always-safe, same `check()` contract."""
+
+    def check(self, host_id: str) -> NetworkSignalResult:
+        return NetworkSignalResult(matched=False, source="none configured")
+
+
+class OpenSearchNetworkSignalSource(NetworkSignalSource):
+    """Real, LIVE-DEFAULT implementation (task 2.7 Phase C, 2026-10-20) -
+    queries a dedicated `ai-rdr-network-events-*` OpenSearch index instead
+    of reading `conn.log` off a local filesystem. Exists because IRDP's
+    `run_once()` runs on `airdr-detect` while Zeek runs on `airdr-target` -
+    `ZeekNetworkSignalSource`'s local-file read can never see the real log
+    across that host boundary. A small shipper on `airdr-target`
+    (`ansible-devops-staff`'s `setup_airdr_zeek_network_monitoring.yml`)
+    tails the real `conn.log` and bulk-writes rows into this index, tagged
+    with `host_id` and the connection fields renamed to underscore form
+    (`id_orig_h`/`id_resp_h`, not `id.orig_h`/`id.resp_h`) - dotted top-level
+    JSON keys are ambiguous in OpenSearch's default dynamic mapping (could
+    be read back as a literal dotted field name or as implicit nesting
+    depending on settings), so the shipper avoids the ambiguity entirely
+    rather than relying on either interpretation. `_query_conns()` below
+    translates each hit's underscore fields back into the SAME dotted
+    in-memory shape `_detect_beaconing()`/`_detect_exfil_volume()` already
+    expect (matching `ZeekNetworkSignalSource`'s own shape exactly) - the
+    shared heuristic functions themselves never needed to change for this.
+
+    This is this project's **second** OpenSearch-backed real class to query
+    (not just write) its own index - `OpenSearchThreatIntelCache.get()` is
+    the first and only sibling; this class's `_query_conns()` mirrors its
+    exact never-raise discipline (lazy `import requests`, a `Session` with
+    basic auth, `Timeout`/`RequestException` both degrade to "no rows," no
+    `raise_for_status()`, any non-2xx or unparseable body also degrades to
+    "no rows" rather than raising) - a transient OpenSearch outage must
+    degrade this signal to "clean," never crash the whole poll cycle, same
+    standing discipline every real client in this codebase already follows.
+    """
+
+    def __init__(
+        self,
+        host: str,
+        username: str,
+        password: str,
+        port: int = 9200,
+        index: str = "ai-rdr-network-events-*",
+        verify_ssl: bool = False,
+        timeout: float = 10.0,
+        beaconing_jitter_threshold: float = 0.1,
+        exfil_volume_baseline_multiplier: float = 5.0,
+        lateral_movement_host_count_threshold: int = 3,
+        host_ip_map: Optional[Dict[str, str]] = None,
+        known_good_peer_ips: Optional["frozenset[str]"] = None,
+        now: Optional[float] = None,
+    ) -> None:
+        self.host = host
+        self.username = username
+        self.password = password
+        self.port = port
+        self.index = index
+        self.verify_ssl = verify_ssl
+        self.timeout = timeout
+        self.beaconing_jitter_threshold = beaconing_jitter_threshold
+        self.exfil_volume_baseline_multiplier = exfil_volume_baseline_multiplier
+        self.lateral_movement_host_count_threshold = lateral_movement_host_count_threshold
+        self.host_ip_map = dict(host_ip_map) if host_ip_map is not None else dict(DEFAULT_HOST_IP_MAP)
+        self.known_good_peer_ips = (
+            frozenset(known_good_peer_ips) if known_good_peer_ips is not None else DEFAULT_KNOWN_GOOD_PEER_IPS
+        )
+        self._now = now  # test seam only; None means "use real time.time()"
+
+        import requests  # lazy import - see OpenSearchThreatIntelCache's own convention
+
+        self._session = requests.Session()
+        self._session.auth = (username, password)
+        self._session.verify = verify_ssl
+
+    def _current_time(self) -> float:
+        return self._now if self._now is not None else time.time()
+
+    def _url(self, path: str) -> str:
+        return f"https://{self.host}:{self.port}/{path}"
+
+    def _query_conns(self, host_id: str, start: float, end: float) -> List[Dict[str, Any]]:
+        import requests  # lazy import - see OpenSearchThreatIntelCache's own convention
+
+        query = {
+            "size": 10000,
+            "query": {
+                "bool": {
+                    "filter": [
+                        {"term": {"host_id": host_id}},
+                        {"range": {"ts": {"gte": start, "lte": end}}},
+                    ]
+                }
+            },
+        }
+        try:
+            resp = self._session.post(self._url(f"{self.index}/_search"), json=query, timeout=self.timeout)
+        except requests.exceptions.Timeout:
+            return []  # degraded mode - treat exactly like "no rows"
+        except requests.exceptions.RequestException:
+            return []
+
+        if resp.status_code >= 400:
+            # Non-2xx (403, 500, including "no matching index yet" on a
+            # brand-new deployment) - a backend failure, not a crash. No
+            # raise_for_status() here, same fix OpenSearchActionStore's own
+            # incident already applied project-wide.
+            return []
+
+        try:
+            hits = resp.json()["hits"]["hits"]
+        except (ValueError, KeyError, TypeError):
+            return []
+
+        conns = []
+        for hit in hits:
+            doc = hit.get("_source", {})
+            # Translate the shipper's underscore field names back into the
+            # dotted shape the shared heuristic functions expect - see this
+            # class's own docstring for why the shipper uses underscores on
+            # the wire in the first place.
+            conns.append(
+                {
+                    "ts": doc.get("ts"),
+                    "id.orig_h": doc.get("id_orig_h"),
+                    "id.resp_h": doc.get("id_resp_h"),
+                    "orig_bytes": doc.get("orig_bytes"),
+                    "orig_ip_bytes": doc.get("orig_ip_bytes"),
+                }
+            )
+        return conns
+
+    def check(self, host_id: str) -> NetworkSignalResult:
+        host_ip = self.host_ip_map.get(host_id)
+        if host_ip is None:
+            return NetworkSignalResult(
+                matched=False, source="zeek-opensearch", raw={"error": f"no host_ip_map entry for {host_id!r}"}
+            )
+
+        now = self._current_time()
+        window_start = now - (_EXFIL_RECENT_WINDOW_SECONDS + _EXFIL_BASELINE_WINDOW_SECONDS)
+        conns = self._query_conns(host_id, window_start, now)
+
+        return _network_signal_result_from_conns(
+            conns,
+            host_ip,
+            now=now,
+            known_good_peer_ips=self.known_good_peer_ips,
+            beaconing_jitter_threshold=self.beaconing_jitter_threshold,
+            exfil_volume_baseline_multiplier=self.exfil_volume_baseline_multiplier,
+            source="zeek-opensearch",
+        )
+
+
+# ---------------------------------------------------------------------------
 # The fusion rule itself
 # ---------------------------------------------------------------------------
 
@@ -650,6 +1128,7 @@ def fuse(
     ml_detection: Dict[str, Any],
     threat_intel_result: Optional[ThreatIntelResult],
     honey_file_triggered: bool = False,
+    network_signal_result: Optional[NetworkSignalResult] = None,
 ) -> Dict[str, Any]:
     """The core corroboration-table fusion rule (planning/risk-fusion-spec.md
     - designed here, not extracted from the SDD, which gives no formula for
@@ -679,6 +1158,36 @@ def fuse(
         anomaly_score >= threshold            , no match  -> medium
         any / no ML signal                    , match     -> high
         anomaly_score >= threshold            , match     -> critical
+
+    `network_signal_result` (task 2.7, optional, default None) extends this
+    table with one more real corroboration rule, designed here and disclosed
+    as a judgment call exactly like the 4-row table above - §2.7's own text
+    only states the *principle* ("a bare beaconing heuristic alone should
+    not auto-escalate"; "corroborated with threat-intel... could reasonably
+    escalate tier"), not an exact rule:
+
+        - Network signal is NEVER evaluated in isolation. If it is the ONLY
+          active signal (ml_detection below threshold/absent AND no
+          threat-intel match), the base tier stays exactly what the 4-row
+          table already gives it (`low`) - this is what "a bare beaconing
+          heuristic alone should not auto-escalate" means operationally,
+          not just a slogan.
+        - If the network signal matches AND at least one of ML/threat-intel
+          also already pushed the base tier to `medium` or `high`, that is
+          two independent signals agreeing - escalate exactly one step up
+          the same lattice (`medium` -> `high`, `high` -> `critical`),
+          capped at `critical` (a `critical` base tier - ML+threat-intel
+          already agreeing - has nowhere higher to escalate to).
+        - This keeps the existing "no single weak signal alone reaches the
+          top tier" invariant intact for a THIRD signal too, rather than
+          grafting network on as a special case that could bypass it.
+
+    When `network_signal_result` is None (the default - no caller has run a
+    network check yet, or task 2.7 Phase B isn't wired in), the tier
+    decision and every output field are **byte-for-byte identical** to this
+    function's pre-task-2.7 behavior - this is a strict backward-compatible
+    extension, not a redesign; every existing caller/test keeps working
+    unchanged.
 
     Returns one dict carrying BOTH output shapes the spec describes, under
     unambiguous, distinctly-named keys so a caller can't confuse them:
@@ -720,13 +1229,39 @@ def fuse(
     else:
         risk_tier = "low"
 
+    # Task 2.7's one-step escalation rule - see fuse()'s own docstring for
+    # the full reasoning. network_matched is computed either way (used for
+    # arm_signals/dashboard_signals below regardless of whether it ends up
+    # escalating anything), but the escalation itself only ever applies on
+    # top of an ALREADY-corroborated (medium/high) base tier - never on
+    # `low`, which is exactly the "never evaluated in isolation" guarantee.
+    network_matched = bool(network_signal_result and network_signal_result.matched)
+    network_indicator = (
+        network_signal_result.indicator if (network_signal_result and network_matched) else None
+    )
+    if network_matched and risk_tier == "medium":
+        risk_tier = "high"
+    elif network_matched and risk_tier == "high":
+        risk_tier = "critical"
+    # risk_tier == "low" or "critical": no change (floor and ceiling of the
+    # lattice respectively) - see docstring.
+
     arm_signals: List[str] = []
     if ml_above_threshold:
         arm_signals.append("ml_anomaly")
     if matched:
         arm_signals.append("threat_intel")
+    if network_matched:
+        arm_signals.append("network_signal")
 
     entity = f"{host_id}:{process_id}" if (host_id and process_id is not None) else host_id
+
+    # The flat ARM-payload `indicator` field stays threat-intel-only,
+    # deliberately NOT overloaded with the network indicator too - a single
+    # field conflating two different IOC kinds (threat-intel hash/IP vs. a
+    # network C2 destination) would be a real ambiguity for ARM's own
+    # payload consumers. The network indicator is surfaced separately,
+    # only in dashboard_signals/raw below, never in this flat field.
 
     # --- dashboard signals (display-only Honey-File slot included here) ---
     dashboard_signals = [
@@ -755,6 +1290,23 @@ def fuse(
             "note": (f"known-bad match on {indicator}" if matched else "no threat-intel match"),
         },
     ]
+    # Task 2.7 - a 4th "Network" slot is appended ONLY when a caller
+    # actually passed a network_signal_result (not None) - when it's the
+    # default None (no caller wired this in yet), dashboard_signals stays
+    # EXACTLY 3 entries, byte-for-byte the same as before task 2.7, per
+    # fuse()'s own backward-compatibility guarantee documented above.
+    if network_signal_result is not None:
+        dashboard_signals.append(
+            {
+                "label": "Network",
+                "v": 1.0 if network_matched else 0.0,
+                "note": (
+                    f"network-layer match on {network_indicator}"
+                    if network_matched
+                    else "no network-layer anomaly observed"
+                ),
+            }
+        )
 
     # --- fusion_line: templated, no LLM call ---
     ml_phrase = (
@@ -764,6 +1316,17 @@ def fuse(
         f"corroborated by a known-bad X-Force match on {indicator}" if matched else "no threat-intel match"
     )
     fusion_line = f"{ml_phrase}; {ti_phrase} -> risk_tier: {risk_tier}."
+    # Same backward-compatibility rule as dashboard_signals above - the
+    # network clause is only appended to fusion_line when a caller actually
+    # passed a network_signal_result; the default-None case produces the
+    # exact same string as before task 2.7.
+    if network_signal_result is not None:
+        network_phrase = (
+            f"network-layer match on {network_indicator}"
+            if network_matched
+            else "no network-layer anomaly observed"
+        )
+        fusion_line = f"{ml_phrase}; {ti_phrase}; {network_phrase} -> risk_tier: {risk_tier}."
 
     return {
         # ARM trigger-payload fields

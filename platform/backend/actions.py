@@ -134,16 +134,17 @@ def notify_and_open_case(
     message: str,
     priority: str = "normal",
     entity: Optional[str] = None,
+    context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Not a HostController action (see module docstring) - calls
     `aicm.open_or_update_case()` for real (task 4.6) instead of the old
     stub. `reversible=None` represents Table 6.4.1b's "n/a" reversibility
     (notifying can't be un-notified).
 
-    **Two disclosed gaps, both a consequence of backend/playbooks.py's step
-    definitions being out of scope for task 4.6 to edit** (every call site
-    - `_pb01_steps()`..`_pb04_steps()` - passes only `host`/`message`/
-    `priority`, same as before this task):
+    **One remaining disclosed gap, a consequence of backend/playbooks.py's
+    step definitions being out of scope for task 4.6 to edit** (every call
+    site - `_pb01_steps()`..`_pb04_steps()` - passes only `host`/`message`/
+    `priority`, same as before that task):
       - `playbook_id`: every playbook's message literally starts with its
         own id ("PB-01 Ransomware Containment triggered", etc. - confirmed
         against all 4 call sites in playbooks.py), so it's recovered here
@@ -154,7 +155,18 @@ def notify_and_open_case(
         defaults to `host` when not explicitly passed, which is what every
         current real call site gets; a future caller with the richer entity
         string on hand can pass it explicitly once playbooks.py threads it
-        through (a separate, later wiring task).
+        through (a separate, later wiring task, not this one).
+
+    `context` (task 4.7, Phase B): now threaded through from
+    `playbooks.py`'s real call sites - `threat_intel_indicator` (PB-01/
+    PB-03, from `fuse()`'s own `indicator` field) and `honeyfile_path`
+    (PB-04, from the real Wazuh active-response payload's `file_path` -
+    `setup_airdr_arm_active_response.yml`'s own `if file_path:
+    payload["file_path"] = file_path`). Passed straight through to
+    `open_or_update_case()`, which already implements the campaign-linking
+    mechanism against these exact field names (`backend/aicm.py`'s
+    `CAMPAIGN_LINK_FIELDS`) - this call site was the one disclosed gap
+    that kept that mechanism from ever firing on real data.
     """
     playbook_id_match = _PLAYBOOK_ID_PREFIX.match(message)
     playbook_id = playbook_id_match.group(1) if playbook_id_match else None
@@ -164,6 +176,7 @@ def notify_and_open_case(
         host=host,
         trigger={"priority": priority, "message": message},
         playbook_id=playbook_id,
+        context=context,
     )
 
     return {

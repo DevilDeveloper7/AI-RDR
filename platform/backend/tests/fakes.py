@@ -37,7 +37,13 @@ from backend.host_controller import HostController
 from backend.irdp.event_source import RawEvent, WazuhEventSource
 from backend.irdp.writer import EventWriter
 from backend.m2_client import M2Client, M2Result
-from backend.risk_fusion import ThreatIntelClient, ThreatIntelResult, TriggerSender
+from backend.risk_fusion import (
+    NetworkSignalResult,
+    NetworkSignalSource,
+    ThreatIntelClient,
+    ThreatIntelResult,
+    TriggerSender,
+)
 
 
 class FakeHostController(HostController):
@@ -189,6 +195,22 @@ class FakeTriggerSender(TriggerSender):
     def send(self, fused: Dict[str, Any]) -> Dict[str, Any]:
         self.sent.append(fused)
         return {"status": "fake_sent", "risk_tier": fused["risk_tier"]}
+
+
+class FakeNetworkSignalSource(NetworkSignalSource):
+    """In-memory NetworkSignalSource for Risk Fusion tests (task 2.7) -
+    mirrors FakeThreatIntelClient exactly: returns whatever
+    `NetworkSignalResult` it was seeded with (default: `matched=False`) on
+    every call, and records each `host_id` it was asked to check so tests
+    can assert on what a caller actually submitted."""
+
+    def __init__(self, result: Optional[NetworkSignalResult] = None) -> None:
+        self.result = result if result is not None else NetworkSignalResult(matched=False, source="fake")
+        self.calls: List[str] = []
+
+    def check(self, host_id: str) -> NetworkSignalResult:
+        self.calls.append(host_id)
+        return self.result
 
 
 class FakeM2Client(M2Client):

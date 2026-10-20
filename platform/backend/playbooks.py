@@ -80,11 +80,20 @@ def _pb01_steps(trigger: Dict[str, Any]) -> List[PlaybookStep]:
             PlaybookStep("block_ip_hash", lambda c, h=host, v=source: actions.block_ip_hash(c, h, v))
         )
 
+    # task 4.7 Phase B: thread fuse()'s own `indicator` field (set only when
+    # a real threat-intel match fired - PB-01 is the ML+threat-intel
+    # "critical" tier) into AICM's campaign-linking context. `source` above
+    # may also fall back to source_ip/source_hash for the block_ip_hash step
+    # - campaign linking deliberately uses `indicator` specifically (the
+    # verified threat-intel IOC), not that broader fallback.
+    indicator = trigger.get("indicator")
+    context = {"threat_intel_indicator": indicator} if indicator else None
+
     steps.append(
         PlaybookStep(
             "notify_and_open_case",
-            lambda c, h=host: actions.notify_and_open_case(
-                c, h, "PB-01 Ransomware Containment triggered", priority="critical"
+            lambda c, h=host, ctx=context: actions.notify_and_open_case(
+                c, h, "PB-01 Ransomware Containment triggered", priority="critical", context=ctx
             ),
         )
     )
@@ -113,6 +122,11 @@ def _pb02_steps(trigger: Dict[str, Any]) -> List[PlaybookStep]:
     """
     host = trigger["host"]
     pid = trigger.get("process_id")
+    # task 4.7 Phase B: PB-02 fires on fuse()'s medium tier (ML-above-
+    # threshold, no threat-intel match, by the corroboration table's own
+    # definition) - `indicator` is only ever set when a match fired, so
+    # there is genuinely no campaign-linking field available here. No
+    # `context=` passed - considered, not missed.
     return [
         PlaybookStep("snapshot_target", lambda c, h=host: actions.snapshot_target(c, h)),
         PlaybookStep(
@@ -148,12 +162,17 @@ def _pb03_steps(trigger: Dict[str, Any]) -> List[PlaybookStep]:
             PlaybookStep("quarantine_file", lambda c, h=host, p=file_path: actions.quarantine_file(c, h, p))
         )
 
+    # task 4.7 Phase B: PB-03's own `indicator` (same value already used for
+    # block_ip_hash above - this IS the real threat-intel match for this
+    # playbook) threaded into AICM's campaign-linking context.
+    context = {"threat_intel_indicator": indicator} if indicator else None
+
     steps.append(PlaybookStep("isolate_host", lambda c, h=host: actions.isolate_host(c, h)))
     steps.append(
         PlaybookStep(
             "notify_and_open_case",
-            lambda c, h=host: actions.notify_and_open_case(
-                c, h, "PB-03 Known-Bad Indicator triggered", priority="high"
+            lambda c, h=host, ctx=context: actions.notify_and_open_case(
+                c, h, "PB-03 Known-Bad Indicator triggered", priority="high", context=ctx
             ),
         )
     )
@@ -165,12 +184,20 @@ def _pb04_steps(trigger: Dict[str, Any]) -> List[PlaybookStep]:
     highest confidence). SDD sequence: "immediate isolation -> open
     high-priority case" - just those two steps, no ordering concerns."""
     host = trigger["host"]
+    # task 4.7 Phase B: the real Wazuh active-response payload
+    # (`setup_airdr_arm_active_response.yml`) sets `file_path` when the
+    # triggering alert carried one - threaded into AICM's campaign-linking
+    # context as `honeyfile_path` (this codebase's real field name; see
+    # backend/aicm.py's CAMPAIGN_LINK_FIELDS docstring for why it isn't
+    # called `decoy_id`).
+    file_path = trigger.get("file_path")
+    context = {"honeyfile_path": file_path} if file_path else None
     return [
         PlaybookStep("isolate_host", lambda c, h=host: actions.isolate_host(c, h)),
         PlaybookStep(
             "notify_and_open_case",
-            lambda c, h=host: actions.notify_and_open_case(
-                c, h, "PB-04 Honey-File Trigger - high-priority case opened", priority="critical"
+            lambda c, h=host, ctx=context: actions.notify_and_open_case(
+                c, h, "PB-04 Honey-File Trigger - high-priority case opened", priority="critical", context=ctx
             ),
         ),
     ]

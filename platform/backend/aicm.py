@@ -181,6 +181,12 @@ class Case:
     context: Dict[str, Any] = field(default_factory=dict)
     recommendation_history: List[Dict[str, Any]] = field(default_factory=list)
 
+    # --- task 4.7 (planning/task-breakdown.md S4.7) - cross-host "campaign"
+    # correlation, a grouping layer ABOVE case_id. None means "not (yet)
+    # linked to any campaign" - a single isolated case is never itself a
+    # campaign (see _link_campaign()'s own docstring).
+    campaign_id: Optional[str] = None
+
 
 def _now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -496,6 +502,102 @@ def _find_correlatable_case(
     return max(matches, key=lambda c: c.updated_at)
 
 
+# ---------------------------------------------------------------------------
+# Campaign correlation - task 4.7 (planning/task-breakdown.md S4.7), a
+# grouping layer ABOVE the (entity, host, time-window) correlation above.
+# Links SEPARATE cases - different entities, different hosts, no shared
+# time window - that share a real indicator, so a genuine multi-incident
+# campaign reads as a pattern instead of as unrelated noise.
+# ---------------------------------------------------------------------------
+
+# Disclosed judgment call (S4.7's own "what counts as linked is a genuine
+# judgment call, not an obvious rule"): checked in this exact priority
+# order, FIRST match wins - not a weighted blend of both. Same "a tier-
+# lattice, not a weighted average" philosophy backend/risk_fusion.py's own
+# fuse() already disclosed for the same reason: an external, verified-bad
+# threat-intel indicator is a materially stronger linking signal than a
+# local file path, so once the stronger signal matches, a weaker
+# coincidental match on the other field shouldn't change or dilute the
+# result.
+#   - "threat_intel_indicator": the real IOC value fuse()'s own `indicator`
+#     field carries (backend/risk_fusion.py) when a threat-intel match
+#     fired - an external, verified-bad value, the strongest possible
+#     linking signal between two otherwise-unrelated incidents.
+#   - "honeyfile_path": the touched file's path. **Disclosed substitution,
+#     not the literal field S4.7's own design-sketch text names**: this
+#     codebase has no `decoy_id` concept anywhere - the real honeyfile
+#     registry (`/tmp/honeyfile_registry.json`) is an unregistered flat
+#     path list never read by Flask at all (planning/
+#     dashboard-implementation-task-breakdown.md's own "Open Decision #4").
+#     The honeyfile event's real `file_path` is the practical equivalent
+#     available today - two incidents touching the exact same decoy file
+#     are exactly as linkable as two incidents sharing a registered
+#     decoy_id would be, just under this project's real current field name.
+#   - §2.7's network-layer C2 destination is NOT yet a real field anywhere
+#     in this codebase (that task's own Phase A is a parallel, separate,
+#     not-yet-merged effort) - intentionally omitted here rather than
+#     guessed at; add a third priority key once that lands for real.
+CAMPAIGN_LINK_FIELDS: Tuple[str, ...] = ("threat_intel_indicator", "honeyfile_path")
+
+# **Real, disclosed plumbing gap, same category as actions.py's own already-
+# disclosed "entity defaults to host" gap**: the one real, live call site
+# today (`backend/actions.py`'s `notify_and_open_case()`) only ever passes
+# `trigger={"priority": ..., "message": ...}` and no `context=` at all - so
+# neither `CAMPAIGN_LINK_FIELDS` key is actually populated by any live
+# caller yet. This function and its tests are real and exercise the full
+# mechanism against fakes; threading the real indicator/file_path values
+# from `backend/arm.py`/`backend/playbooks.py` into `context=` is a
+# separate, later wiring task - out of scope here, same as that disclosed
+# `entity` gap was for task 4.6.
+
+
+def _find_campaign_link(
+    store: CaseStore, context: Dict[str, Any], exclude_case_id: Optional[str] = None
+) -> Optional[Case]:
+    """Scan every stored case (any state - a campaign is a forensic,
+    cross-time correlation construct, unlike the open-only same-entity
+    correlation window above) for the first `CAMPAIGN_LINK_FIELDS` match,
+    checked in priority order. Returns the matched `Case`, or `None` if
+    this incident's context carries none of the linking fields, or no
+    other case shares the value."""
+    for key in CAMPAIGN_LINK_FIELDS:
+        value = context.get(key)
+        if not value:
+            continue
+        for other in store.all():
+            if other.case_id == exclude_case_id:
+                continue
+            if other.context.get(key) == value:
+                return other
+    return None
+
+
+def _link_campaign(case: Case, store: CaseStore, exclude_case_id: Optional[str] = None) -> None:
+    """Attempt to link `case` into an existing campaign via its own
+    `context`. Two outcomes on a match:
+      - the matched case already belongs to a campaign -> `case` joins it.
+      - the matched case has no campaign yet -> **this is the moment a
+        single prior case retroactively becomes the seed of a brand-new,
+        2-case campaign** (S4.7's own design sketch: "any existing case at
+        all ... retroactively becomes the seed of a new campaign if a
+        second case links to it") - mint one `campaign_id`, assign it to
+        BOTH cases, and persist the retroactive change to the other case
+        too (its own prior `store.put()` already happened before this
+        runs; this is a second, deliberate write to the same record).
+    No match -> `case.campaign_id` stays `None`. A single isolated case is
+    never itself a campaign, per the spec's own explicit wording."""
+    matched = _find_campaign_link(store, case.context, exclude_case_id=exclude_case_id)
+    if matched is None:
+        return
+    if matched.campaign_id:
+        case.campaign_id = matched.campaign_id
+        return
+    new_campaign_id = str(uuid.uuid4())
+    matched.campaign_id = new_campaign_id
+    store.put(matched)
+    case.campaign_id = new_campaign_id
+
+
 def open_or_update_case(
     entity: str,
     host: str,
@@ -552,6 +654,13 @@ def open_or_update_case(
         if playbook_id:
             existing.last_playbook_id = playbook_id
         existing.updated_at = now
+        # task 4.7: an existing case can acquire a campaign-linking field
+        # for the first time on a later merge (e.g. no threat-intel match
+        # at creation, one shows up on a repeat trigger) - only attempt a
+        # fresh link if it isn't already in a campaign; never re-link an
+        # already-campaigned case off a newly-added field.
+        if existing.campaign_id is None:
+            _link_campaign(existing, store, exclude_case_id=existing.case_id)
         recommend(existing, playbook_id, store=store)
         store.put(existing)
         return existing
@@ -570,6 +679,7 @@ def open_or_update_case(
         last_playbook_id=playbook_id,
         context=extra_context,
     )
+    _link_campaign(case, store, exclude_case_id=case.case_id)  # task 4.7
     store.put(case)
     _transition(case, CaseState.TRIAGED, now)  # automatic - see docstring
     recommend(case, playbook_id, store=store)

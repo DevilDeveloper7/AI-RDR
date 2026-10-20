@@ -26,11 +26,12 @@ from backend.irdp.checkpoint import InMemoryCheckpointStore
 from backend.irdp.event_source import RawEvent
 from backend.irdp.pipeline import run_once
 from backend.m2_client import M2Client, M2Result
-from backend.risk_fusion import ThreatIntelResult
+from backend.risk_fusion import NetworkSignalResult, ThreatIntelResult
 from backend.tests.fakes import (
     FakeEventSource,
     FakeEventWriter,
     FakeM2Client,
+    FakeNetworkSignalSource,
     FakeThreatIntelClient,
     FakeTriggerSender,
 )
@@ -674,6 +675,79 @@ def test_run_once_fuse_output_unaffected_by_m2_wiring():
     } == {k: v for k, v in fused_without["ml_detection"].items() if k != "@timestamp"}
     assert "@timestamp" in fused_with["ml_detection"]
     assert "@timestamp" in fused_without["ml_detection"]
+
+
+# ---------------------------------------------------------------------------
+# Task 2.7 Phase B: wiring NetworkSignalSource into run_once() via the new
+# network_signal_source optional param. fuse() itself already accepted this
+# from task 2.7 Phase A - this covers only the live call site that was
+# missing (planning/task-breakdown.md S2.7's own disclosed gap).
+# ---------------------------------------------------------------------------
+
+
+def test_run_once_backward_compat_network_signal_source_omitted(writer, checkpoint_store):
+    """network_signal_source omitted (every test above) -> identical
+    behavior to before this task: no lookup ever attempted, fuse() sees
+    network_signal_result=None, same as task 2.7 Phase A's own guarantee,
+    now exercised through the real wiring."""
+    source = FakeEventSource([HONEY_EVENT, ORDINARY_EVENT, FS_EVENT])
+    trigger_sender = FakeTriggerSender()
+
+    run_once(source, checkpoint_store, writer, trigger_sender=trigger_sender)
+
+    # No network signal source -> fuse() never escalates on it. Asserting
+    # the ABSENCE of any network-caused escalation is the only thing
+    # testable here without a real source; the actual call happens in the
+    # next test.
+    assert all(f["risk_tier"] in {"low", "medium"} for f in trigger_sender.sent)
+
+
+def test_run_once_calls_network_signal_source_with_the_right_host_id(writer, checkpoint_store):
+    """When provided, run_once() must call .check() with each detection's
+    real host_id - the actual wiring this task adds, not just that fuse()
+    accepts the parameter (already proven in test_network_signal.py)."""
+    source = FakeEventSource([HONEY_EVENT, ORDINARY_EVENT, FS_EVENT])
+    network_signal = FakeNetworkSignalSource()
+    trigger_sender = FakeTriggerSender()
+
+    run_once(
+        source,
+        checkpoint_store,
+        writer,
+        trigger_sender=trigger_sender,
+        network_signal_source=network_signal,
+    )
+
+    # Both ml_detections groups (airdr-target, 4321) and (airdr-target, None)
+    # each get exactly one .check() call, with the real host_id.
+    assert network_signal.calls == ["airdr-target", "airdr-target"]
+
+
+def test_run_once_network_match_corroborating_threat_intel_escalates_to_critical(writer, checkpoint_store):
+    """End-to-end proof that a real NetworkSignalResult reaches fuse() and
+    genuinely changes the ARM trigger, through run_once()'s real wiring -
+    not fuse() called directly. ORDINARY_EVENT's group has a src_ip, so
+    threat-intel corroborates it to 'high'; a network match on top of that
+    must escalate it exactly one tier, to 'critical', per fuse()'s own
+    corroboration rule (task 2.7 Phase A)."""
+    source = FakeEventSource([ORDINARY_EVENT])
+    threat_intel = FakeThreatIntelClient(ThreatIntelResult(matched=True, indicator="known-bad", source="fake"))
+    network_signal = FakeNetworkSignalSource(
+        result=NetworkSignalResult(matched=True, indicator="203.0.113.7", source="fake")
+    )
+    trigger_sender = FakeTriggerSender()
+
+    run_once(
+        source,
+        checkpoint_store,
+        writer,
+        threat_intel_client=threat_intel,
+        trigger_sender=trigger_sender,
+        network_signal_source=network_signal,
+    )
+
+    assert len(trigger_sender.sent) == 1
+    assert trigger_sender.sent[0]["risk_tier"] == "critical"
 
 
 def test_parse_ts_handles_real_colonless_utc_offset():
