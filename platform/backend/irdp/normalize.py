@@ -212,13 +212,25 @@ def to_fs_event_doc(raw: RawEvent) -> Dict[str, Any]:
 def is_fs_relevant(raw: RawEvent) -> bool:
     """Whether this RawEvent should ALSO produce an ai-rdr-fs-events-*
     document, even when its own `kind` is "wazuh_alert" - true for any
-    honey-file rule match (rule_id in HONEY_FILE_RULE_IDS) or an explicit
-    honey_file_triggered flag, since those alerts are fundamentally
+    honey-file rule match (rule_id in HONEY_FILE_RULE_IDS), an explicit
+    honey_file_triggered flag, or any real fs-event detail at all
+    (raw.auditd_syscall set), since those alerts are fundamentally
     file-system events that happened to arrive at this pipeline already
-    wrapped as a Wazuh alert (see event_source.RawEvent's docstring)."""
+    wrapped as a Wazuh alert (see event_source.RawEvent's docstring).
+
+    Real gap found and fixed (task 4.1's FIM whodata signal, found during
+    the capacity/load test, 2026-10-22 - planning/capacity-load-test-
+    spec.md): this previously only checked the honey-file-specific
+    conditions, so a native Wazuh syscheck/FIM-whodata alert (which sets
+    raw.auditd_syscall via event_source.py's own syscheck-detail branch,
+    but is never honey-file-rule-triggered) never produced an fs_event
+    document at all, and therefore never fed the ML engine's windowed
+    scoring - this is the actual gate that was silently excluding it, a
+    narrower, separate check from `_infer_tier1_event_type`'s own gate
+    above, which already included `raw.auditd_syscall`."""
     if raw.kind == "fs_event":
         return True
-    return bool(raw.honey_file_triggered or (raw.rule_id in HONEY_FILE_RULE_IDS))
+    return bool(raw.honey_file_triggered or (raw.rule_id in HONEY_FILE_RULE_IDS) or raw.auditd_syscall)
 
 
 def compute_ml_event_mask(raw_events: Iterable[RawEvent]) -> int:

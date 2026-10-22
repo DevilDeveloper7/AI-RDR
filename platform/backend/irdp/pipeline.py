@@ -27,6 +27,7 @@ from ..risk_fusion import (
     NullThreatIntelClient,
     ThreatIntelClient,
     TriggerSender,
+    ZeroDaySource,
     fuse,
     send_trigger_if_needed,
 )
@@ -68,6 +69,7 @@ def process_batch(
     host_controller: Optional[HostController] = None,
     m2_client: Optional["M2Client"] = None,
     network_signal_source: Optional[NetworkSignalSource] = None,
+    zero_day_source: Optional[ZeroDaySource] = None,
 ) -> Dict[str, Any]:
     """The normalize-write-score-fuse-trigger body of a single batch of
     already-fetched `RawEvent`s - extracted from `run_once()` (task
@@ -152,6 +154,14 @@ def process_batch(
     itself is unchanged by this wiring (it already accepted this parameter
     from task 2.7 Phase A; this is only the live call site that was
     missing).
+
+    `zero_day_source` (task 3.3b) is optional and a complete no-op when
+    omitted, same convention as every other optional param above. When
+    provided, for each entity's ML detection this poll, calls
+    `zero_day_source.check(detection)` (the FULL detection dict, not just
+    `host_id` - the zero-day model scores the entity's own `FEATURE_COLUMNS`
+    values, which `detection` already carries) and passes the result into
+    `fuse()`'s own `zero_day_result` parameter.
 
     Returns a small summary dict (the same shape `run_once()` returns, minus
     `raw_events_processed`/`checkpoint`, which only `run_once()` knows how to
@@ -296,11 +306,16 @@ def process_batch(
             if network_signal_source is not None:
                 network_signal_result = network_signal_source.check(detection.get("host_id"))
 
+            zero_day_result = None
+            if zero_day_source is not None:
+                zero_day_result = zero_day_source.check(detection)
+
             fused = fuse(
                 detection,
                 threat_intel_result,
                 honey_file_triggered=honey_file_triggered,
                 network_signal_result=network_signal_result,
+                zero_day_result=zero_day_result,
             )
             # Attach the RAW ml_detection dict (task "human-feedback
             # training loop", 2026-10-15) - never touches fuse()'s own
@@ -396,6 +411,7 @@ def run_once(
     host_controller: Optional[HostController] = None,
     m2_client: Optional["M2Client"] = None,
     network_signal_source: Optional[NetworkSignalSource] = None,
+    zero_day_source: Optional[ZeroDaySource] = None,
 ) -> Dict[str, Any]:
     """One poll-advance pass: poll() new RawEvents since the stored
     checkpoint, run them through `process_batch()` (the normalize-write-
@@ -435,6 +451,7 @@ def run_once(
         host_controller=host_controller,
         m2_client=m2_client,
         network_signal_source=network_signal_source,
+        zero_day_source=zero_day_source,
     )
 
     new_checkpoint = max(raw.timestamp for raw in raw_events)

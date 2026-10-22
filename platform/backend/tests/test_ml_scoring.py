@@ -341,3 +341,74 @@ def test_confidence_level_boundary():
     # far beyond
     assert confidence_level_for(1.0) == "critical"
     assert confidence_level_for(0.0) == "critical"
+
+
+# ---------------------------------------------------------------------------
+# Live input-schema validation ("wire score_windows() to validate its input
+# too", built directly on task UT-ML-02) - score_windows() previously had
+# zero schema validation on its input at all; this is now real, with a
+# degraded-mode guarantee (never crash the whole poll cycle over one
+# malformed window - drop just the offending row(s), keep scoring the rest,
+# matching every other integration's AVAIL-1.x convention in this codebase).
+# ---------------------------------------------------------------------------
+
+
+def test_score_windows_still_scores_a_fully_valid_batch_unchanged():
+    """Regression guard: real live windows (built the normal way) must not
+    be affected by the new validation at all."""
+    events = _burst_events(8, span_sec=10.0)
+    windows = build_live_windows(events)
+    results = score_windows(windows)
+    assert len(results) == 1
+
+
+def test_score_windows_drops_a_malformed_window_and_still_scores_the_rest(caplog):
+    """Two independent entities' windows in the same batch - one gets its
+    own real feature value corrupted after the fact (simulating a bug
+    further up the pipeline, not a hand-built fake row), the other is
+    untouched. The malformed one must be dropped and logged; the valid one
+    must still be scored normally in the same call."""
+    import logging
+
+    import polars as pl
+
+    good_events = _burst_events(8, span_sec=10.0, host_id="host-good", process_id=1)
+    bad_events = _burst_events(8, span_sec=10.0, host_id="host-bad", process_id=2)
+    windows = pl.concat([build_live_windows(good_events), build_live_windows(bad_events)])
+    assert windows.shape[0] == 2
+
+    # Corrupt only the "host-bad" row's file_mod_rate to a real, concrete
+    # invalid value (negative - the exact check live_feature_vector_schema
+    # enforces) - not a hypothetical, this is the literal case the SDD's
+    # own UT-ML-02 wording describes ("malformed required fields").
+    windows = windows.with_columns(
+        pl.when(pl.col("sample_id") == "host-bad")
+        .then(pl.lit(-1.0))
+        .otherwise(pl.col("file_mod_rate"))
+        .alias("file_mod_rate")
+    )
+
+    with caplog.at_level(logging.ERROR):
+        results = score_windows(windows)
+
+    assert len(results) == 1
+    assert results[0]["host_id"] == "host-good"
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("file_mod_rate" in m and "-1.0" in m for m in messages)
+    assert any("dropping" in m and "1 malformed window" in m for m in messages)
+
+
+def test_score_windows_returns_empty_list_when_every_window_is_malformed(caplog):
+    import logging
+
+    import polars as pl
+
+    events = _burst_events(8, span_sec=10.0)
+    windows = build_live_windows(events)
+    windows = windows.with_columns(pl.lit(-1.0).alias("file_mod_rate"))
+
+    with caplog.at_level(logging.ERROR):
+        results = score_windows(windows)
+
+    assert results == []

@@ -121,3 +121,91 @@ def test_non_honeyfile_non_fs_hit_has_no_auditd_syscall():
     raw = RealWazuhEventSource._hit_to_raw_event(hit)
     assert raw.auditd_syscall is None
     assert raw.honey_file_triggered is False
+
+
+# ---------------------------------------------------------------------------
+# Native Wazuh syscheck/FIM-whodata alerts (task 4.1) - real gap found during
+# the capacity/load test (2026-10-22, planning/capacity-load-test-spec.md):
+# a syscheck alert's own attribution fields live under a completely
+# separate top-level key (`syscheck.*`, never `data.audit`), so
+# `has_fs_detail` was unconditionally False for every one of them before
+# this fix - they reached raw_wazuh_logs/normalized_events but never became
+# an fs_event and never fed ML scoring at all.
+# ---------------------------------------------------------------------------
+
+
+def _syscheck_hit(event: str, path: str, rule_id: str = "550") -> dict:
+    """Shaped exactly like a real captured syscheck/whodata alert (verified
+    live, 2026-10-21, task 4.1's own FIM whodata deployment) - process/user
+    attribution under syscheck.audit.*, never data.audit.*."""
+    return {
+        "_id": "evt-syscheck-1",
+        "_source": {
+            "timestamp": "2026-10-22T00:00:00.000+0000",
+            "agent": {"id": "001", "name": "airdr-target"},
+            "rule": {"id": rule_id, "mitre": {"id": ["T1565.001"]}},
+            "full_log": f"File '{path}' {event}",
+            "syscheck": {
+                "path": path,
+                "mode": "whodata",
+                "event": event,
+                "audit": {
+                    "user": {"id": "0", "name": "root"},
+                    "process": {
+                        "id": "327638",
+                        "name": "/usr/bin/tee",
+                        "parent_name": "/usr/bin/sudo",
+                    },
+                    "login_user": {"id": "1008", "name": "hermes"},
+                    "effective_user": {"id": "0", "name": "root"},
+                },
+            },
+        },
+    }
+
+
+def test_syscheck_modified_event_classifies_as_write_and_is_honey_file_triggered_false():
+    raw = RealWazuhEventSource._hit_to_raw_event(
+        _syscheck_hit(event="modified", path="/srv/app-config/airdr-detect.conf")
+    )
+    assert raw.auditd_syscall == "write"
+    assert raw.honey_file_triggered is False
+    assert raw.file_path == "/srv/app-config/airdr-detect.conf"
+
+
+def test_syscheck_added_event_also_classifies_as_write():
+    raw = RealWazuhEventSource._hit_to_raw_event(
+        _syscheck_hit(event="added", path="/srv/app-config/new-file.conf")
+    )
+    assert raw.auditd_syscall == "write"
+
+
+def test_syscheck_deleted_event_classifies_as_delete():
+    raw = RealWazuhEventSource._hit_to_raw_event(
+        _syscheck_hit(event="deleted", path="/srv/app-config/old-file.conf")
+    )
+    assert raw.auditd_syscall == "delete"
+
+
+def test_syscheck_process_and_login_user_attribution_is_extracted():
+    """process_id/process_name come from syscheck.audit.process, not
+    data.audit (empty for a syscheck alert) - and user_id uses login_user
+    (the real actor, matching auditd's own auid semantic), not user (the
+    resulting file owner) - the two differ in this real captured shape
+    (root via sudo vs. the real human operator, hermes)."""
+    raw = RealWazuhEventSource._hit_to_raw_event(
+        _syscheck_hit(event="modified", path="/srv/app-config/airdr-detect.conf")
+    )
+    assert raw.process_id == 327638
+    assert raw.process_name == "/usr/bin/tee"
+    assert raw.user_id == "1008"
+
+
+def test_syscheck_alert_never_sets_honey_file_rule_id():
+    """rule 550 (generic syscheck) is never in HONEY_FILE_RULE_IDS - this
+    signal stays independent of the honey-file bypass path."""
+    raw = RealWazuhEventSource._hit_to_raw_event(
+        _syscheck_hit(event="modified", path="/srv/app-config/airdr-detect.conf")
+    )
+    assert raw.rule_id == "550"
+    assert raw.honey_file_triggered is False

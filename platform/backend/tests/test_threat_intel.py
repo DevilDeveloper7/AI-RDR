@@ -27,8 +27,11 @@ from pipeline.training.model import DEFAULT_THRESHOLD
 
 from backend.risk_fusion import (
     CachedThreatIntelClient,
+    FallbackThreatIntelClient,
     InMemoryThreatIntelCache,
     OpenSearchThreatIntelCache,
+    RealMalwareBazaarClient,
+    RealThreatFoxClient,
     RealVirusTotalClient,
     ThreatIntelCache,
     ThreatIntelResult,
@@ -453,3 +456,279 @@ def test_lookup_falls_through_to_wrapped_client_when_cache_raises_on_every_call(
     assert result.indicator == "1.2.3.4"
     assert result.source == "fake"
     assert len(wrapped.calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# RealMalwareBazaarClient / RealThreatFoxClient - task 4.3's "local IOC
+# fallback". Mocked requests.Session.post, same no-live-network/no-real-key
+# Phase-A boundary as RealVirusTotalClient above - both abuse.ch APIs now
+# mandate an Auth-Key (confirmed against their own current docs), which
+# this project has not registered yet (task-breakdown.md's own gap list).
+# ---------------------------------------------------------------------------
+
+
+def _mb_response(status_code=200, query_status="ok", data=None):
+    resp = MagicMock()
+    resp.status_code = status_code
+    resp.json.return_value = {"query_status": query_status, "data": data if data is not None else []}
+    return resp
+
+
+def test_malwarebazaar_match_sets_matched_true():
+    data = [{"signature": "TrickBot", "tags": ["trojan"], "first_seen": "2026-01-01", "file_type": "exe"}]
+    with patch("requests.Session.post", return_value=_mb_response(query_status="ok", data=data)) as mock_post:
+        client = RealMalwareBazaarClient(auth_key="test-key")
+        assert client._session.headers["Auth-Key"] == "test-key"
+        result = client.lookup({"hash": "deadbeef"})
+
+    assert result.matched is True
+    assert result.indicator == "deadbeef"
+    assert result.source == "malwarebazaar"
+    assert result.raw["lookup_status"] == "ok"
+    assert result.raw["signature"] == "TrickBot"
+    mock_post.assert_called_once()
+    assert mock_post.call_args.args[0] == "https://mb-api.abuse.ch/api/v1/"
+    assert mock_post.call_args.kwargs["data"] == {"query": "get_info", "hash": "deadbeef"}
+    assert mock_post.call_args.kwargs["timeout"] == 3.0
+
+
+def test_malwarebazaar_hash_not_found_is_a_real_clean_check_not_a_failure():
+    with patch("requests.Session.post", return_value=_mb_response(query_status="hash_not_found")):
+        client = RealMalwareBazaarClient(auth_key="test-key")
+        result = client.lookup({"hash": "deadbeef"})
+
+    assert result.matched is False
+    assert result.raw == {"lookup_status": "ok", "query_status": "hash_not_found"}
+
+
+def test_malwarebazaar_no_hash_makes_no_http_call():
+    with patch("requests.Session.post") as mock_post:
+        client = RealMalwareBazaarClient(auth_key="test-key")
+        result = client.lookup({"ip": "1.2.3.4"})  # no hash - MalwareBazaar can't help
+
+    mock_post.assert_not_called()
+    assert result.matched is False
+    assert result.source == "malwarebazaar"
+    assert result.raw == {"lookup_status": "no_indicator"}
+
+
+def test_malwarebazaar_timeout_does_not_raise():
+    with patch("requests.Session.post", side_effect=requests.exceptions.Timeout()):
+        client = RealMalwareBazaarClient(auth_key="test-key")
+        result = client.lookup({"hash": "deadbeef"})
+
+    assert result.matched is False
+    assert result.raw == {"lookup_status": "timeout"}
+
+
+def test_malwarebazaar_rate_limited_429_does_not_raise():
+    with patch("requests.Session.post", return_value=_mb_response(status_code=429)):
+        client = RealMalwareBazaarClient(auth_key="test-key")
+        result = client.lookup({"hash": "deadbeef"})
+
+    assert result.matched is False
+    assert result.raw == {"lookup_status": "rate_limited"}
+
+
+def test_malwarebazaar_ordinary_http_failure_does_not_raise():
+    with patch("requests.Session.post", return_value=_mb_response(status_code=500)):
+        client = RealMalwareBazaarClient(auth_key="test-key")
+        result = client.lookup({"hash": "deadbeef"})
+
+    assert result.matched is False
+    assert result.raw == {"lookup_status": "failed"}
+
+
+def _tf_response(status_code=200, query_status="ok", data=None):
+    resp = MagicMock()
+    resp.status_code = status_code
+    resp.json.return_value = {"query_status": query_status, "data": data if data is not None else []}
+    return resp
+
+
+def test_threatfox_match_sets_matched_true():
+    data = [{
+        "malware": "win.trickbot",
+        "malware_printable": "TrickBot",
+        "threat_type": "botnet_cc",
+        "confidence_level": 90,
+        "first_seen": "2026-01-01",
+        "last_seen": "2026-01-02",
+    }]
+    with patch("requests.Session.post", return_value=_tf_response(query_status="ok", data=data)) as mock_post:
+        client = RealThreatFoxClient(auth_key="test-key")
+        assert client._session.headers["Auth-Key"] == "test-key"
+        result = client.lookup({"ip": "9.9.9.9"})
+
+    assert result.matched is True
+    assert result.indicator == "9.9.9.9"
+    assert result.source == "threatfox"
+    assert result.raw["lookup_status"] == "ok"
+    assert result.raw["malware_printable"] == "TrickBot"
+    mock_post.assert_called_once()
+    assert mock_post.call_args.args[0] == "https://threatfox-api.abuse.ch/api/v1/"
+    assert mock_post.call_args.kwargs["json"] == {
+        "query": "search_ioc",
+        "search_term": "9.9.9.9",
+        "exact_match": True,
+    }
+
+
+def test_threatfox_ok_with_no_data_is_a_real_clean_check_not_a_failure():
+    with patch("requests.Session.post", return_value=_tf_response(query_status="ok", data=[])):
+        client = RealThreatFoxClient(auth_key="test-key")
+        result = client.lookup({"ip": "9.9.9.9"})
+
+    assert result.matched is False
+    assert result.raw == {"lookup_status": "ok", "query_status": "ok"}
+
+
+def test_threatfox_no_ip_makes_no_http_call():
+    with patch("requests.Session.post") as mock_post:
+        client = RealThreatFoxClient(auth_key="test-key")
+        result = client.lookup({"hash": "deadbeef"})  # no ip - ThreatFox can't help
+
+    mock_post.assert_not_called()
+    assert result.matched is False
+    assert result.source == "threatfox"
+    assert result.raw == {"lookup_status": "no_indicator"}
+
+
+def test_threatfox_timeout_does_not_raise():
+    with patch("requests.Session.post", side_effect=requests.exceptions.Timeout()):
+        client = RealThreatFoxClient(auth_key="test-key")
+        result = client.lookup({"ip": "9.9.9.9"})
+
+    assert result.matched is False
+    assert result.raw == {"lookup_status": "timeout"}
+
+
+def test_threatfox_rate_limited_429_does_not_raise():
+    with patch("requests.Session.post", return_value=_tf_response(status_code=429)):
+        client = RealThreatFoxClient(auth_key="test-key")
+        result = client.lookup({"ip": "9.9.9.9"})
+
+    assert result.matched is False
+    assert result.raw == {"lookup_status": "rate_limited"}
+
+
+def test_threatfox_ordinary_http_failure_does_not_raise():
+    with patch("requests.Session.post", return_value=_tf_response(status_code=500)):
+        client = RealThreatFoxClient(auth_key="test-key")
+        result = client.lookup({"ip": "9.9.9.9"})
+
+    assert result.matched is False
+    assert result.raw == {"lookup_status": "failed"}
+
+
+# ---------------------------------------------------------------------------
+# FallbackThreatIntelClient - the composition logic itself, tested against
+# FakeThreatIntelClient stand-ins (not real HTTP), independent of whether
+# the real abuse.ch clients above work correctly.
+# ---------------------------------------------------------------------------
+
+
+def _degraded(status="failed"):
+    return ThreatIntelResult(matched=False, source="virustotal", raw={"lookup_status": status})
+
+
+def _ok(matched=False, source="fake", indicator=None):
+    return ThreatIntelResult(matched=matched, indicator=indicator, source=source, raw={"lookup_status": "ok"})
+
+
+def _no_indicator(source="fake"):
+    return ThreatIntelResult(matched=False, source=source, raw={"lookup_status": "no_indicator"})
+
+
+def test_primary_ok_result_is_returned_without_calling_any_fallback():
+    primary = FakeThreatIntelClient(_ok(matched=True, source="virustotal", indicator="1.2.3.4"))
+    fallback = FakeThreatIntelClient(_ok(matched=True, source="malwarebazaar"))
+    client = FallbackThreatIntelClient(primary=primary, fallbacks=[fallback])
+
+    result = client.lookup({"ip": "1.2.3.4"})
+
+    assert result.source == "virustotal"
+    assert len(fallback.calls) == 0
+
+
+def test_primary_degraded_and_first_fallback_ok_returns_fallback_result():
+    primary = FakeThreatIntelClient(_degraded("timeout"))
+    fallback1 = FakeThreatIntelClient(_ok(matched=True, source="malwarebazaar"))
+    fallback2 = FakeThreatIntelClient(_ok(matched=False, source="threatfox"))
+    client = FallbackThreatIntelClient(primary=primary, fallbacks=[fallback1, fallback2])
+
+    result = client.lookup({"hash": "deadbeef"})
+
+    assert result.source == "malwarebazaar"
+    assert result.matched is True
+    assert len(fallback1.calls) == 1
+    assert len(fallback2.calls) == 0  # already got a real answer - no need to ask the next one
+
+
+def test_no_indicator_fallback_is_skipped_in_favor_of_the_next_one():
+    primary = FakeThreatIntelClient(_degraded("rate_limited"))
+    malwarebazaar_fallback = FakeThreatIntelClient(_no_indicator("malwarebazaar"))  # given only an ip, no hash
+    threatfox_fallback = FakeThreatIntelClient(_ok(matched=True, source="threatfox"))
+    client = FallbackThreatIntelClient(primary=primary, fallbacks=[malwarebazaar_fallback, threatfox_fallback])
+
+    result = client.lookup({"ip": "9.9.9.9"})
+
+    assert result.source == "threatfox"
+    assert result.matched is True
+
+
+def test_all_fallbacks_degraded_returns_the_last_one_tried():
+    primary = FakeThreatIntelClient(_degraded("failed"))
+    fallback1 = FakeThreatIntelClient(ThreatIntelResult(matched=False, source="malwarebazaar", raw={"lookup_status": "timeout"}))
+    fallback2 = FakeThreatIntelClient(ThreatIntelResult(matched=False, source="threatfox", raw={"lookup_status": "rate_limited"}))
+    client = FallbackThreatIntelClient(primary=primary, fallbacks=[fallback1, fallback2])
+
+    result = client.lookup({"ip": "9.9.9.9"})
+
+    assert result.source == "threatfox"
+    assert result.raw["lookup_status"] == "rate_limited"
+
+
+def test_no_relevant_fallback_returns_the_primarys_own_original_degraded_result():
+    primary_result = _degraded("timeout")
+    primary = FakeThreatIntelClient(primary_result)
+    # Only a hash-only fallback configured, but the real indicator is an ip -
+    # nothing can help, so the primary's own original result should come back unchanged.
+    hash_only_fallback = FakeThreatIntelClient(_no_indicator("malwarebazaar"))
+    client = FallbackThreatIntelClient(primary=primary, fallbacks=[hash_only_fallback])
+
+    result = client.lookup({"ip": "9.9.9.9"})
+
+    assert result is primary_result
+
+
+def test_empty_fallback_list_returns_primary_degraded_result_unchanged():
+    primary_result = _degraded("failed")
+    primary = FakeThreatIntelClient(primary_result)
+    client = FallbackThreatIntelClient(primary=primary, fallbacks=[])
+
+    result = client.lookup({"ip": "9.9.9.9"})
+
+    assert result is primary_result
+
+
+def test_fuse_round_trip_fallback_match_through_the_real_malwarebazaar_client_is_high():
+    """Full stack: VirusTotal (mocked, failing) falls back to the real
+    RealMalwareBazaarClient (mocked HTTP), whose match still fuses
+    correctly - proves FallbackThreatIntelClient is a true drop-in
+    ThreatIntelClient for fuse(), same as CachedThreatIntelClient already
+    is."""
+    data = [{"signature": "Locky", "tags": ["ransomware"], "first_seen": "2026-01-01", "file_type": "exe"}]
+    with patch("requests.Session.get", side_effect=requests.exceptions.ConnectionError()):
+        with patch("requests.Session.post", return_value=_mb_response(query_status="ok", data=data)):
+            vt_client = RealVirusTotalClient(api_key="test-key")
+            mb_client = RealMalwareBazaarClient(auth_key="test-key")
+            client = FallbackThreatIntelClient(primary=vt_client, fallbacks=[mb_client])
+            ti_result = client.lookup({"hash": "deadbeef"})
+
+    assert ti_result.matched is True
+    assert ti_result.source == "malwarebazaar"
+
+    fused = fuse(_ml(anomaly_score=0.10), ti_result)
+    assert fused["risk_tier"] == "high"
+    assert fused["arm_signals"] == ["threat_intel"]

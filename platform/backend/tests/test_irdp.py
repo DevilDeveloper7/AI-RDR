@@ -26,7 +26,7 @@ from backend.irdp.checkpoint import InMemoryCheckpointStore
 from backend.irdp.event_source import RawEvent
 from backend.irdp.pipeline import run_once
 from backend.m2_client import M2Client, M2Result
-from backend.risk_fusion import NetworkSignalResult, ThreatIntelResult
+from backend.risk_fusion import NetworkSignalResult, ThreatIntelResult, ZeroDayResult
 from backend.tests.fakes import (
     FakeEventSource,
     FakeEventWriter,
@@ -34,6 +34,7 @@ from backend.tests.fakes import (
     FakeNetworkSignalSource,
     FakeThreatIntelClient,
     FakeTriggerSender,
+    FakeZeroDaySource,
 )
 from pipeline.features.event_categories import canonical_bit_expr
 
@@ -744,6 +745,76 @@ def test_run_once_network_match_corroborating_threat_intel_escalates_to_critical
         threat_intel_client=threat_intel,
         trigger_sender=trigger_sender,
         network_signal_source=network_signal,
+    )
+
+    assert len(trigger_sender.sent) == 1
+    assert trigger_sender.sent[0]["risk_tier"] == "critical"
+
+
+# ---------------------------------------------------------------------------
+# Task 3.3b: wiring ZeroDaySource into run_once() via the new
+# zero_day_source optional param. fuse() itself already accepted this from
+# the backend/risk_fusion.py wiring task - this covers only the live call
+# site that was missing.
+# ---------------------------------------------------------------------------
+
+
+def test_run_once_backward_compat_zero_day_source_omitted(writer, checkpoint_store):
+    """zero_day_source omitted (every test above) -> identical behavior to
+    before this task: no check ever attempted, fuse() sees
+    zero_day_result=None."""
+    source = FakeEventSource([HONEY_EVENT, ORDINARY_EVENT, FS_EVENT])
+    trigger_sender = FakeTriggerSender()
+
+    run_once(source, checkpoint_store, writer, trigger_sender=trigger_sender)
+
+    assert all(f["risk_tier"] in {"low", "medium"} for f in trigger_sender.sent)
+
+
+def test_run_once_calls_zero_day_source_with_the_full_detection_dict(writer, checkpoint_store):
+    """When provided, run_once() must call .check() with each detection's
+    FULL dict (not just host_id, unlike network_signal_source) - the
+    zero-day model scores the entity's own FEATURE_COLUMNS values, which
+    only the full detection dict carries."""
+    source = FakeEventSource([HONEY_EVENT, ORDINARY_EVENT, FS_EVENT])
+    zero_day = FakeZeroDaySource()
+    trigger_sender = FakeTriggerSender()
+
+    run_once(
+        source,
+        checkpoint_store,
+        writer,
+        trigger_sender=trigger_sender,
+        zero_day_source=zero_day,
+    )
+
+    assert len(zero_day.calls) == 2  # one per ml_detections group, same as network's own count
+    assert all(isinstance(call, dict) and "host_id" in call for call in zero_day.calls)
+
+
+def test_run_once_zero_day_match_corroborating_threat_intel_escalates_to_critical(writer, checkpoint_store):
+    """End-to-end proof that a real ZeroDayResult reaches fuse() and
+    genuinely changes the ARM trigger, through run_once()'s real wiring -
+    not fuse() called directly. Same deterministic pattern the sibling
+    network test above already uses (a controlled threat-intel match,
+    not the real model's own unpredictable score, forces a known 'high'
+    base) rather than relying on an unscored RawEvent happening to land
+    on exactly 'low' against the real v4 model. ORDINARY_EVENT's group has
+    a src_ip, so threat-intel corroborates it to 'high'; a zero-day match
+    on top of that must escalate it exactly one tier, to 'critical', per
+    fuse()'s own escalation rule (backend/risk_fusion.py's own wiring)."""
+    source = FakeEventSource([ORDINARY_EVENT])
+    threat_intel = FakeThreatIntelClient(ThreatIntelResult(matched=True, indicator="known-bad", source="fake"))
+    zero_day = FakeZeroDaySource(result=ZeroDayResult(matched=True, score=0.7, source="fake"))
+    trigger_sender = FakeTriggerSender()
+
+    run_once(
+        source,
+        checkpoint_store,
+        writer,
+        threat_intel_client=threat_intel,
+        trigger_sender=trigger_sender,
+        zero_day_source=zero_day,
     )
 
     assert len(trigger_sender.sent) == 1

@@ -198,14 +198,31 @@ class RealWazuhEventSource(WazuhEventSource):
         agent = src.get("agent", {}) or {}
         data = src.get("data", {}) or {}
         audit = data.get("audit", {}) or {}
+        # Real gap found and fixed (task 4.1's FIM whodata signal, found
+        # during the capacity/load test, 2026-10-22 -
+        # planning/capacity-load-test-spec.md): Wazuh's native syscheck/FIM
+        # module writes its own attribution fields under THIS completely
+        # separate top-level key, never through the generic auditd decoder
+        # above (`data.audit`) at all - confirmed against real captured
+        # alert JSON (2026-10-21 FIM whodata verification). Before this
+        # fix, every syscheck alert had `has_fs_detail = bool(audit)` =
+        # False unconditionally, so it reached raw_wazuh_logs/
+        # normalized_events (as a generic, severity="low" record) but
+        # never became an fs_event and therefore never fed the ML engine's
+        # windowed scoring at all.
+        syscheck = src.get("syscheck", {}) or {}
+        syscheck_audit = syscheck.get("audit", {}) or {}
 
         rule_id = str(rule.get("id")) if rule.get("id") is not None else None
         honey_file_triggered = rule_id in HONEY_FILE_RULE_IDS
 
-        # A hit carries real fs-event detail (audit key populated) whenever
-        # Wazuh's auditd decoder fired, whether or not a custom rule also
-        # matched - that's the Correction-1 auditd path, never inotify.
-        has_fs_detail = bool(audit)
+        # A hit carries real fs-event detail whenever EITHER Wazuh's
+        # generic auditd decoder fired (the honey-file mechanism's own
+        # Correction-1 auditd path, never inotify) OR its native syscheck/
+        # FIM-whodata module fired (task 4.1) - a hit never carries real
+        # detail from both at once (confirmed against real captured alert
+        # JSON: syscheck alerts never also populate data.audit).
+        has_fs_detail = bool(audit) or bool(syscheck)
 
         mitre = rule.get("mitre", {}) or {}
         mitre_ids = mitre.get("id") or []
@@ -228,6 +245,34 @@ class RealWazuhEventSource(WazuhEventSource):
         if any(w in syscall_name for w in ("unlink", "delete")):
             auditd_syscall = "delete"
 
+        process_name = data.get("process", {}).get("name") if isinstance(data.get("process"), dict) else audit.get("exe")
+        file_path = (audit.get("file", {}) or {}).get("name")
+        process_id = int(audit.get("pid")) if audit.get("pid") else None
+        user_id = audit.get("auid")
+
+        if syscheck:
+            # syscheck's own "added"/"modified"/"deleted" vocabulary
+            # (confirmed against real captured alert JSON) - no "read" or
+            # unified "rename" concept exists in syscheck's own model (a
+            # rename shows as a delete+add pair of separate alerts, not
+            # one event - left as the two separate real events Wazuh
+            # itself produces, not invented here).
+            syscheck_event = (syscheck.get("event") or "").lower()
+            if syscheck_event in ("added", "modified"):
+                auditd_syscall = "write"
+            elif syscheck_event == "deleted":
+                auditd_syscall = "delete"
+            file_path = syscheck.get("path")
+            syscheck_process = syscheck_audit.get("process", {}) or {}
+            process_name = syscheck_process.get("name") or process_name
+            process_id = int(syscheck_process["id"]) if syscheck_process.get("id") else process_id
+            # login_user, not user - the real actor (matches auditd's own
+            # auid semantic: who actually ran the process, not whichever
+            # uid the file ended up owned by) - confirmed against real
+            # captured alert JSON where these differ (login_user=hermes,
+            # user=root via sudo).
+            user_id = (syscheck_audit.get("login_user", {}) or {}).get("id") or user_id
+
         return RawEvent(
             kind="wazuh_alert",
             timestamp=src.get("timestamp") or src.get("@timestamp"),
@@ -237,14 +282,14 @@ class RealWazuhEventSource(WazuhEventSource):
             host_name=agent.get("name"),
             rule_id=rule_id,
             mitre_technique=mitre_technique,
-            process_name=data.get("process", {}).get("name") if isinstance(data.get("process"), dict) else audit.get("exe"),
+            process_name=process_name,
             src_ip=data.get("srcip"),
             dest_ip=data.get("dstip"),
             raw_message=src.get("full_log"),
             event_id=hit.get("_id"),
-            file_path=(audit.get("file", {}) or {}).get("name") if has_fs_detail else None,
-            process_id=int(audit.get("pid")) if audit.get("pid") else None,
-            user_id=audit.get("auid"),
+            file_path=file_path if has_fs_detail else None,
+            process_id=process_id,
+            user_id=user_id,
             auditd_syscall=auditd_syscall if has_fs_detail else None,
         )
 

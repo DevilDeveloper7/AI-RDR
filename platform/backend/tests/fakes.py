@@ -43,6 +43,8 @@ from backend.risk_fusion import (
     ThreatIntelClient,
     ThreatIntelResult,
     TriggerSender,
+    ZeroDayResult,
+    ZeroDaySource,
 )
 
 
@@ -210,6 +212,22 @@ class FakeNetworkSignalSource(NetworkSignalSource):
 
     def check(self, host_id: str) -> NetworkSignalResult:
         self.calls.append(host_id)
+        return self.result
+
+
+class FakeZeroDaySource(ZeroDaySource):
+    """In-memory ZeroDaySource for Risk Fusion tests (task 3.3b) - mirrors
+    FakeNetworkSignalSource exactly: returns whatever `ZeroDayResult` it
+    was seeded with (default: `matched=False`) on every call, and records
+    each `ml_detection` dict it was asked to check so tests can assert on
+    what a caller actually submitted."""
+
+    def __init__(self, result: Optional[ZeroDayResult] = None) -> None:
+        self.result = result if result is not None else ZeroDayResult(matched=False, source="fake")
+        self.calls: List[Dict[str, Any]] = []
+
+    def check(self, ml_detection: Dict[str, Any]) -> ZeroDayResult:
+        self.calls.append(ml_detection)
         return self.result
 
 

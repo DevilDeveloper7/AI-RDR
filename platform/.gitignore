@@ -10,3 +10,11 @@ venv/
 backend/audit_log.jsonl
 backend/irdp_checkpoint.json
 backend/arm_trigger_dedupe.sqlite3
+
+# Local research data - raw datasets, downloaded pcaps, generated model
+# binaries. Real gap found 2026-10-20: this was already true in practice
+# (pipeline/training/dataset.py's own load_all() depends on data/features/
+# existing locally, never committed) but never actually enforced here - a
+# broad `git add -A`/`git add .` could have staged gigabytes of binary data
+# into the repo with nothing stopping it.
+data/

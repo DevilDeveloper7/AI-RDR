@@ -35,6 +35,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from pipeline.training.model import DEFAULT_THRESHOLD
@@ -316,6 +317,209 @@ class RealVirusTotalClient(ThreatIntelClient):
                 "threat_category": threat_category,
                 "last_analysis_stats": stats,
             },
+        )
+
+
+class RealMalwareBazaarClient(ThreatIntelClient):
+    """Real implementation of abuse.ch's MalwareBazaar hash-lookup API (task
+    4.3's "local IOC fallback" - task-breakdown.md §4.3's exact wording:
+    "MalwareBazaar (hash lookup) + ThreatFox (IP/domain lookup) via free
+    Auth-Key"). Used as a FALLBACK behind `RealVirusTotalClient` via
+    `FallbackThreatIntelClient` below, not as a replacement for it - this is
+    what actually gives `AVAIL-1.2`'s degraded-mode requirement a real
+    mechanism when VirusTotal itself is down/rate-limited, instead of just
+    "retry" (task-breakdown.md's own framing).
+
+    Hits `https://mb-api.abuse.ch/api/v1/` (confirmed directly against
+    abuse.ch's own current API docs before writing this, not carried over
+    from stale training data - abuse.ch now requires the `Auth-Key` header
+    on every request, including MalwareBazaar's, a relatively recent change
+    this project's own earlier IBM X-Force-era planning notes predate).
+    Hash-only (no IP/domain capability) - `lookup()` short-circuits with no
+    HTTP call at all when `indicators` carries no `hash`, exactly like
+    `RealVirusTotalClient.lookup()`'s own short-circuit when neither `ip`
+    nor `hash` is present.
+
+    **Never raises for an ordinary failure** (same contract every other
+    real `ThreatIntelClient` in this codebase follows): a timeout,
+    connection error, non-2xx response (429 most importantly - no numeric
+    rate limit is published, only "free under fair use"), or an unparseable
+    body all degrade to `ThreatIntelResult(matched=False, raw={"lookup_
+    status": ...})`, never a crash. A `lookup_status` of `"no_indicator"` is
+    this client's own distinct case (no hash was even present to check) -
+    `FallbackThreatIntelClient` below treats that differently from a real
+    `"failed"/"timeout"/"rate_limited"` degraded result, since it means
+    "this source can't help with this kind of indicator at all," not "this
+    source tried and failed."
+
+    **Matched decision**: MalwareBazaar's own `query_status` field -
+    `"ok"` (with a non-empty `data` list) means the hash is a confirmed
+    malware sample; `"hash_not_found"`/`"illegal_hash"` mean a real check
+    was performed and came back clean/invalid, not a failure - distinct
+    from a `"failed"`/`"timeout"` transport-level degraded result.
+    """
+
+    BASE_URL = "https://mb-api.abuse.ch/api/v1/"
+
+    def __init__(self, auth_key: str = "", timeout: float = 3.0) -> None:
+        self.auth_key = auth_key
+        self.timeout = timeout
+        import requests  # lazy import - see RealXForceClient's own convention
+
+        self._session = requests.Session()
+        self._session.headers["Auth-Key"] = auth_key
+
+    def lookup(self, indicators: Dict[str, Any]) -> ThreatIntelResult:
+        file_hash = indicators.get("hash")
+        if not file_hash:
+            return ThreatIntelResult(matched=False, source="malwarebazaar", raw={"lookup_status": "no_indicator"})
+
+        import requests  # lazy import - see RealXForceClient's own convention
+
+        try:
+            resp = self._session.post(
+                self.BASE_URL,
+                data={"query": "get_info", "hash": file_hash},
+                timeout=self.timeout,
+            )
+        except requests.exceptions.Timeout:
+            return ThreatIntelResult(matched=False, source="malwarebazaar", raw={"lookup_status": "timeout"})
+        except requests.exceptions.RequestException:
+            return ThreatIntelResult(matched=False, source="malwarebazaar", raw={"lookup_status": "failed"})
+
+        if resp.status_code == 429:
+            return ThreatIntelResult(matched=False, source="malwarebazaar", raw={"lookup_status": "rate_limited"})
+        if resp.status_code >= 400:
+            return ThreatIntelResult(matched=False, source="malwarebazaar", raw={"lookup_status": "failed"})
+
+        try:
+            body = resp.json()
+            query_status = body["query_status"]
+        except (ValueError, KeyError, TypeError):
+            return ThreatIntelResult(matched=False, source="malwarebazaar", raw={"lookup_status": "failed"})
+
+        if query_status == "ok":
+            data_list = body.get("data") or []
+            entry = data_list[0] if data_list else {}
+            return ThreatIntelResult(
+                matched=True,
+                indicator=file_hash,
+                source="malwarebazaar",
+                raw={
+                    "lookup_status": "ok",
+                    "query_status": query_status,
+                    "signature": entry.get("signature"),
+                    "tags": entry.get("tags"),
+                    "first_seen": entry.get("first_seen"),
+                    "file_type": entry.get("file_type"),
+                },
+            )
+
+        # hash_not_found / illegal_hash - a real check was performed and
+        # came back clean/invalid, not a transport failure.
+        return ThreatIntelResult(
+            matched=False,
+            indicator=file_hash,
+            source="malwarebazaar",
+            raw={"lookup_status": "ok", "query_status": query_status},
+        )
+
+
+class RealThreatFoxClient(ThreatIntelClient):
+    """Real implementation of abuse.ch's ThreatFox IOC-search API (task
+    4.3's "local IOC fallback") - the IP/domain counterpart to
+    `RealMalwareBazaarClient` above, same fallback role via
+    `FallbackThreatIntelClient`.
+
+    Hits `https://threatfox-api.abuse.ch/api/v1/` (confirmed directly
+    against abuse.ch's own current API docs). Unlike MalwareBazaar's
+    form-encoded body, ThreatFox's API takes a JSON body. IP/domain-only (no
+    hash capability) - `lookup()` short-circuits with no HTTP call when
+    `indicators` carries no `ip` (this codebase's `indicators` dict has no
+    separate `domain` key yet - see `CachedThreatIntelClient._key()`'s own
+    `ip`-then-`hash` priority - so this client currently only ever gets
+    exercised via the `ip` key; its own `search_term` field is named
+    generically because ThreatFox's API itself accepts either).
+
+    Same never-raise discipline as `RealMalwareBazaarClient`/
+    `RealVirusTotalClient`: timeout, connection error, non-2xx, or
+    unparseable body all degrade to a disclosed `lookup_status`, never a
+    crash. `"no_indicator"` is this client's own "nothing relevant to
+    check" case, distinct from a real transport failure - see
+    `FallbackThreatIntelClient` below for why that distinction matters.
+
+    **Matched decision**: `query_status == "ok"` with a non-empty `data`
+    list - ThreatFox's own convention for "this IOC is a known match."
+    `"ok"` with an empty/absent `data` list means a real check was
+    performed and came back clean, not a failure.
+    """
+
+    BASE_URL = "https://threatfox-api.abuse.ch/api/v1/"
+
+    def __init__(self, auth_key: str = "", timeout: float = 3.0) -> None:
+        self.auth_key = auth_key
+        self.timeout = timeout
+        import requests  # lazy import - see RealXForceClient's own convention
+
+        self._session = requests.Session()
+        self._session.headers["Auth-Key"] = auth_key
+
+    def lookup(self, indicators: Dict[str, Any]) -> ThreatIntelResult:
+        search_term = indicators.get("ip")
+        if not search_term:
+            return ThreatIntelResult(matched=False, source="threatfox", raw={"lookup_status": "no_indicator"})
+
+        import requests  # lazy import - see RealXForceClient's own convention
+
+        try:
+            resp = self._session.post(
+                self.BASE_URL,
+                json={"query": "search_ioc", "search_term": search_term, "exact_match": True},
+                timeout=self.timeout,
+            )
+        except requests.exceptions.Timeout:
+            return ThreatIntelResult(matched=False, source="threatfox", raw={"lookup_status": "timeout"})
+        except requests.exceptions.RequestException:
+            return ThreatIntelResult(matched=False, source="threatfox", raw={"lookup_status": "failed"})
+
+        if resp.status_code == 429:
+            return ThreatIntelResult(matched=False, source="threatfox", raw={"lookup_status": "rate_limited"})
+        if resp.status_code >= 400:
+            return ThreatIntelResult(matched=False, source="threatfox", raw={"lookup_status": "failed"})
+
+        try:
+            body = resp.json()
+            query_status = body["query_status"]
+        except (ValueError, KeyError, TypeError):
+            return ThreatIntelResult(matched=False, source="threatfox", raw={"lookup_status": "failed"})
+
+        data_list = body.get("data") or []
+        if query_status == "ok" and data_list:
+            entry = data_list[0]
+            return ThreatIntelResult(
+                matched=True,
+                indicator=search_term,
+                source="threatfox",
+                raw={
+                    "lookup_status": "ok",
+                    "query_status": query_status,
+                    "malware": entry.get("malware"),
+                    "malware_printable": entry.get("malware_printable"),
+                    "threat_type": entry.get("threat_type"),
+                    "confidence_level": entry.get("confidence_level"),
+                    "first_seen": entry.get("first_seen"),
+                    "last_seen": entry.get("last_seen"),
+                },
+            )
+
+        # query_status == "ok" with no matches, or any other non-error
+        # status ThreatFox returns - a real check was performed and came
+        # back clean, not a transport failure.
+        return ThreatIntelResult(
+            matched=False,
+            indicator=search_term,
+            source="threatfox",
+            raw={"lookup_status": "ok", "query_status": query_status},
         )
 
 
@@ -641,6 +845,83 @@ class CachedThreatIntelClient(ThreatIntelClient):
         except Exception:
             pass  # losing a cache write is low-stakes - never let it mask a real result
         return result
+
+
+class FallbackThreatIntelClient(ThreatIntelClient):
+    """Composes one primary `ThreatIntelClient` with an ordered list of
+    fallback clients - task 4.3's "local IOC fallback" (task-breakdown.md's
+    own wording), giving `AVAIL-1.2`'s degraded-mode requirement a real
+    mechanism beyond "retry": when the primary (normally `VirusTotal` via
+    `CachedThreatIntelClient`) comes back in a transport-degraded state
+    (`lookup_status` of `"timeout"`/`"rate_limited"`/`"failed"`), this tries
+    each fallback in order (normally `RealMalwareBazaarClient` then
+    `RealThreatFoxClient` - see each one's own docstring for why this
+    project's abuse.ch integration counts as a real, if less rate-limited,
+    external source rather than a fully offline static dataset: both their
+    APIs now mandate an `Auth-Key`, confirmed directly against abuse.ch's
+    own current docs, which `trimester-plan.md`'s earlier "static IOC
+    cache" language predates and task-breakdown.md's later "via free
+    Auth-Key" wording supersedes).
+
+    **The real distinction this class has to make, not just "try the next
+    one on any non-match"**: a fallback's own `lookup_status` of
+    `"no_indicator"` (it has nothing relevant to check at all - e.g.
+    `RealMalwareBazaarClient` given only an `ip`, no `hash`) is NOT the same
+    as a real, if clean, check (`"ok"`, matched or not) or a real failure
+    (`"timeout"`/`"rate_limited"`/`"failed"`). A `"no_indicator"` fallback is
+    skipped entirely (it contributes nothing, so trying the next fallback is
+    correct); an `"ok"` fallback result is returned immediately (a real
+    check was performed - don't keep asking other sources once one
+    actually answered); a degraded fallback result is remembered as the
+    current best answer but iteration continues to the next fallback.
+
+    If every fallback either skips (`"no_indicator"`) or degrades, and none
+    produced a real `"ok"` result, this returns the LAST fallback's own
+    degraded result if at least one fallback was actually relevant to the
+    indicators given (more current/informative than the primary's own,
+    earlier failure), or - if no fallback had anything relevant to check at
+    all - the primary's own original degraded result, unchanged. Either way,
+    this never raises and never fabricates a match; the worst case is
+    exactly the same disclosed degraded-but-not-crashed state every real
+    `ThreatIntelClient` in this codebase already guarantees on its own.
+
+    Caching note: only the primary is expected to be wrapped in a
+    `CachedThreatIntelClient` (see `run_irdp.py`'s own wiring) - the
+    fallback clients are deliberately NOT cached here, to avoid a cache-key
+    collision risk (`OpenSearchThreatIntelCache`'s doc id is
+    `"{ioc_type}:{ioc_value}"`, with no per-source component, so a second
+    cache layer over a DIFFERENT source for the same ioc_type/value could
+    silently shadow or be shadowed by the primary's own cached entry). Out
+    of scope for this task to fix; disclosed here rather than silently
+    wrapping a second client in the same shared cache.
+    """
+
+    DEGRADED_STATUSES = frozenset({"timeout", "rate_limited", "failed"})
+
+    def __init__(self, primary: ThreatIntelClient, fallbacks: List[ThreatIntelClient]) -> None:
+        self.primary = primary
+        self.fallbacks = fallbacks
+
+    @classmethod
+    def _is_degraded(cls, result: ThreatIntelResult) -> bool:
+        status = (result.raw or {}).get("lookup_status") if result else None
+        return status in cls.DEGRADED_STATUSES
+
+    def lookup(self, indicators: Dict[str, Any]) -> ThreatIntelResult:
+        primary_result = self.primary.lookup(indicators)
+        if not self._is_degraded(primary_result):
+            return primary_result
+
+        last_result = primary_result
+        for fallback in self.fallbacks:
+            fb_result = fallback.lookup(indicators)
+            status = (fb_result.raw or {}).get("lookup_status")
+            if status == "no_indicator":
+                continue
+            last_result = fb_result
+            if status == "ok":
+                return fb_result
+        return last_result
 
 
 # ---------------------------------------------------------------------------
@@ -1120,6 +1401,140 @@ class OpenSearchNetworkSignalSource(NetworkSignalSource):
 
 
 # ---------------------------------------------------------------------------
+# Zero-day signal seam (task 3.3b; task-breakdown.md's own "DECIDED: in
+# scope" note) - mirrors NetworkSignalSource/ThreatIntelClient's exact
+# pattern: one ABC, one real implementation (loads the trained
+# IsolationForest from pipeline.training.zero_day's own registry, never
+# retrains/touches training code), one no-op default, one fake for tests.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ZeroDayResult:
+    """One zero-day check's outcome. Deliberately minimal, mirroring
+    NetworkSignalResult's own shape:
+
+    matched - True iff the entity's own FEATURE_COLUMNS vector was judged
+              anomalous against the benign-only-trained IsolationForest
+              (pipeline.training.zero_day.CHOSEN_CONTAMINATION's own
+              decision boundary). False (not None) is the normal
+              "checked, clean" result.
+    score   - the real, signed IsolationForest anomaly score
+              (pipeline.training.zero_day.anomaly_score()'s own convention:
+              higher = more anomalous, no fixed bound) - for the dashboard
+              note and audit trail. None when matched is False.
+    source  - free-text provenance ("isolation_forest" for a real check,
+              "fake" for test fixtures) - never used for control flow.
+    raw     - reserved for future detail (mirrors ThreatIntelResult/
+              NetworkSignalResult's own "detail lives in raw" convention) -
+              currently always None; this model has no per-heuristic
+              breakdown the way network's three heuristics do.
+    """
+
+    matched: bool
+    score: Optional[float] = None
+    source: str = "unknown"
+    raw: Optional[Dict[str, Any]] = None
+
+
+class ZeroDaySource(ABC):
+    """Abstract zero-day check, mirroring NetworkSignalSource exactly."""
+
+    @abstractmethod
+    def check(self, ml_detection: Dict[str, Any]) -> ZeroDayResult:
+        """Check `ml_detection` (the SAME ai-rdr-ml-detections-*-shaped dict
+        fuse()'s own first argument already is - backend/ml_scoring.py's
+        score_windows() already denormalizes every FEATURE_COLUMNS value
+        onto it, task "human-feedback training loop", 2026-10-15) for
+        zero-day anomaly. Must return a ZeroDayResult, never raise for an
+        ordinary "nothing suspicious" result (only for a genuine backend
+        failure - same never-raise discipline every other real client in
+        this codebase already follows)."""
+
+
+class NullZeroDaySource(ZeroDaySource):
+    """Real, no-op `ZeroDaySource` implementation - mirrors
+    NullNetworkSignalSource/NullThreatIntelClient exactly. Always returns
+    an unmatched result, so every real fused result produced through this
+    source is identical to pre-task-3.3b behavior."""
+
+    def check(self, ml_detection: Dict[str, Any]) -> ZeroDayResult:
+        return ZeroDayResult(matched=False, source="none configured")
+
+
+# Lazily resolved at import time (not inside the class, so a test can
+# monkeypatch ZERO_DAY_REGISTRY_DIR before constructing
+# SklearnZeroDaySource, same seam style backend/ml_scoring.py's own
+# REGISTRY_DIR constant already gives callers).
+_ZERO_DAY_MODEL_VERSION = "v1"
+ZERO_DAY_REGISTRY_DIR = Path(__file__).resolve().parent.parent / "models" / "zero_day_registry" / _ZERO_DAY_MODEL_VERSION
+
+
+class SklearnZeroDaySource(ZeroDaySource):
+    """Real, LIVE-DEFAULT implementation - loads the trained IsolationForest
+    from `pipeline.training.zero_day`'s own registry (joblib, read-only;
+    never retrains or touches training code, same read-only discipline
+    `backend/ml_scoring.py`'s own `_load_models()` already follows for the
+    main ensemble) and scores `ml_detection`'s own `FEATURE_COLUMNS` values.
+
+    **Real, disclosed evaluation finding** (see `pipeline/training/
+    zero_day.py`'s own module/function docstrings and `planning/
+    zero-day-layer-spec.md` for the full writeup): separation between real
+    ransomware and real benign held-out test rows is MUCH weaker in the
+    live-telemetry-shaped feature subspace (no real `entropy_score` - true
+    of all live production data) than in the offline-research-dataset-only
+    rich subspace. This is a genuine, modest, best-effort third signal in
+    production - not a strong standalone detector - matching
+    task-breakdown.md S3.3b's own explicit "best-effort, lower priority"
+    framing exactly, not oversold here.
+
+    Missing `FEATURE_COLUMNS` values in `ml_detection` (any live window
+    that doesn't carry byte-level entropy - the normal case, not an error)
+    become real NaN, never imputed - same "preserve real NaNs, IsolationForest
+    handles them natively (confirmed directly, sklearn>=1.4)" discipline
+    `pipeline/training/model.py`'s own module docstring already established
+    for RF/XGBoost.
+    """
+
+    def __init__(self, model_dir: Optional[str] = None) -> None:
+        self.model_dir = model_dir or str(ZERO_DAY_REGISTRY_DIR)
+        self._clf = None  # lazy-loaded on first check(), not at construction
+
+    def _load(self):
+        if self._clf is None:
+            import joblib  # lazy import - see OpenSearchThreatIntelCache's own convention
+
+            self._clf = joblib.load(f"{self.model_dir}/isolation_forest.joblib")
+        return self._clf
+
+    def check(self, ml_detection: Dict[str, Any]) -> ZeroDayResult:
+        from pipeline.training.dataset import FEATURE_COLUMNS
+        from pipeline.training.zero_day import anomaly_score
+
+        try:
+            clf = self._load()
+        except OSError:
+            # Model artifact not present on this host - degrade to clean,
+            # same "no data yet" convention every other real client in this
+            # codebase follows, never a crash.
+            return ZeroDayResult(matched=False, source="isolation_forest", raw={"error": "model not loaded"})
+
+        row = [ml_detection.get(col) for col in FEATURE_COLUMNS]
+        import numpy as np  # lazy import - only needed on this real-scoring path
+
+        X = np.array([row], dtype="float64")
+        matched = bool(clf.predict(X)[0] == -1)
+        score = float(anomaly_score(clf, X)[0])
+
+        return ZeroDayResult(
+            matched=matched,
+            score=score if matched else None,
+            source="isolation_forest",
+            raw=None,
+        )
+
+
+# ---------------------------------------------------------------------------
 # The fusion rule itself
 # ---------------------------------------------------------------------------
 
@@ -1129,6 +1544,7 @@ def fuse(
     threat_intel_result: Optional[ThreatIntelResult],
     honey_file_triggered: bool = False,
     network_signal_result: Optional[NetworkSignalResult] = None,
+    zero_day_result: Optional[ZeroDayResult] = None,
 ) -> Dict[str, Any]:
     """The core corroboration-table fusion rule (planning/risk-fusion-spec.md
     - designed here, not extracted from the SDD, which gives no formula for
@@ -1189,6 +1605,38 @@ def fuse(
     extension, not a redesign; every existing caller/test keeps working
     unchanged.
 
+    `zero_day_result` (task 3.3b, optional, default None) adds a FOURTH
+    corroboration rule, applied AFTER network's own adjustment above (a
+    fixed, disclosed evaluation order - not evaluated independently against
+    the original ml+ti base tier - so the combined effect of both extra
+    signals is deterministic, not order-ambiguous):
+
+        - Unlike network, a zero-day match CAN promote a `low` base tier on
+          its own, straight to `medium` - task-breakdown.md S3.3b's own
+          explicit purpose ("for the case where neither [honey-file nor
+          RF/XGBoost] fires but behavior still deviates from baseline") is
+          BY DEFINITION the case where risk_tier is already `low` here; a
+          rule that excluded `low` (matching network's own rule) would make
+          this signal permanently inert, never doing anything useful.
+        - A zero-day match against an already-escalated (`medium`/`high`)
+          tier (whether from ML/threat-intel directly, or already bumped by
+          network's own adjustment) escalates exactly one more step,
+          capped at `critical` - same corroboration-bonus shape network's
+          own rule already uses.
+        - This is a real, disclosed, best-effort signal, not a strong
+          standalone detector - see `SklearnZeroDaySource`'s own class
+          docstring and `planning/zero-day-layer-spec.md` for the real,
+          honest evaluation numbers behind this design (separation is much
+          weaker in the live-telemetry-shaped feature subspace than in the
+          offline-research-dataset-only rich subspace) - the one-step-only
+          escalation shape here is deliberately conservative because of
+          that, matching S3.3b's own "best-effort, lower priority" framing.
+
+    When `zero_day_result` is None (the default), the tier decision and
+    every output field are byte-for-byte identical to this function's
+    pre-task-3.3b behavior - same strict backward-compatible extension
+    guarantee as network_signal_result's own.
+
     Returns one dict carrying BOTH output shapes the spec describes, under
     unambiguous, distinctly-named keys so a caller can't confuse them:
 
@@ -1246,6 +1694,21 @@ def fuse(
     # risk_tier == "low" or "critical": no change (floor and ceiling of the
     # lattice respectively) - see docstring.
 
+    # Task 3.3b's own escalation rule - see fuse()'s own docstring for the
+    # full reasoning. Applied AFTER network's own adjustment above (fixed,
+    # disclosed evaluation order). Unlike network, zero-day CAN promote a
+    # `low` base tier on its own - by definition the only case where this
+    # signal has any point at all (S3.3b's own "catches what else misses"
+    # purpose).
+    zero_day_matched = bool(zero_day_result and zero_day_result.matched)
+    if zero_day_matched and risk_tier == "low":
+        risk_tier = "medium"
+    elif zero_day_matched and risk_tier == "medium":
+        risk_tier = "high"
+    elif zero_day_matched and risk_tier == "high":
+        risk_tier = "critical"
+    # risk_tier == "critical": no change - nothing higher to escalate to.
+
     arm_signals: List[str] = []
     if ml_above_threshold:
         arm_signals.append("ml_anomaly")
@@ -1253,6 +1716,8 @@ def fuse(
         arm_signals.append("threat_intel")
     if network_matched:
         arm_signals.append("network_signal")
+    if zero_day_matched:
+        arm_signals.append("zero_day_anomaly")
 
     entity = f"{host_id}:{process_id}" if (host_id and process_id is not None) else host_id
 
@@ -1307,6 +1772,20 @@ def fuse(
                 ),
             }
         )
+    # Task 3.3b - a 5th "Zero-Day" slot, same conditional-append backward-
+    # compatibility convention as the Network slot above.
+    if zero_day_result is not None:
+        dashboard_signals.append(
+            {
+                "label": "Zero-Day",
+                "v": 1.0 if zero_day_matched else 0.0,
+                "note": (
+                    f"unsupervised anomaly score={zero_day_result.score:.3f}"
+                    if zero_day_matched and zero_day_result.score is not None
+                    else "no zero-day anomaly observed"
+                ),
+            }
+        )
 
     # --- fusion_line: templated, no LLM call ---
     ml_phrase = (
@@ -1315,18 +1794,27 @@ def fuse(
     ti_phrase = (
         f"corroborated by a known-bad X-Force match on {indicator}" if matched else "no threat-intel match"
     )
-    fusion_line = f"{ml_phrase}; {ti_phrase} -> risk_tier: {risk_tier}."
-    # Same backward-compatibility rule as dashboard_signals above - the
-    # network clause is only appended to fusion_line when a caller actually
-    # passed a network_signal_result; the default-None case produces the
-    # exact same string as before task 2.7.
+    # Built incrementally so omitting network_signal_result/zero_day_result
+    # (the default, None) reproduces the exact pre-task-2.7 two-clause
+    # string byte-for-byte - same backward-compatibility rule as
+    # dashboard_signals above, generalized to a 4th optional clause instead
+    # of re-duplicating the whole f-string per combination.
+    fusion_phrases = [ml_phrase, ti_phrase]
     if network_signal_result is not None:
         network_phrase = (
             f"network-layer match on {network_indicator}"
             if network_matched
             else "no network-layer anomaly observed"
         )
-        fusion_line = f"{ml_phrase}; {ti_phrase}; {network_phrase} -> risk_tier: {risk_tier}."
+        fusion_phrases.append(network_phrase)
+    if zero_day_result is not None:
+        zero_day_phrase = (
+            f"unsupervised zero-day anomaly (score={zero_day_result.score:.3f})"
+            if zero_day_matched and zero_day_result.score is not None
+            else "no zero-day anomaly observed"
+        )
+        fusion_phrases.append(zero_day_phrase)
+    fusion_line = f"{'; '.join(fusion_phrases)} -> risk_tier: {risk_tier}."
 
     return {
         # ARM trigger-payload fields

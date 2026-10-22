@@ -29,6 +29,7 @@ the problem instead of manufacturing structure it doesn't need.
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
@@ -38,13 +39,17 @@ import re
 
 import joblib
 import pandas as pd
+import pandera.pandas as pa
 import polars as pl
 
 from backend.irdp.event_source import RawEvent
 from backend.irdp.normalize import _infer_tier1_event_type
+from pipeline.features.schema import validate_live_features
 from pipeline.features.windowing import build_feature_windows
 from pipeline.training.dataset import FEATURE_COLUMNS, to_feature_matrix
 from pipeline.training.model import DEFAULT_THRESHOLD, ensemble_proba
+
+log = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Registry / windowing constants
@@ -321,6 +326,31 @@ def score_windows(windows: pl.DataFrame, *, threshold: float = DEFAULT_THRESHOLD
     rf, xgb = _load_models()
     cols = FEATURE_COLUMNS + ["sample_id", "process_id", "window_index"]
     pdf = windows.select(cols).to_pandas()
+
+    # Task UT-ML-02 / "wire score_windows() to validate its input too" - the
+    # real model input-schema validation this live path was missing
+    # entirely (see pipeline/features/schema.py's live_feature_vector_schema
+    # for why the full, offline-training `feature_vector_schema` cannot be
+    # reused here unchanged). A validation failure must never crash this
+    # whole poll cycle over one malformed window (AVAIL-1.x degraded-mode
+    # convention, same as every other integration in this live pipeline) -
+    # the real offending row(s) are already logged in full detail inside
+    # validate_live_features() itself; here, just drop them and keep
+    # scoring every other, valid window in this same batch.
+    try:
+        pdf = validate_live_features(pdf)
+    except pa.errors.SchemaErrors as exc:
+        bad_indices = sorted(set(int(i) for i in exc.failure_cases["index"].dropna()))
+        log.error(
+            "score_windows() dropping %d malformed window(s) out of %d (row indices %s) - see the preceding validation-error log line for the real field/value detail",
+            len(bad_indices),
+            len(pdf),
+            bad_indices,
+        )
+        pdf = pdf.drop(index=bad_indices).reset_index(drop=True)
+        if pdf.empty:
+            return []
+
     X = to_feature_matrix(pdf)
     scores = ensemble_proba(rf, xgb, X)
 
