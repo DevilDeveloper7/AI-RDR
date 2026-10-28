@@ -36,6 +36,11 @@ export interface Trigger {
   process_id?: number | null;
   indicator?: string;
   honeyfile_triggered?: boolean;
+  // The touched decoy's real path, for honeyfile_triggered=true triggers
+  // (backend/playbooks.py's trigger.get("file_path")) - not a Honey
+  // Files-screen field, but how to cross-reference /api/actions for
+  // trigger history against the known paths GET /api/honeyfiles lists.
+  file_path?: string;
   source?: string;
   // ml_detection (task "human-feedback training loop") - the full
   // feature vector, present only for ML-anomaly-sourced triggers.
@@ -131,4 +136,76 @@ export interface StorageHealth {
   target_bytes: number;
   percent_used: number | null;
   status: 'ok' | 'warning' | 'critical' | 'unknown';
+}
+
+// GET /api/system/health (task B1.4 - Integrations screen). Every field
+// is a real, live-checked status - see backend/system_health.py's module
+// docstring for exactly what each one checks and why no new credential
+// was needed for any of them.
+export interface SystemHealth {
+  opensearch: string; // "green" | "yellow" | "red" | "unreachable" | "unknown"
+  airdr_m2_service: string; // raw `systemctl is-active` output, or "unknown"
+  airdr_flask_service: string; // always "active" - this process answered
+  virustotal_api_key_configured: boolean;
+  pathpredict_wired: boolean;
+}
+
+// GET /api/threat-intel (task B1.2 - Threat Intelligence screen). Real
+// cached VirusTotal/local-fallback lookups (backend/risk_fusion.py's
+// OpenSearchThreatIntelCache) - reputation_tier is a disclosed threshold
+// mapping over the real xforce_score vendor-detection count, not a
+// fabricated field; see reputation_tier()'s own docstring.
+export interface ThreatIntelEntry {
+  ioc_type: string | null;
+  ioc_value: string | null;
+  matched: boolean;
+  indicator: string | null;
+  source: string | null;
+  xforce_score: number | null;
+  malware_family: string | null;
+  threat_category: string | null;
+  lookup_status: string | null;
+  cache_expiry: string | null;
+  reputation_tier: 'malicious' | 'suspicious' | 'clean' | 'unknown';
+}
+
+export interface ThreatIntelListResponse {
+  items: ThreatIntelEntry[];
+  total: number;
+}
+
+// GET /api/honeyfiles (task B1.3 - Honey Files screen). present=null
+// means "couldn't check" (no SSH access) - never fabricated as true/false.
+// Trigger history is NOT here - see Trigger's own file_path field (from
+// GET /api/actions) for that.
+export interface HoneyFileEntry {
+  path: string;
+  present: boolean | null;
+}
+
+export interface HoneyFileListResponse {
+  honeyfiles: HoneyFileEntry[];
+}
+
+// GET /api/alerts/<id>/explanation (task B1.5 - SHAP Explanation screen).
+// Real attribution over the real RF+XGBoost ensemble
+// (backend/shap_explain.py) - available=false (never a fabricated
+// explanation) for a real action with no ML-sourced trigger.
+export interface ShapContribution {
+  feature: string;
+  label: string;
+  value: number | null;
+  shap_value: number;
+  direction: 'toward_ransomware' | 'toward_benign';
+}
+
+export interface AlertExplanation {
+  action_id: string;
+  available: boolean;
+  model?: string;
+  ransomware_probability?: number;
+  threshold?: number;
+  base_value?: number;
+  contributions?: ShapContribution[];
+  explanation_line?: string;
 }

@@ -55,6 +55,35 @@ scikit-learn>=1.5,<2.0
 xgboost>=2.0,<4.0
 joblib>=1.3,<2.0
 
+# backend/shap_explain.py (task B1.5, SHAP explanation endpoint) - combined
+# TreeExplainer attribution over the real rf/xgb ensemble, per
+# planning/shap-explainability-spec.md.
+#
+# EXACT pin, not a range - two real deploy failures found live,
+# 2026-10-28, chasing this:
+#   1. A loose >=0.49 floor let pip resolve 0.49.1 on airdr-detect
+#      (Python 3.10) vs. a much newer version in dev (no lockfile to
+#      pin the exact version) - 0.49.1's XGBTreeModelLoader does
+#      `float(learner_model_param["base_score"])` directly; XGBoost 3.x
+#      serializes base_score as a JSON-array string ("[5E-1]"), which a
+#      bare float() can't parse. Bisected the real fix: 0.51.0+ all
+#      parse it correctly.
+#   2. Raising the floor to match that fix (>=0.53) then failed to
+#      INSTALL at all on airdr-detect: shap dropped prebuilt wheels for
+#      Python 3.10 somewhere after 0.49.1 (0.51+ ships only
+#      cp312-abi3 - forward-compatible to 3.12+, never backward to
+#      3.10) - confirmed via pip's own "no matching distribution"
+#      error listing every available version, capped at 0.49.1. There
+#      is no installable shap version on this platform that doesn't
+#      have the base_score bug.
+# Fix: stay on 0.49.1 (confirmed installable on both airdr-detect's
+# Python 3.10 AND this project's dev Python) and patch the ONE actual
+# bug ourselves - backend/shap_explain.py's _patch_shap_xgboost_
+# base_score() fixes up shap's own decode_ubjson_buffer() output before
+# XGBTreeModelLoader ever sees it, rather than depending on a newer
+# shap release this platform can't install.
+shap==0.49.1
+
 # pipeline/features/schema.py (imported transitively via
 # pipeline/training/dataset.py) uses pandera for offline feature-quality
 # validation - pulled in even though ml_scoring.py never calls

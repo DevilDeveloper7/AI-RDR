@@ -5,24 +5,53 @@
 // pre-port version (useDashboardSummary, useActions, useStorageHealth),
 // only the JSX/classes changed.
 //
+// Honey Files/Systems Monitored KPI tiles (task B1.3/B1.4 follow-up) now
+// read real data via GET /api/honeyfiles and GET /api/system/health -
+// previously hardcoded "Not available yet" placeholders before those
+// backends existed. "Systems Monitored" counts the real, named
+// components GET /api/system/health actually checks (OpenSearch
+// cluster, the M2 service, this API process, VirusTotal/PathPredict
+// configuration) that are currently active/configured, out of the
+// total it knows about - not a count of physical hosts.
+//
 // Deliberately still NOT built: Honey-File Status card, Threat
-// Intelligence Context table, Recent Response Activity timeline, and the
-// Honey Files/Systems Monitored KPI tiles' real numbers - none have a
-// real backend data source yet (see HoneyFilesPage/ThreatIntelligencePage/
-// IntegrationsPage, which disclose this explicitly). Those two KPI tiles
-// render an explicit "Not available yet" placeholder, not a fabricated 0
-// or 6.
+// Intelligence Context table, Recent Response Activity timeline - see
+// HoneyFilesPage/ThreatIntelligencePage/IntegrationsPage for the real,
+// now-wired versions of that data; this page just doesn't have its own
+// summary widgets for them yet.
 import { useNavigate } from 'react-router-dom';
 
 import { detectionTypeLabel, SeverityBadge, StatusBadge } from '../components/Badges';
 import { PageHeader } from '../components/PageHeader';
 import { StatCard } from '../components/StatCard';
-import { useActions, useDashboardSummary, useStorageHealth } from '../lib/queries';
+import { useActions, useDashboardSummary, useHoneyFiles, useStorageHealth, useSystemHealth } from '../lib/queries';
+
+function honeyFilesKpi(data: ReturnType<typeof useHoneyFiles>['data']): string {
+  if (!data) return '…';
+  const total = data.honeyfiles.length;
+  if (data.honeyfiles.every((h) => h.present === null)) return 'Unknown';
+  const present = data.honeyfiles.filter((h) => h.present === true).length;
+  return `${present}/${total}`;
+}
+
+function systemsMonitoredKpi(data: ReturnType<typeof useSystemHealth>['data']): string {
+  if (!data) return '…';
+  const checks = [
+    data.opensearch === 'green' || data.opensearch === 'yellow',
+    data.airdr_m2_service === 'active',
+    data.airdr_flask_service === 'active',
+    data.virustotal_api_key_configured,
+    data.pathpredict_wired,
+  ];
+  return `${checks.filter(Boolean).length}/${checks.length}`;
+}
 
 export function DashboardPage() {
   const navigate = useNavigate();
   const summary = useDashboardSummary();
   const feed = useActions({ limit: 5 });
+  const honeyFiles = useHoneyFiles();
+  const systemHealth = useSystemHealth();
 
   return (
     <section className="screen">
@@ -35,8 +64,12 @@ export function DashboardPage() {
           value={summary.isLoading ? '…' : summary.data?.critical_alerts_count}
           crit
         />
-        <StatCard label="Honey Files" value="Not available yet" muted />
-        <StatCard label="Systems Monitored" value="Not available yet" muted />
+        <StatCard label="Honey Files" value={honeyFiles.isLoading ? '…' : honeyFilesKpi(honeyFiles.data)} muted />
+        <StatCard
+          label="Systems Monitored"
+          value={systemHealth.isLoading ? '…' : systemsMonitoredKpi(systemHealth.data)}
+          muted
+        />
       </div>
 
       {summary.error && <p className="mb-4" style={{ color: 'var(--primary-red)', fontSize: 14 }}>{summary.error.message}</p>}

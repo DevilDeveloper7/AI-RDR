@@ -88,6 +88,39 @@ gated and why):
                                         "unknown") for this project's own
                                         ai-rdr-* index footprint.
                                         [auth required, any role]
+  GET  /api/system/health            - task B1.4: real component status
+                                        (opensearch cluster health,
+                                        airdr_m2_service, airdr_flask_
+                                        service, virustotal_api_key_
+                                        configured, pathpredict_wired) -
+                                        see backend/system_health.py's
+                                        module docstring.
+                                        [auth required, any role]
+  GET  /api/threat-intel[?limit=&offset=] - task B1.2: real cached
+                                        VirusTotal/local-fallback lookups
+                                        (backend/risk_fusion.py's
+                                        OpenSearchThreatIntelCache), each
+                                        with a disclosed reputation_tier
+                                        mapping - see that module's
+                                        reputation_tier() docstring.
+                                        [auth required, any role]
+  GET  /api/honeyfiles             - task B1.3: the 7 known decoy files
+                                        on airdr-target, reported as a
+                                        deployed-via-Ansible fact, never
+                                        a live SSH probe (checking a
+                                        honeypot IS the attack
+                                        signature - see
+                                        backend/honeyfiles.py's module
+                                        docstring for the real incident
+                                        that proved it).
+                                        [auth required, any role]
+  GET  /api/alerts/<id>/explanation  - task B1.5: real SHAP attribution
+                                        over the real RF+XGBoost ensemble
+                                        (backend/shap_explain.py) -
+                                        available=false (not a 404) for
+                                        a real action with no ML-sourced
+                                        trigger.
+                                        [auth required, any role]
   GET  /api/events/stream            - task B0.3: SSE live-update nudge
                                         ({"type": "action_created"|
                                         "action_updated", "action_id":
@@ -117,13 +150,21 @@ from .arm import ARM, ActionStore, OpenSearchActionStore, OpenSearchResponseAudi
 from .auth import DEFAULT_USERS_PATH, InMemoryUserStore, UserStore, YamlUserStore, decode_token, issue_token, verify_password
 from .detections import DetectionStore, InMemoryDetectionStore, OpenSearchDetectionStore
 from .events import EventBus
+from .honeyfiles import StaticHoneyFileReader
 from .host_controller import HostController, SSHHostController
 from .irdp.writer import EventWriter, OpenSearchEventWriter
 from .live_ingest import LiveWindowBuffer, ingest_raw_alert
 from .m2_client import M2Client, RealM2Client
 from .pathpredict import IncidentTrackerStore, OpenSearchIncidentTrackerStore, OpenSearchPathPredictWriter, PathPredictWriter
-from .risk_fusion import InProcessTriggerSender
+from . import shap_explain
+from .risk_fusion import (
+    InProcessTriggerSender,
+    NullThreatIntelListingReader,
+    OpenSearchThreatIntelListingReader,
+    ThreatIntelListingReader,
+)
 from .storage_health import NullStorageHealthReader, OpenSearchStorageHealthReader, StorageHealthReader
+from .system_health import LocalSystemHealthReader, NullSystemHealthReader, SystemHealthReader
 
 
 def _default_controller() -> HostController:
@@ -421,6 +462,52 @@ def _default_storage_health_reader() -> Optional[StorageHealthReader]:
     )
 
 
+def _default_system_health_reader() -> Optional[SystemHealthReader]:
+    # Task B1.4 (Integrations screen) - deliberately reuses
+    # STORAGE_HEALTH_OPENSEARCH_* (never provisions a new credential - its
+    # indices_monitor/cluster_monitor scope already covers _cluster/health,
+    # confirmed before writing this) rather than a dedicated one, unlike
+    # every OTHER _default_*() credential split in this file: there's no
+    # least-privilege reason to separate "read index stats" from "read
+    # cluster status" when they're the same read-only scope against the
+    # same cluster. None only when storage-health itself isn't configured
+    # either - create_app()'s own NullSystemHealthReader() fallback means
+    # that's every component reported "unknown", not a crash.
+    host = os.environ.get("STORAGE_HEALTH_OPENSEARCH_HOST")
+    username = os.environ.get("STORAGE_HEALTH_OPENSEARCH_USER")
+    password = os.environ.get("STORAGE_HEALTH_OPENSEARCH_PASSWORD")
+    if not (host and username and password):
+        return None
+    return LocalSystemHealthReader(
+        opensearch_host=host,
+        opensearch_username=username,
+        opensearch_password=password,
+        opensearch_port=int(os.environ.get("STORAGE_HEALTH_OPENSEARCH_PORT", "9200")),
+    )
+
+
+def _default_threat_intel_listing_reader() -> Optional[ThreatIntelListingReader]:
+    # Task B1.2 (Threat Intelligence screen) - deliberately a NEW,
+    # separately-provisioned, READ-ONLY credential
+    # (THREAT_INTEL_READ_OPENSEARCH_*), never threat_intel_cache_role's own
+    # write-capable one run_irdp.py's live poll path uses - same
+    # least-privilege read/write split as ML_DETECTIONS_READ_OPENSEARCH_*
+    # vs IRDP_OPENSEARCH_* above. None when the 3 required env vars
+    # aren't set - create_app()'s own NullThreatIntelListingReader()
+    # fallback means an empty, honest listing, never a crash.
+    host = os.environ.get("THREAT_INTEL_READ_OPENSEARCH_HOST")
+    username = os.environ.get("THREAT_INTEL_READ_OPENSEARCH_USER")
+    password = os.environ.get("THREAT_INTEL_READ_OPENSEARCH_PASSWORD")
+    if not (host and username and password):
+        return None
+    return OpenSearchThreatIntelListingReader(
+        host=host,
+        username=username,
+        password=password,
+        port=int(os.environ.get("THREAT_INTEL_READ_OPENSEARCH_PORT", "9200")),
+    )
+
+
 def create_app(
     controller: Optional[HostController] = None,
     arm_instance: Optional[ARM] = None,
@@ -435,6 +522,8 @@ def create_app(
     jwt_secret_key: Optional[str] = None,
     event_bus: Optional[EventBus] = None,
     storage_health_reader: Optional[StorageHealthReader] = None,
+    system_health_reader: Optional[SystemHealthReader] = None,
+    threat_intel_listing_reader: Optional[ThreatIntelListingReader] = None,
     **arm_kwargs: Any,
 ) -> Flask:
     """Build the Flask app. Tests should pass a fake `controller` (see
@@ -553,6 +642,27 @@ def create_app(
     # degraded mode - never a 503, same "harmless empty/unknown read
     # path" convention as live_detection_store just above).
     live_storage_health_reader = storage_health_reader or _default_storage_health_reader() or NullStorageHealthReader()
+
+    # Integrations panel (task B1.4) - always a real, non-None reader
+    # (falls back to NullSystemHealthReader, every component "unknown" -
+    # same harmless degraded-mode convention as every other reader above).
+    live_system_health_reader = system_health_reader or _default_system_health_reader() or NullSystemHealthReader()
+
+    # Threat Intelligence panel (task B1.2) - always a real, non-None
+    # reader (falls back to NullThreatIntelListingReader, an honest empty
+    # listing - same harmless degraded-mode convention as every other
+    # reader above).
+    live_threat_intel_listing_reader = (
+        threat_intel_listing_reader or _default_threat_intel_listing_reader() or NullThreatIntelListingReader()
+    )
+
+    # Honey Files panel (task B1.3) - deliberately NOT an SSH probe (see
+    # backend/honeyfiles.py's own module docstring for the real incident
+    # this caused live, 2026-10-28, when it was one: checking a
+    # honeypot's contents is indistinguishable from an attacker doing
+    # the same thing, so it was setting off its own alarm on every
+    # dashboard page load).
+    live_honeyfile_reader = StaticHoneyFileReader()
 
     @app.post("/api/auth/login")
     def login() -> Any:
@@ -792,6 +902,71 @@ def create_app(
         # storage_health.py's own NullStorageHealthReader for the
         # unconfigured-degraded-mode case (status="unknown", not 0%).
         return jsonify(live_storage_health_reader.get_storage_health())
+
+    @app.get("/api/system/health")
+    @require_auth()
+    def system_health() -> Any:
+        # Task B1.4 - the Integrations screen's real backend support. Real,
+        # live-checked component status (OpenSearch cluster health, the
+        # local airdr-m2.service/this process itself, VirusTotal/PathPredict
+        # configuration presence) - never a fabricated "all green" status;
+        # see system_health.py's own module docstring for what each
+        # component actually checks and why no new credential was needed.
+        return jsonify(live_system_health_reader.get_system_health())
+
+    @app.get("/api/threat-intel")
+    @require_auth()
+    def threat_intel() -> Any:
+        # Task B1.2 - real, live-cached VirusTotal/local-fallback lookups
+        # (backend/risk_fusion.py's OpenSearchThreatIntelCache - never
+        # fabricated). `reputation_tier` is a disclosed threshold mapping
+        # over VirusTotal's real vendor-detection count, not an
+        # authoritative VT field - see risk_fusion.py's own docstring.
+        try:
+            limit = int(request.args.get("limit", 50))
+        except (TypeError, ValueError):
+            limit = 50
+        limit = max(1, min(limit, 500))
+        try:
+            offset = int(request.args.get("offset", 0))
+        except (TypeError, ValueError):
+            offset = 0
+        offset = max(0, offset)
+        result = live_threat_intel_listing_reader.list(limit=limit, offset=offset)
+        return jsonify(result)
+
+    @app.get("/api/honeyfiles")
+    @require_auth()
+    def honeyfiles() -> Any:
+        # Task B1.3 - the 7 known decoy files on airdr-target, reported
+        # as a deployed-via-Ansible fact, deliberately NOT a live SSH
+        # probe (see backend/honeyfiles.py's own module docstring for
+        # the real incident that taught us why - checking a honeypot
+        # sets it off). Trigger history is NOT here - that's
+        # GET /api/actions' own trigger.file_path field (the raw trigger
+        # payload's real name - backend/playbooks.py maps it to
+        # "honeyfile_path" only on the AICM case's own campaign-linking
+        # context, a separate copy).
+        return jsonify({"honeyfiles": live_honeyfile_reader.list_honeyfiles()})
+
+    @app.get("/api/alerts/<action_id>/explanation")
+    @require_auth()
+    def alert_explanation(action_id: str) -> Any:
+        # Task B1.5 - real SHAP attribution over the real RF+XGBoost
+        # ensemble (backend/shap_explain.py), computed lazily from this
+        # action's own stored trigger.ml_detection feature vector -
+        # never a fabricated explanation. 404 when the action itself
+        # doesn't exist; a real action with no ML-sourced trigger (e.g.
+        # a pure honey-file access) returns available=false, not a 404
+        # - the action genuinely exists, there's just nothing to explain.
+        record = arm.store.get(action_id)
+        if record is None:
+            return jsonify({"error": "action not found"}), 404
+        ml_detection = (record.get("trigger") or {}).get("ml_detection")
+        explanation = shap_explain.explain(ml_detection)
+        if explanation is None:
+            return jsonify({"action_id": action_id, "available": False})
+        return jsonify({"action_id": action_id, "available": True, **explanation})
 
     @app.get("/api/events/stream")
     @require_auth()

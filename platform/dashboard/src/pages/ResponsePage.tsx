@@ -30,7 +30,7 @@ import { useNavigate, useParams } from 'react-router-dom';
 
 import { SeverityBadge, StatusBadge } from '../components/Badges';
 import { PageHeader } from '../components/PageHeader';
-import { useAction, useApproveAction, useDenyAction, useUndoAction } from '../lib/queries';
+import { useAction, useAlertExplanation, useApproveAction, useDenyAction, useUndoAction } from '../lib/queries';
 
 const DENIAL_REASONS = [
   { value: 'false_positive', label: 'False positive - the detection itself was wrong' },
@@ -51,10 +51,38 @@ const FEATURE_LABELS: Record<string, string> = {
 
 const FEATURE_ORDER = Object.keys(FEATURE_LABELS);
 
+// Ported from pipeline/features/event_categories.py's own BIT_NAMES - the
+// real bitmask vocabulary this backend's ML feature extraction uses, not
+// invented here. A raw integer like "2048" means nothing to an analyst;
+// this decodes it into the category names that bit actually represents.
+const EVENT_MASK_BITS: Array<[number, string]> = [
+  [1 << 0, 'File access'],
+  [1 << 1, 'File modify'],
+  [1 << 2, 'File delete'],
+  [1 << 3, 'Process spawn'],
+  [1 << 4, 'Process (other)'],
+  [1 << 5, 'Network'],
+  [1 << 6, 'Registry'],
+  [1 << 7, 'Crypto operation'],
+  [1 << 8, 'Thread control'],
+  [1 << 9, 'Service control'],
+  [1 << 10, 'Syscall (generic)'],
+  [1 << 11, 'Authentication'],
+  [1 << 12, 'Anomaly (other)'],
+];
+
+function decodeEventMask(mask: number): string {
+  const names = EVENT_MASK_BITS.filter(([bit]) => (mask & bit) !== 0).map(([, name]) => name);
+  return names.length ? names.join(', ') : 'None';
+}
+
 export function ResponsePage() {
   const { actionId } = useParams<{ actionId: string }>();
   const navigate = useNavigate();
   const { data: action, isLoading, error } = useAction(actionId);
+  // Called before any early return below (Rules of Hooks) - only
+  // actually fetches once action.trigger.ml_detection is present.
+  const explanation = useAlertExplanation(action?.trigger.ml_detection ? action.action_id : undefined);
 
   const approve = useApproveAction();
   const deny = useDenyAction();
@@ -116,16 +144,26 @@ export function ResponsePage() {
           <div className="pad">
             {mlDetection ? (
               <>
+                {explanation.data?.available && (
+                  <div className="note" style={{ marginBottom: 16 }}>
+                    <b>
+                      {((explanation.data.ransomware_probability ?? 0) * 100).toFixed(0)}% ransomware likelihood
+                    </b>{' '}
+                    <span className="mut">
+                      ({explanation.data.model}, flags at {((explanation.data.threshold ?? 0) * 100).toFixed(0)}%)
+                    </span>
+                    <p style={{ margin: '6px 0 0' }}>{explanation.data.explanation_line}</p>
+                  </div>
+                )}
                 <dl className="evid">
                   {FEATURE_ORDER.filter((k) => mlDetection[k] !== undefined).map((k) => (
-                    <FeatureRow key={k} label={FEATURE_LABELS[k]} value={mlDetection[k]} />
+                    <FeatureRow key={k} feature={k} label={FEATURE_LABELS[k]} value={mlDetection[k]} />
                   ))}
                 </dl>
                 <div className="note" style={{ marginTop: 16 }}>
-                  Real feature vector from this alert's ML scoring window (backend/ml_scoring.py). No attribution/
-                  SHAP computation exists in this project yet -{' '}
+                  Real feature vector from this alert's ML scoring window (backend/ml_scoring.py) -{' '}
                   <button type="button" className="link" onClick={() => navigate(`/alerts/${action.action_id}/shap`)}>
-                    see why
+                    full per-feature attribution
                   </button>
                   .
                 </div>
@@ -231,7 +269,29 @@ export function ResponsePage() {
   );
 }
 
-function FeatureRow({ label, value }: { label: string; value: unknown }) {
+function FeatureRow({ feature, label, value }: { feature: string; label: string; value: unknown }) {
+  if (value === null || value === undefined) {
+    // entropy_score/encryption_rate genuinely aren't captured on the live
+    // path yet (no byte-level entropy capture - backend/ml_scoring.py's
+    // own docstring) - say that plainly instead of printing the literal
+    // string "null", which told a reader nothing.
+    return (
+      <>
+        <dt>{label}</dt>
+        <dd className="mut">Not captured (no live byte-level capture yet)</dd>
+      </>
+    );
+  }
+  if (feature === 'event_mask' && typeof value === 'number') {
+    return (
+      <>
+        <dt>{label}</dt>
+        <dd>
+          {decodeEventMask(value)} <span className="mono mut" style={{ fontSize: 12 }}>({value})</span>
+        </dd>
+      </>
+    );
+  }
   return (
     <>
       <dt>{label}</dt>

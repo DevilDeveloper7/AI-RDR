@@ -17,7 +17,7 @@ import { Icon } from '../lib/icons';
 
 type Tone = 'crit' | 'high' | 'med' | 'ok' | 'info' | 'gr';
 
-function Tag({ tone, icon, children }: { tone: Tone; icon?: string; children: React.ReactNode }) {
+export function Tag({ tone, icon, children }: { tone: Tone; icon?: string; children: React.ReactNode }) {
   return (
     <span className={`tag ${tone}`}>
       {icon && <Icon name={icon} />}
@@ -79,18 +79,29 @@ export function detectionTypeLabel(trigger: Trigger): string {
   return signals.join(', ') || '—';
 }
 
-// Used by the Threat Intelligence page (real `matched` boolean only - this
-// project's `ThreatIntelResult` has no 4-level reputation scale, so this
-// deliberately stays a 2-state badge rather than inventing
-// Malicious/Suspicious/Unknown/Clean gradations the backend can't back up).
-export function MatchBadge({ matched }: { matched: boolean }) {
-  return matched ? (
-    <Tag tone="crit" icon="alert">
-      Matched
-    </Tag>
-  ) : (
-    <Tag tone="ok" icon="check">
-      No match
+// Used by the Threat Intelligence page - task B1.2's real
+// `reputation_tier` mapping (backend/risk_fusion.py's reputation_tier(),
+// over VirusTotal's actual vendor-detection count), not a fabricated
+// scale: "unknown" is a real, honest state (no vendor-count data at all -
+// e.g. a local-fallback-sourced result), never silently shown as "clean".
+const REPUTATION_TONE: Record<string, Tone> = {
+  malicious: 'crit',
+  suspicious: 'med',
+  clean: 'ok',
+  unknown: 'gr',
+};
+
+const REPUTATION_ICON: Record<string, string> = {
+  malicious: 'alert',
+  suspicious: 'warn2',
+  clean: 'check',
+  unknown: 'minus',
+};
+
+export function ReputationBadge({ tier }: { tier: string }) {
+  return (
+    <Tag tone={REPUTATION_TONE[tier] ?? 'gr'} icon={REPUTATION_ICON[tier]}>
+      <span className="capitalize">{tier}</span>
     </Tag>
   );
 }

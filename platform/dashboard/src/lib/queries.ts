@@ -8,6 +8,7 @@ import { QueryClient, useMutation, useQuery, useQueryClient } from '@tanstack/re
 import { apiClient } from './apiClient';
 import type {
   ActionRecord,
+  AlertExplanation,
   DashboardSummary,
   Detection,
   ListActionsParams,
@@ -16,7 +17,10 @@ import type {
   ListDetectionsResponse,
   LoginResponse,
   MeResponse,
+  HoneyFileListResponse,
   StorageHealth,
+  SystemHealth,
+  ThreatIntelListResponse,
 } from './types';
 
 export const queryClient = new QueryClient();
@@ -97,6 +101,45 @@ export function useStorageHealth() {
     queryKey: ['storage-health'] as const,
     queryFn: () => apiClient.get<StorageHealth>('/api/system/storage-health'),
     refetchInterval: 60_000,
+  });
+}
+
+// GET /api/system/health (task B1.4/F1.7). 60s refetch, same reasoning as
+// useStorageHealth above - integration status doesn't need live-feed
+// freshness.
+export function useSystemHealth() {
+  return useQuery({
+    queryKey: ['system-health'] as const,
+    queryFn: () => apiClient.get<SystemHealth>('/api/system/health'),
+    refetchInterval: 60_000,
+  });
+}
+
+// GET /api/threat-intel (task B1.2/F1.5).
+export function useThreatIntel(params: { limit?: number; offset?: number } = {}) {
+  return useQuery({
+    queryKey: ['threat-intel', params] as const,
+    queryFn: () => apiClient.get<ThreatIntelListResponse>(`/api/threat-intel${toQueryString(params)}`),
+  });
+}
+
+// GET /api/honeyfiles (task B1.3/F1.6).
+export function useHoneyFiles() {
+  return useQuery({
+    queryKey: ['honeyfiles'] as const,
+    queryFn: () => apiClient.get<HoneyFileListResponse>('/api/honeyfiles'),
+  });
+}
+
+// GET /api/alerts/<id>/explanation (task B1.5/F1.8). retry: false - an
+// unknown action_id 404s and retrying won't change that, same reasoning
+// useMe() above already applies to its own non-2xx case.
+export function useAlertExplanation(actionId: string | undefined) {
+  return useQuery({
+    queryKey: ['alert-explanation', actionId] as const,
+    queryFn: () => apiClient.get<AlertExplanation>(`/api/alerts/${actionId}/explanation`),
+    enabled: !!actionId,
+    retry: false,
   });
 }
 

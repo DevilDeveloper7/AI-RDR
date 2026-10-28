@@ -30,6 +30,24 @@ const SAMPLE_ACTION = {
   allow_listed: false,
 };
 
+const SAMPLE_HONEYFILES = [
+  { path: '/srv/finance/Q3_2026_Payroll_Master.xlsx', present: true },
+  { path: '/srv/finance/Vendor_Payments_2026.xlsx', present: true },
+  { path: '/srv/finance/Executive_Compensation_2026.xlsx', present: true },
+  { path: '/srv/records/Employee_SSN_Records.pdf', present: true },
+  { path: '/srv/records/Client_Contracts_Signed.pdf', present: true },
+  { path: '/srv/records/patient_database_backup.sql', present: false },
+  { path: '/srv/records/customer_pii_export.sql', present: false },
+];
+
+const SAMPLE_SYSTEM_HEALTH = {
+  opensearch: 'green',
+  airdr_m2_service: 'active',
+  airdr_flask_service: 'active',
+  virustotal_api_key_configured: true,
+  pathpredict_wired: false,
+};
+
 async function mockAuthAndBackend(page: Page, { actions = [SAMPLE_ACTION] } = {}) {
   await page.route('**/api/auth/login', (route) =>
     route.fulfill({ json: { token: 'fake-test-token', username: 'test-analyst', role: 'analyst' } })
@@ -40,6 +58,11 @@ async function mockAuthAndBackend(page: Page, { actions = [SAMPLE_ACTION] } = {}
   await page.route('**/api/dashboard/summary', (route) =>
     route.fulfill({ json: { active_alerts_count: 3, critical_alerts_count: 2 } })
   );
+  // Honey Files / Systems Monitored KPI tiles (task B1.3/B1.4 follow-up)
+  // - real backends now exist, so these need fixture data too, same as
+  // every other real route mocked here.
+  await page.route('**/api/honeyfiles', (route) => route.fulfill({ json: { honeyfiles: SAMPLE_HONEYFILES } }));
+  await page.route('**/api/system/health', (route) => route.fulfill({ json: SAMPLE_SYSTEM_HEALTH }));
   await page.route('**/api/events/stream', (route) => route.abort());
   // RegExp, not a glob string: Playwright's glob "?" is a single-char
   // wildcard, not a literal query-string separator - a glob like
@@ -104,7 +127,7 @@ test('Alerts table shows an empty state when no alerts match', async ({ page }) 
   await expect(page.getByText('No alerts match these filters.')).toBeVisible();
 });
 
-test('Dashboard renders real KPI counts and an honest "not available" placeholder for the rest', async ({ page }) => {
+test('Dashboard renders real KPI counts for all four tiles', async ({ page }) => {
   await mockAuthAndBackend(page);
   await login(page);
   await page.goto('/');
@@ -113,11 +136,29 @@ test('Dashboard renders real KPI counts and an honest "not available" placeholde
   await expect(page.getByText('3', { exact: true })).toBeVisible();
   await expect(page.getByText('Critical Alerts')).toBeVisible();
   await expect(page.getByText('2', { exact: true })).toBeVisible();
-  // Honey Files / Systems Monitored have no real backend data source
-  // yet (B1.3/B1.4) - must show an explicit placeholder, never a
-  // fabricated number.
-  const unavailable = page.getByText('Not available yet');
-  await expect(unavailable).toHaveCount(2);
+  // Honey Files (task B1.3): 5 of the 7 known decoy files present=true
+  // in SAMPLE_HONEYFILES above.
+  await expect(page.getByText('Honey Files')).toBeVisible();
+  await expect(page.getByText('5/7', { exact: true })).toBeVisible();
+  // Systems Monitored (task B1.4): 4 of SAMPLE_SYSTEM_HEALTH's 5 checks
+  // are active/configured (pathpredict_wired is deliberately false).
+  await expect(page.getByText('Systems Monitored')).toBeVisible();
+  await expect(page.getByText('4/5', { exact: true })).toBeVisible();
+});
+
+test('Dashboard shows an honest "Unknown" for Honey Files when SSH can\'t check presence', async ({ page }) => {
+  await mockAuthAndBackend(page);
+  // Registered AFTER mockAuthAndBackend's own /api/honeyfiles route -
+  // Playwright tries the most-recently-registered matching route first,
+  // so this override actually wins.
+  await page.route('**/api/honeyfiles', (route) =>
+    route.fulfill({ json: { honeyfiles: SAMPLE_HONEYFILES.map((h) => ({ ...h, present: null })) } })
+  );
+  await login(page);
+  await page.goto('/');
+
+  await expect(page.getByText('Honey Files')).toBeVisible();
+  await expect(page.getByText('Unknown', { exact: true })).toBeVisible();
 });
 
 test('Dashboard Live Alert Feed links to the Response screen', async ({ page }) => {

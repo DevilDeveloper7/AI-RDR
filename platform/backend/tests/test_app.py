@@ -1048,6 +1048,72 @@ def test_storage_health_requires_auth():
 
 
 # ---------------------------------------------------------------------------
+# /api/alerts/<id>/explanation (task B1.5, planning/shap-explainability-
+# spec.md) - real SHAP attribution over the real RF+XGBoost ensemble.
+# backend/tests/test_shap_explain.py already covers the correctness
+# identity (efficiency property) against the real models directly; these
+# tests only check this route's own plumbing (404/available-false/auth).
+# ---------------------------------------------------------------------------
+
+_ML_DETECTION = {
+    "model_version": "v4",
+    "anomaly_score": 0.78,
+    "n_events": 340,
+    "file_mod_rate": 12.5,
+    "write_read_ratio": 4.1,
+    "rename_rate": 0.62,
+    "unique_extensions_touched": 5,
+    "event_mask": 7,
+    "entropy_score": 0.87,
+    "encryption_rate": 0.9,
+}
+
+
+def test_explanation_unknown_action_id_is_404(client):
+    assert client.get("/api/alerts/does-not-exist/explanation").status_code == 404
+
+
+def test_explanation_requires_auth():
+    app = create_app(controller=FakeHostController(), jwt_secret_key=TEST_JWT_SECRET_KEY)
+    app.config["TESTING"] = True
+    with app.test_client() as c:
+        assert c.get("/api/alerts/some-id/explanation").status_code == 401
+
+
+def test_explanation_available_false_for_a_trigger_with_no_ml_detection(client):
+    trigger_resp = client.post(
+        "/api/arm/trigger",
+        json={"host": "airdr-target", "entity": "app-shap1", "risk_tier": "critical", "process_id": 1},
+    )
+    action_id = trigger_resp.get_json()["action_id"]
+
+    body = client.get(f"/api/alerts/{action_id}/explanation").get_json()
+    assert body == {"action_id": action_id, "available": False}
+
+
+def test_explanation_available_true_for_an_ml_sourced_trigger(client):
+    trigger_resp = client.post(
+        "/api/arm/trigger",
+        json={
+            "host": "airdr-target",
+            "entity": "app-shap2",
+            "risk_tier": "critical",
+            "process_id": 2,
+            "signals": ["ml_anomaly"],
+            "ml_detection": _ML_DETECTION,
+        },
+    )
+    action_id = trigger_resp.get_json()["action_id"]
+
+    body = client.get(f"/api/alerts/{action_id}/explanation").get_json()
+    assert body["action_id"] == action_id
+    assert body["available"] is True
+    assert body["model"] == "rf_xgb_ensemble_v4"
+    assert len(body["contributions"]) == 8
+    assert isinstance(body["explanation_line"], str) and body["explanation_line"]
+
+
+# ---------------------------------------------------------------------------
 # /api/events/stream (task B0.3) - the real generator the route returns,
 # exercised directly (not through the WSGI test client's own response-
 # buffering, which would eagerly try to fully consume this intentionally

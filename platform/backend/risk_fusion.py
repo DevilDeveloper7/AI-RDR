@@ -30,6 +30,7 @@ makes a real HTTP call in this phase - both explicitly deferred to Phase B
 from __future__ import annotations
 
 import json
+import logging
 import statistics
 import threading
 import time
@@ -39,6 +40,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from pipeline.training.model import DEFAULT_THRESHOLD
+
+log = logging.getLogger(__name__)
 
 # risk_tier values that warrant notifying ARM at all - "low" is ARM's own
 # `logged_only` case (select_playbook() returns None for it, Table 6.4.1a's
@@ -766,6 +769,155 @@ class OpenSearchThreatIntelCache(ThreatIntelCache):
             # above. No raise_for_status() here (that's exactly the bug
             # being fixed).
             return
+
+
+def reputation_tier(xforce_score: Optional[int], matched: bool) -> str:
+    """Maps VirusTotal's real vendor-detection count (`xforce_score` -
+    legacy field name, see `OpenSearchThreatIntelCache`'s own docstring -
+    `last_analysis_stats.malicious`) onto a 4-level reputation scale for
+    the dashboard's Threat Intelligence screen (task B1.2). This is a
+    disclosed threshold DESIGN choice, not a value VirusTotal itself
+    returns - `ThreatIntelResult` only ever exposed a binary `matched`
+    flag before this; the thresholds below (0 / 1-3 / 4+) are a common,
+    reasonable VT-community heuristic, not an authoritative scale this
+    project invented data to support.
+
+    "unknown" when no vendor-count data exists at all (xforce_score is
+    None) - e.g. a result that came from the local IOC fallback
+    (MalwareBazaar/ThreatFox, task 4.3's local fallback) rather than
+    VirusTotal, which carries no comparable vendor-count field. Never
+    silently treated as "clean" - that would be fabricating a favorable
+    result for an indicator this project never actually scored.
+    """
+    if xforce_score is None:
+        return "unknown"
+    if not matched and xforce_score <= 0:
+        return "clean"
+    if xforce_score <= 3:
+        return "suspicious"
+    return "malicious"
+
+
+class ThreatIntelListingReader(ABC):
+    """Abstract read-only listing over cached threat-intel lookups - the
+    Threat Intelligence screen's real backend support (task B1.2). A
+    DIFFERENT concern from `ThreatIntelCache` (get/put by a single
+    (ioc_type, ioc_value) key, used by the live detection pipeline): this
+    lists/searches the whole cache for display, backed by a separate,
+    read-only credential (THREAT_INTEL_READ_OPENSEARCH_* - see
+    backend/app.py's `_default_threat_intel_listing_reader()`), never the
+    write-capable `threat_intel_cache_role` run_irdp.py's own pipeline
+    uses. One ABC, one real implementation, one null, mirroring every
+    other real-client ABC in this codebase.
+    """
+
+    @abstractmethod
+    def list(self, limit: int = 50, offset: int = 0) -> Dict[str, Any]:
+        """Returns {"items": [...], "total": int}. Each item is a plain
+        dict of the real cached fields (ioc_type, ioc_value, matched,
+        indicator, source, xforce_score, malware_family, threat_category,
+        lookup_status, cache_expiry, reputation_tier) - never raises for
+        an ordinary "can't reach the indexer" failure; degrades to an
+        empty, zero-total result, same never-raise discipline every other
+        real client here follows."""
+
+
+class NullThreatIntelListingReader(ThreatIntelListingReader):
+    """Real no-op - an empty, honest "no data" result. The live default
+    until THREAT_INTEL_READ_OPENSEARCH_* is configured."""
+
+    def list(self, limit: int = 50, offset: int = 0) -> Dict[str, Any]:
+        return {"items": [], "total": 0}
+
+
+class OpenSearchThreatIntelListingReader(ThreatIntelListingReader):
+    """Real implementation - `_search` against the same single,
+    non-rotating `ai-rdr-threat-intel-cache` index `OpenSearchThreatIntelCache`
+    writes (see its own docstring for why it's non-rotating), sorted by
+    `cache_expiry` descending as a recency proxy (the cache doc shape has
+    no separate "cached_at" field - a freshly-cached entry's expiry is
+    later than an old one's, assuming a consistent TTL, which this
+    project's own `CachedThreatIntelClient` call sites always use)."""
+
+    def __init__(
+        self,
+        host: str,
+        username: str,
+        password: str,
+        port: int = 9200,
+        index: str = "ai-rdr-threat-intel-cache",
+        verify_ssl: bool = False,
+        timeout: float = 10.0,
+    ) -> None:
+        self.host = host
+        self.username = username
+        self.password = password
+        self.port = port
+        self.index = index
+        self.verify_ssl = verify_ssl
+        self.timeout = timeout
+        import requests  # lazy import - see RealXForceClient's own convention
+
+        self._session = requests.Session()
+        self._session.auth = (username, password)
+        self._session.verify = verify_ssl
+
+    def list(self, limit: int = 50, offset: int = 0) -> Dict[str, Any]:
+        import requests  # lazy import - see RealXForceClient's own convention
+
+        try:
+            resp = self._session.get(
+                f"https://{self.host}:{self.port}/{self.index}/_search",
+                json={
+                    "from": offset,
+                    "size": limit,
+                    "sort": [{"cache_expiry": "desc"}],
+                },
+                timeout=self.timeout,
+            )
+        except requests.exceptions.Timeout:
+            log.warning("Threat-intel listing query timed out against %s:%s", self.host, self.port)
+            return {"items": [], "total": 0}
+        except requests.exceptions.RequestException:
+            log.warning("Threat-intel listing query failed against %s:%s", self.host, self.port)
+            return {"items": [], "total": 0}
+
+        if resp.status_code == 404:
+            # Index not created yet - cache is genuinely empty, not a
+            # failure (OpenSearchThreatIntelCache creates it lazily on
+            # first put()).
+            return {"items": [], "total": 0}
+        if resp.status_code >= 400:
+            log.warning("Threat-intel listing query returned HTTP %d", resp.status_code)
+            return {"items": [], "total": 0}
+
+        try:
+            body = resp.json()
+            hits = body["hits"]["hits"]
+            total = body["hits"]["total"]["value"]
+        except (ValueError, KeyError, TypeError):
+            log.warning("Threat-intel listing query returned an unparseable body")
+            return {"items": [], "total": 0}
+
+        items = []
+        for hit in hits:
+            doc = hit.get("_source", {})
+            items.append(
+                {
+                    "ioc_type": doc.get("ioc_type"),
+                    "ioc_value": doc.get("ioc_value"),
+                    "matched": bool(doc.get("matched", False)),
+                    "indicator": doc.get("indicator"),
+                    "source": doc.get("source"),
+                    "xforce_score": doc.get("xforce_score"),
+                    "malware_family": doc.get("malware_family"),
+                    "threat_category": doc.get("threat_category"),
+                    "lookup_status": doc.get("lookup_status"),
+                    "cache_expiry": doc.get("cache_expiry"),
+                    "reputation_tier": reputation_tier(doc.get("xforce_score"), bool(doc.get("matched", False))),
+                }
+            )
+        return {"items": items, "total": total}
 
 
 class CachedThreatIntelClient(ThreatIntelClient):
