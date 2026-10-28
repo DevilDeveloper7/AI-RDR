@@ -1,37 +1,41 @@
-// Severity/status badges shared by Alerts, Dashboard, and Response - task
-// F1.1/F1.2/F1.3. Severity colors match the real Figma design's own
-// coding (critical=red, high=orange, medium=amber/yellow, low=gray) -
-// confirmed via a direct image pull of the Alerts screen (node 43:1924),
-// since the Figma structured-data API was rate-limited (429, Figma's own
-// starter-plan API quota) at the time this was built; the image-export
-// endpoint is a separate quota and was available.
+// Severity/status/reputation badges shared across pages - task F1.1/
+// F1.2/F1.3, reskinned onto the team's M6 `.tag` design
+// (DevilDeveloper7/AI-RDR, m6/frontend/src/components/Badge.jsx) while
+// keeping every real export this project's pages already depend on
+// (SeverityBadge, StatusBadge, detectionTypeLabel) and their real backend
+// vocabulary unchanged:
 //
 // Status labels are the REAL backend vocabulary (pending_approval/
-// executed/denied/undone - backend/arm.py), NOT the design's own
+// executed/denied/undone - backend/arm.py), NOT the team design's own
 // mismatched state labels (Frozen·verifying/Thawed/Isolated/Acknowledged)
 // - planning/dashboard-implementation-task-breakdown.md's "Open
 // decisions" already settled this: using the design's labels here would
 // imply response states (freeze/thaw/isolate as independently-tracked
-// stages) the backend genuinely doesn't have. Colors still borrow the
-// design's visual language where a reasonable mapping exists.
+// stages) the backend genuinely doesn't have.
 import type { ActionStatus, Trigger } from '../lib/types';
+import { Icon } from '../lib/icons';
 
-const SEVERITY_STYLES: Record<string, string> = {
-  critical: 'bg-red-100 text-red-700',
-  high: 'bg-orange-100 text-orange-700',
-  medium: 'bg-amber-100 text-amber-700',
-  low: 'bg-gray-100 text-gray-600',
-};
+type Tone = 'crit' | 'high' | 'med' | 'ok' | 'info' | 'gr';
+
+function Tag({ tone, icon, children }: { tone: Tone; icon?: string; children: React.ReactNode }) {
+  return (
+    <span className={`tag ${tone}`}>
+      {icon && <Icon name={icon} />}
+      {children}
+    </span>
+  );
+}
+
+const SEVERITY_TONE: Record<string, Tone> = { critical: 'crit', high: 'high', medium: 'med', low: 'gr' };
 
 export function SeverityBadge({ riskTier }: { riskTier?: Trigger['risk_tier'] }) {
   if (!riskTier) {
-    return <span className="text-xs text-gray-400">—</span>;
+    return <span className="mut" style={{ fontSize: 13 }}>—</span>;
   }
-  const cls = SEVERITY_STYLES[riskTier] ?? 'bg-gray-100 text-gray-600';
   return (
-    <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium capitalize ${cls}`}>
-      {riskTier}
-    </span>
+    <Tag tone={SEVERITY_TONE[riskTier] ?? 'gr'} icon="alert">
+      <span className="capitalize">{riskTier}</span>
+    </Tag>
   );
 }
 
@@ -42,18 +46,25 @@ const STATUS_LABELS: Record<ActionStatus, string> = {
   undone: 'Reverted',
 };
 
-const STATUS_STYLES: Record<ActionStatus, string> = {
-  pending_approval: 'bg-amber-100 text-amber-700',
-  executed: 'bg-green-100 text-green-700',
-  denied: 'bg-gray-200 text-gray-700',
-  undone: 'bg-gray-100 text-gray-500',
+const STATUS_TONE: Record<ActionStatus, Tone> = {
+  pending_approval: 'high',
+  executed: 'ok',
+  denied: 'gr',
+  undone: 'gr',
+};
+
+const STATUS_ICON: Record<ActionStatus, string> = {
+  pending_approval: 'clock',
+  executed: 'check',
+  denied: 'xc',
+  undone: 'minus',
 };
 
 export function StatusBadge({ status }: { status: ActionStatus }) {
   return (
-    <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium ${STATUS_STYLES[status]}`}>
+    <Tag tone={STATUS_TONE[status]} icon={STATUS_ICON[status]}>
       {STATUS_LABELS[status]}
-    </span>
+    </Tag>
   );
 }
 
@@ -66,4 +77,20 @@ export function detectionTypeLabel(trigger: Trigger): string {
   if (signals.includes('ml_anomaly')) return 'ML Behavioural Detection';
   if (signals.includes('threat_intel')) return 'Threat Intelligence Match';
   return signals.join(', ') || '—';
+}
+
+// Used by the Threat Intelligence page (real `matched` boolean only - this
+// project's `ThreatIntelResult` has no 4-level reputation scale, so this
+// deliberately stays a 2-state badge rather than inventing
+// Malicious/Suspicious/Unknown/Clean gradations the backend can't back up).
+export function MatchBadge({ matched }: { matched: boolean }) {
+  return matched ? (
+    <Tag tone="crit" icon="alert">
+      Matched
+    </Tag>
+  ) : (
+    <Tag tone="ok" icon="check">
+      No match
+    </Tag>
+  );
 }

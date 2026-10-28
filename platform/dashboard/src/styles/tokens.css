@@ -1,0 +1,22 @@
+/* Design tokens, ported from the team's M6 analyst-console design
+   (DevilDeveloper7/AI-RDR, m6/frontend/src/styles/tokens.css) - per-user
+   decision: visual design comes from the team's repo, data/architecture
+   stays ours (lib/apiClient.ts, lib/queries.ts, lib/types.ts untouched).
+   --primary-red (#C81E1E) is coincidentally the exact same value as this
+   project's own tailwind.config.js "thunderbird" token - both were pulled
+   from the same real Figma file, so this is not a brand clash. */
+:root{
+  --primary-red:#C81E1E;--primary-red-dark:#9F1717;--primary-red-light:#FCE8E8;
+  --background:#F7F7F8;--surface:#fff;--surface-secondary:#F2F2F4;
+  --text-primary:#171717;--text-secondary:#6B7280;
+  --border:#E4E4E7;--hair:#F0F0F2;
+  --success:#15803D;--warning:#B45309;--danger:#C81E1E;
+  --glow:rgba(200,30,30,.07);--glow-strong:rgba(200,30,30,.13);
+  --row-hover:#FDF1F1;--danger-border:#F1B5B5;--danger-surface:#FFF9F9;
+  --nav-bg:linear-gradient(180deg,#fff 0%,#FFF5F5 100%);
+  --success-soft:#E3F4E8;
+  --font:'Inter Variable',Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;
+  --r:8px;--r-card:24px;
+  color-scheme:light;
+}

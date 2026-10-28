@@ -1001,6 +1001,53 @@ def test_dashboard_summary_has_no_honeyfile_or_host_fields(client):
 
 
 # ---------------------------------------------------------------------------
+# /api/system/storage-health (SDD §9.3, real gap found during the
+# capacity/load test, 2026-10-22 - planning/capacity-load-test-spec.md)
+# ---------------------------------------------------------------------------
+
+
+def test_storage_health_degrades_to_unknown_when_unconfigured(client):
+    """The default `client` fixture sets no STORAGE_HEALTH_OPENSEARCH_*
+    env vars - this must be a clean status="unknown" response, not a 503
+    or a fabricated percentage."""
+    body = client.get("/api/system/storage-health").get_json()
+
+    assert body["status"] == "unknown"
+    assert body["used_bytes"] is None
+    assert body["target_bytes"] == 50 * 1024**3
+
+
+def test_storage_health_route_returns_a_real_injected_readers_result():
+    """Full plumbing check - a real StorageHealthReader passed into
+    create_app() must be the one this route actually calls, not silently
+    ignored in favor of the default."""
+    from backend.storage_health import StorageHealthReader
+
+    class FakeStorageHealthReader(StorageHealthReader):
+        def get_storage_health(self):
+            return {"used_bytes": 123, "target_bytes": 456, "percent_used": 0.27, "status": "ok"}
+
+    app = create_app(
+        controller=FakeHostController(),
+        jwt_secret_key=TEST_JWT_SECRET_KEY,
+        storage_health_reader=FakeStorageHealthReader(),
+    )
+    app.config["TESTING"] = True
+    with app.test_client() as c:
+        headers = _bearer_header(app)
+        body = c.get("/api/system/storage-health", headers=headers).get_json()
+
+    assert body == {"used_bytes": 123, "target_bytes": 456, "percent_used": 0.27, "status": "ok"}
+
+
+def test_storage_health_requires_auth():
+    app = create_app(controller=FakeHostController(), jwt_secret_key=TEST_JWT_SECRET_KEY)
+    app.config["TESTING"] = True
+    with app.test_client() as c:
+        assert c.get("/api/system/storage-health").status_code == 401
+
+
+# ---------------------------------------------------------------------------
 # /api/events/stream (task B0.3) - the real generator the route returns,
 # exercised directly (not through the WSGI test client's own response-
 # buffering, which would eagerly try to fully consume this intentionally

@@ -120,3 +120,15 @@ export interface DashboardSummary {
   active_alerts_count: number;
   critical_alerts_count: number;
 }
+
+// GET /api/system/storage-health (SDD §9.3 - real gap found during the
+// capacity/load test, 2026-10-22, planning/capacity-load-test-spec.md).
+// used_bytes/percent_used are null (status="unknown") when the backend's
+// own STORAGE_HEALTH_OPENSEARCH_* credential isn't configured - never a
+// fabricated 0%.
+export interface StorageHealth {
+  used_bytes: number | null;
+  target_bytes: number;
+  percent_used: number | null;
+  status: 'ok' | 'warning' | 'critical' | 'unknown';
+}

@@ -1,18 +1,39 @@
-import { Outlet } from 'react-router-dom';
+// Shell: logo + floating nav (Sidebar) + main column, ported from the
+// team's M6 design (DevilDeveloper7/AI-RDR, m6/frontend/src/components/
+// AppShell.jsx). The team's shell has no sign-out/live-status affordance
+// (no login in their M6 scope at all); this project's real JWT auth and
+// SSE connection state keep a minimal top-right strip instead of a full
+// Profile page, which isn't otherwise part of this port.
+import { Link, Outlet } from 'react-router-dom';
 
-import { Header } from './Header';
-import { NavSidebar } from './NavSidebar';
+import logoSymbol from '../assets/brand/ai-rdr-symbol.svg';
+import { useAIRDREventStream } from '../hooks/useAIRDREventStream';
+import { useAuth } from '../hooks/useAuth';
+import { Sidebar } from './Sidebar';
 
 export function AppShell() {
+  const { username, role, logout } = useAuth();
+  const { connected } = useAIRDREventStream(true);
+
   return (
-    <div className="flex min-h-screen bg-athens-gray">
-      <NavSidebar />
-      <div className="flex flex-1 flex-col">
-        <Header />
-        <main className="flex-1 p-6">
-          <Outlet />
-        </main>
+    <>
+      <Link to="/" className="logo" aria-label="AI-RDR dashboard">
+        <img src={logoSymbol} alt="AI-RDR" />
+      </Link>
+      <Sidebar />
+      <div className="topbar">
+        <span className={`dot${connected ? ' live' : ''}`} />
+        {connected ? 'Live' : 'Reconnecting…'}
+        <span className="mut">
+          {username} ({role})
+        </span>
+        <button type="button" onClick={logout}>
+          Sign out
+        </button>
       </div>
-    </div>
+      <main className="airdr-main">
+        <Outlet />
+      </main>
+    </>
   );
 }

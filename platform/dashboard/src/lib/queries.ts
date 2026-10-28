@@ -16,6 +16,7 @@ import type {
   ListDetectionsResponse,
   LoginResponse,
   MeResponse,
+  StorageHealth,
 } from './types';
 
 export const queryClient = new QueryClient();
@@ -84,6 +85,18 @@ export function useDashboardSummary() {
   return useQuery({
     queryKey: ['dashboard-summary'] as const,
     queryFn: () => apiClient.get<DashboardSummary>('/api/dashboard/summary'),
+  });
+}
+
+// GET /api/system/storage-health (SDD §9.3). 60s refetch - a storage
+// panel doesn't need the same freshness as the live alert feed, and this
+// keeps it from hammering the backend's own OpenSearch stats query on
+// every render.
+export function useStorageHealth() {
+  return useQuery({
+    queryKey: ['storage-health'] as const,
+    queryFn: () => apiClient.get<StorageHealth>('/api/system/storage-health'),
+    refetchInterval: 60_000,
   });
 }
 

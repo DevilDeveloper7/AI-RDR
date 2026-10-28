@@ -34,47 +34,57 @@ export function LoginPage() {
   };
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-athens-gray">
-      <form onSubmit={handleSubmit} className="w-full max-w-sm rounded-lg border border-iron bg-white p-6 shadow-sm">
-        <div className="mb-6 flex items-center gap-2">
-          <div className="flex h-7 w-7 items-center justify-center rounded-md bg-thunderbird text-sm font-bold text-white">
+    <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+      <form onSubmit={handleSubmit} className="card" style={{ width: '100%', maxWidth: 380, padding: 28 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 22 }}>
+          <div
+            style={{
+              width: 30,
+              height: 30,
+              borderRadius: 8,
+              background: 'var(--primary-red)',
+              color: '#fff',
+              display: 'grid',
+              placeItems: 'center',
+              fontSize: 14,
+              fontWeight: 700,
+            }}
+          >
             R
           </div>
-          <span className="text-base font-semibold text-gray-900">AI-RDR Dashboard</span>
+          <span style={{ fontSize: 16, fontWeight: 650 }}>AI-RDR Dashboard</span>
         </div>
 
-        <label className="mb-1 block text-sm font-medium text-gray-700" htmlFor="username">
+        <label htmlFor="username" style={{ display: 'block', fontSize: 14, marginBottom: 6 }}>
           Username
         </label>
         <input
           id="username"
-          className="mb-4 w-full rounded-md border border-iron px-3 py-2 text-sm outline-none focus:border-thunderbird"
+          className="ta"
+          style={{ minHeight: 'unset', height: 42, marginBottom: 16, resize: 'none' }}
           value={username}
           onChange={(e) => setUsername(e.target.value)}
           autoComplete="username"
           required
         />
 
-        <label className="mb-1 block text-sm font-medium text-gray-700" htmlFor="password">
+        <label htmlFor="password" style={{ display: 'block', fontSize: 14, marginBottom: 6 }}>
           Password
         </label>
         <input
           id="password"
           type="password"
-          className="mb-4 w-full rounded-md border border-iron px-3 py-2 text-sm outline-none focus:border-thunderbird"
+          className="ta"
+          style={{ minHeight: 'unset', height: 42, marginBottom: 16, resize: 'none' }}
           value={password}
           onChange={(e) => setPassword(e.target.value)}
           autoComplete="current-password"
           required
         />
 
-        {error && <p className="mb-4 text-sm text-thunderbird">{error}</p>}
+        {error && <p style={{ color: 'var(--primary-red)', fontSize: 14, marginBottom: 16 }}>{error}</p>}
 
-        <button
-          type="submit"
-          disabled={isSubmitting}
-          className="w-full rounded-md bg-thunderbird py-2 text-sm font-medium text-white disabled:opacity-60"
-        >
+        <button type="submit" className="btn p" disabled={isSubmitting} style={{ width: '100%' }}>
           {isSubmitting ? 'Signing in…' : 'Sign in'}
         </button>
       </form>

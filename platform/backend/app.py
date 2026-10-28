@@ -82,6 +82,12 @@ gated and why):
                                         data source yet; see this route's
                                         own comments).
                                         [auth required, any role]
+  GET  /api/system/storage-health    - SDD §9.3: real used_bytes/
+                                        target_bytes/percent_used/status
+                                        ("ok"|"warning"|"critical"|
+                                        "unknown") for this project's own
+                                        ai-rdr-* index footprint.
+                                        [auth required, any role]
   GET  /api/events/stream            - task B0.3: SSE live-update nudge
                                         ({"type": "action_created"|
                                         "action_updated", "action_id":
@@ -117,6 +123,7 @@ from .live_ingest import LiveWindowBuffer, ingest_raw_alert
 from .m2_client import M2Client, RealM2Client
 from .pathpredict import IncidentTrackerStore, OpenSearchIncidentTrackerStore, OpenSearchPathPredictWriter, PathPredictWriter
 from .risk_fusion import InProcessTriggerSender
+from .storage_health import NullStorageHealthReader, OpenSearchStorageHealthReader, StorageHealthReader
 
 
 def _default_controller() -> HostController:
@@ -388,6 +395,32 @@ def _default_detection_store() -> Optional[DetectionStore]:
     )
 
 
+def _default_storage_health_reader() -> Optional[StorageHealthReader]:
+    # SDD §9.3 storage-monitoring panel - real gap found during the
+    # capacity/load test (2026-10-22, planning/capacity-load-test-
+    # spec.md). A NEW, separately-provisioned, stats-only credential
+    # (STORAGE_HEALTH_OPENSEARCH_*) - deliberately not reused from any
+    # other OpenSearch credential in this file, same least-privilege
+    # reasoning every other _default_*() credential split here already
+    # follows (storage_health_role grants indices_monitor/cluster_monitor
+    # only, no document read/write access at all - see
+    # ansible-devops-staff's setup_airdr_storage_health_credential.yml).
+    # None when the 3 required env vars aren't set - create_app()'s own
+    # NullStorageHealthReader() fallback means that's a clean
+    # status="unknown" response, not a crash.
+    host = os.environ.get("STORAGE_HEALTH_OPENSEARCH_HOST")
+    username = os.environ.get("STORAGE_HEALTH_OPENSEARCH_USER")
+    password = os.environ.get("STORAGE_HEALTH_OPENSEARCH_PASSWORD")
+    if not (host and username and password):
+        return None
+    return OpenSearchStorageHealthReader(
+        host=host,
+        username=username,
+        password=password,
+        port=int(os.environ.get("STORAGE_HEALTH_OPENSEARCH_PORT", "9200")),
+    )
+
+
 def create_app(
     controller: Optional[HostController] = None,
     arm_instance: Optional[ARM] = None,
@@ -401,6 +434,7 @@ def create_app(
     user_store: Optional[UserStore] = None,
     jwt_secret_key: Optional[str] = None,
     event_bus: Optional[EventBus] = None,
+    storage_health_reader: Optional[StorageHealthReader] = None,
     **arm_kwargs: Any,
 ) -> Flask:
     """Build the Flask app. Tests should pass a fake `controller` (see
@@ -513,6 +547,12 @@ def create_app(
     # path with a harmless empty-feed degraded mode, not a write path with
     # nothing useful to do without real infra).
     live_detection_store = detection_store or _default_detection_store() or InMemoryDetectionStore()
+
+    # Storage-health panel (SDD §9.3) - always a real, non-None reader
+    # (falls back to NullStorageHealthReader, a clean status="unknown"
+    # degraded mode - never a 503, same "harmless empty/unknown read
+    # path" convention as live_detection_store just above).
+    live_storage_health_reader = storage_health_reader or _default_storage_health_reader() or NullStorageHealthReader()
 
     @app.post("/api/auth/login")
     def login() -> Any:
@@ -740,6 +780,18 @@ def create_app(
                 "critical_alerts_count": critical_alerts_count,
             }
         )
+
+    @app.get("/api/system/storage-health")
+    @require_auth()
+    def storage_health() -> Any:
+        # SDD §9.3's own "Dashboard health panel shows OpenSearch storage
+        # status" requirement - real gap found during the capacity/load
+        # test, 2026-10-22 (planning/capacity-load-test-spec.md): no
+        # backend support for this existed at all. Real, live-queried
+        # ai-rdr-* index storage, never a fabricated percentage - see
+        # storage_health.py's own NullStorageHealthReader for the
+        # unconfigured-degraded-mode case (status="unknown", not 0%).
+        return jsonify(live_storage_health_reader.get_storage_health())
 
     @app.get("/api/events/stream")
     @require_auth()

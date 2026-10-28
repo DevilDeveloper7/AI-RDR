@@ -1,11 +1,10 @@
-// Task F1.1 - real Alerts screen. Design pulled directly (image export,
-// node 43:1924 - the Figma structured-data API was 429-rate-limited at
-// build time, the image-export endpoint is a separate quota): search box
-// + 5 filter dropdowns (Severity/Detection type/Response state/Host/Time
-// range) + Reset; table columns Severity/Alert ID/Detection type/Host/
-// Process-activity/Timestamp/Response state/Status-action; pagination
-// "Showing 1-20 of 80". Matches planning/dashboard-vs-backend-gap.md's
-// own confirmed structure exactly.
+// Task F1.1 - Alerts screen, reskinned onto the team's M6 design
+// (DevilDeveloper7/AI-RDR, m6/frontend/src/pages/AlertsPage.jsx +
+// components/FilterBar.jsx/AlertTable.jsx/Pagination.jsx) per the
+// project's own decision: visual design from the team's repo, data/
+// architecture stays ours. All state/hook logic below (search/filters/
+// pagination via useActions) is unchanged from the pre-port version -
+// only the JSX/classes changed.
 //
 // "Detection type" and "Response state" dropdowns are client-side-
 // computed option lists (signal/status), not server-enumerated - the
@@ -16,6 +15,7 @@ import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 
 import { detectionTypeLabel, SeverityBadge, StatusBadge } from '../components/Badges';
+import { PageHeader } from '../components/PageHeader';
 import { useActions } from '../lib/queries';
 import type { ActionStatus } from '../lib/types';
 
@@ -28,6 +28,12 @@ const SIGNAL_OPTIONS: Array<{ value: string; label: string }> = [
   { value: 'threat_intel', label: 'Threat Intelligence Match' },
 ];
 const STATUS_OPTIONS: ActionStatus[] = ['pending_approval', 'executed', 'denied', 'undone'];
+const STATUS_LABEL: Record<ActionStatus, string> = {
+  pending_approval: 'Pending approval',
+  executed: 'Executed',
+  denied: 'Denied',
+  undone: 'Reverted',
+};
 
 export function AlertsPage() {
   const navigate = useNavigate();
@@ -73,170 +79,166 @@ export function AlertsPage() {
   const to = Math.min(total, (page + 1) * PAGE_SIZE);
 
   return (
-    <div>
-      <div className="mb-4 flex items-center justify-between">
-        <div>
-          <h1 className="text-lg font-semibold text-gray-900">Alerts</h1>
-          <p className="text-sm text-gray-500">Review and investigate detected security events</p>
+    <section className="screen">
+      <PageHeader title="Alerts" sub="Review and investigate detected security events" />
+
+      <div className="card" style={{ marginBottom: 22 }}>
+        <div className="filters">
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => {
+              setSearch(e.target.value);
+              setPage(0);
+            }}
+            placeholder="Search by alert ID, host or entity"
+          />
+          <select
+            className="pill"
+            value={riskTier}
+            onChange={(e) => {
+              setRiskTier(e.target.value);
+              setPage(0);
+            }}
+          >
+            <option value="">All severities</option>
+            {SEVERITY_OPTIONS.map((s) => (
+              <option key={s} value={s} className="capitalize">
+                {s}
+              </option>
+            ))}
+          </select>
+          <select
+            className="pill"
+            value={signal}
+            onChange={(e) => {
+              setSignal(e.target.value);
+              setPage(0);
+            }}
+          >
+            <option value="">All detection types</option>
+            {SIGNAL_OPTIONS.map((s) => (
+              <option key={s.value} value={s.value}>
+                {s.label}
+              </option>
+            ))}
+          </select>
+          <select
+            className="pill"
+            value={status}
+            onChange={(e) => {
+              setStatus(e.target.value);
+              setPage(0);
+            }}
+          >
+            <option value="">All response states</option>
+            {STATUS_OPTIONS.map((s) => (
+              <option key={s} value={s}>
+                {STATUS_LABEL[s]}
+              </option>
+            ))}
+          </select>
+          <select
+            className="pill"
+            value={host}
+            onChange={(e) => {
+              setHost(e.target.value);
+              setPage(0);
+            }}
+          >
+            <option value="">All hosts</option>
+            {hosts.map((h) => (
+              <option key={h} value={h}>
+                {h}
+              </option>
+            ))}
+          </select>
+          <button type="button" onClick={resetFilters} className="link">
+            Reset
+          </button>
         </div>
-      </div>
 
-      <div className="mb-4 flex flex-wrap items-center gap-2 rounded-lg border border-iron bg-white p-3">
-        <input
-          type="text"
-          value={search}
-          onChange={(e) => {
-            setSearch(e.target.value);
-            setPage(0);
-          }}
-          placeholder="Search by alert ID, host or entity"
-          className="min-w-[220px] flex-1 rounded-md border border-iron px-3 py-1.5 text-sm"
-        />
-        <select
-          value={riskTier}
-          onChange={(e) => {
-            setRiskTier(e.target.value);
-            setPage(0);
-          }}
-          className="rounded-md border border-iron px-2 py-1.5 text-sm capitalize"
-        >
-          <option value="">All severities</option>
-          {SEVERITY_OPTIONS.map((s) => (
-            <option key={s} value={s} className="capitalize">
-              {s}
-            </option>
-          ))}
-        </select>
-        <select
-          value={signal}
-          onChange={(e) => {
-            setSignal(e.target.value);
-            setPage(0);
-          }}
-          className="rounded-md border border-iron px-2 py-1.5 text-sm"
-        >
-          <option value="">All detection types</option>
-          {SIGNAL_OPTIONS.map((s) => (
-            <option key={s.value} value={s.value}>
-              {s.label}
-            </option>
-          ))}
-        </select>
-        <select
-          value={status}
-          onChange={(e) => {
-            setStatus(e.target.value);
-            setPage(0);
-          }}
-          className="rounded-md border border-iron px-2 py-1.5 text-sm"
-        >
-          <option value="">All response states</option>
-          {STATUS_OPTIONS.map((s) => (
-            <option key={s} value={s}>
-              {s === 'pending_approval' ? 'Pending approval' : s === 'executed' ? 'Executed' : s === 'denied' ? 'Denied' : 'Reverted'}
-            </option>
-          ))}
-        </select>
-        <select
-          value={host}
-          onChange={(e) => {
-            setHost(e.target.value);
-            setPage(0);
-          }}
-          className="rounded-md border border-iron px-2 py-1.5 text-sm"
-        >
-          <option value="">All hosts</option>
-          {hosts.map((h) => (
-            <option key={h} value={h}>
-              {h}
-            </option>
-          ))}
-        </select>
-        <button type="button" onClick={resetFilters} className="text-sm font-medium text-thunderbird">
-          Reset
-        </button>
-      </div>
+        {isLoading && <div className="pad mut">Loading…</div>}
+        {error && <div className="pad" style={{ color: 'var(--primary-red)' }}>{error.message}</div>}
 
-      {isLoading && <p className="text-sm text-gray-500">Loading…</p>}
-      {error && <p className="text-sm text-thunderbird">{error.message}</p>}
-
-      {data && (
-        <div className="overflow-hidden rounded-lg border border-iron bg-white">
-          <table className="w-full text-left text-sm">
-            <thead className="border-b border-iron bg-athens-gray text-xs font-medium uppercase text-gray-500">
-              <tr>
-                <th className="px-4 py-2">Severity</th>
-                <th className="px-4 py-2">Alert ID</th>
-                <th className="px-4 py-2">Detection type</th>
-                <th className="px-4 py-2">Host</th>
-                <th className="px-4 py-2">Process / activity</th>
-                <th className="px-4 py-2">Timestamp</th>
-                <th className="px-4 py-2">Response state</th>
-                <th className="px-4 py-2">Action</th>
-              </tr>
-            </thead>
-            <tbody>
-              {data.actions.map((a) => (
-                <tr key={a.action_id} className="border-b border-iron last:border-0 hover:bg-athens-gray/60">
-                  <td className="px-4 py-2">
-                    <SeverityBadge riskTier={a.trigger.risk_tier} />
-                  </td>
-                  <td className="px-4 py-2 font-mono text-xs text-gray-700">{a.action_id.slice(0, 10)}</td>
-                  <td className="px-4 py-2 text-gray-700">{detectionTypeLabel(a.trigger)}</td>
-                  <td className="px-4 py-2 text-gray-700">{a.host}</td>
-                  <td className="px-4 py-2 text-gray-700">
-                    {a.entity}
-                    {a.trigger.process_id != null ? ` (PID ${a.trigger.process_id})` : ''}
-                  </td>
-                  <td className="px-4 py-2 text-xs text-gray-500">{new Date(a.created_at).toLocaleString()}</td>
-                  <td className="px-4 py-2">
-                    <StatusBadge status={a.status} />
-                  </td>
-                  <td className="px-4 py-2">
-                    <button
-                      type="button"
-                      onClick={() => navigate(`/alerts/${a.action_id}/response`)}
-                      className="rounded-md border border-iron bg-white px-2.5 py-1 text-xs font-medium text-gray-700 hover:bg-athens-gray"
-                    >
-                      Investigate
-                    </button>
-                  </td>
-                </tr>
-              ))}
-              {data.actions.length === 0 && (
-                <tr>
-                  <td colSpan={8} className="px-4 py-6 text-center text-sm text-gray-500">
-                    No alerts match these filters.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-          <div className="flex items-center justify-between border-t border-iron px-4 py-2 text-xs text-gray-500">
-            <span>
-              Showing {from}–{to} of {total}
-            </span>
-            <div className="flex gap-2">
-              <button
-                type="button"
-                disabled={page === 0}
-                onClick={() => setPage((p) => Math.max(0, p - 1))}
-                className="rounded-md border border-iron px-2 py-1 font-medium text-gray-700 disabled:opacity-40"
-              >
-                Previous
-              </button>
-              <button
-                type="button"
-                disabled={to >= total}
-                onClick={() => setPage((p) => p + 1)}
-                className="rounded-md border border-iron px-2 py-1 font-medium text-gray-700 disabled:opacity-40"
-              >
-                Next
-              </button>
+        {data && (
+          <>
+            <div className="tw">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Severity</th>
+                    <th>Alert ID</th>
+                    <th>Detection type</th>
+                    <th>Host</th>
+                    <th>Process / activity</th>
+                    <th>Timestamp</th>
+                    <th>Response state</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.actions.map((a) => (
+                    <tr key={a.action_id} className="row" onClick={() => navigate(`/alerts/${a.action_id}/response`)}>
+                      <td>
+                        <SeverityBadge riskTier={a.trigger.risk_tier} />
+                      </td>
+                      <td className="mono">{a.action_id.slice(0, 10)}</td>
+                      <td>{detectionTypeLabel(a.trigger)}</td>
+                      <td>{a.host}</td>
+                      <td>
+                        {a.entity}
+                        {a.trigger.process_id != null ? ` (PID ${a.trigger.process_id})` : ''}
+                      </td>
+                      <td className="mono">{new Date(a.created_at).toLocaleString()}</td>
+                      <td>
+                        <StatusBadge status={a.status} />
+                      </td>
+                      <td>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            navigate(`/alerts/${a.action_id}/response`);
+                          }}
+                        >
+                          Investigate
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                  {data.actions.length === 0 && (
+                    <tr>
+                      <td colSpan={8} className="mut" style={{ textAlign: 'center' }}>
+                        No alerts match these filters.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
             </div>
-          </div>
-        </div>
-      )}
-    </div>
+            <div className="pg">
+              <span>
+                Showing {from}–{to} of {total}
+              </span>
+              <div className="acts">
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={page === 0}
+                  onClick={() => setPage((p) => Math.max(0, p - 1))}
+                >
+                  Previous
+                </button>
+                <button type="button" className="btn" disabled={to >= total} onClick={() => setPage((p) => p + 1)}>
+                  Next
+                </button>
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+    </section>
   );
 }
