@@ -12,9 +12,9 @@
 // fixed vocabularies (2 signal values this UI cares about, 4 statuses)
 // don't need one.
 import { useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 
-import { detectionTypeLabel, SeverityBadge, StatusBadge } from '../components/Badges';
+import { detectionTypeLabel, ProcessActivityCell, SeverityBadge, StatusBadge } from '../components/Badges';
 import { PageHeader } from '../components/PageHeader';
 import { useActions } from '../lib/queries';
 import type { ActionStatus } from '../lib/types';
@@ -37,10 +37,28 @@ const STATUS_LABEL: Record<ActionStatus, string> = {
 
 export function AlertsPage() {
   const navigate = useNavigate();
+  // Dashboard KPI tiles deep-link here with a pre-applied filter (e.g.
+  // /alerts?risk_tier=critical for the Critical Alerts tile, matching
+  // backend/app.py's own critical_alerts_count definition exactly -
+  // risk_tier=="critical" regardless of status; /alerts?status=
+  // pending_approval for Active Alerts, matching active_alerts_count's
+  // own status=="pending_approval" definition). Read once, on mount,
+  // as the filter state's initial value, validated against this page's
+  // own real option vocabularies (never trust an arbitrary query string
+  // value) - not kept in sync afterward, so the user's own subsequent
+  // filter changes behave exactly like today (plain client state), this
+  // just seeds it from the real KPI the user clicked.
+  const [searchParams] = useSearchParams();
+  const initialRiskTier = searchParams.get('risk_tier');
+  const initialStatus = searchParams.get('status');
   const [search, setSearch] = useState('');
-  const [riskTier, setRiskTier] = useState('');
+  const [riskTier, setRiskTier] = useState(
+    initialRiskTier && (SEVERITY_OPTIONS as readonly string[]).includes(initialRiskTier) ? initialRiskTier : ''
+  );
   const [signal, setSignal] = useState('');
-  const [status, setStatus] = useState('');
+  const [status, setStatus] = useState(
+    initialStatus && (STATUS_OPTIONS as readonly string[]).includes(initialStatus) ? initialStatus : ''
+  );
   const [host, setHost] = useState('');
   const [page, setPage] = useState(0);
 
@@ -95,6 +113,7 @@ export function AlertsPage() {
           />
           <select
             className="pill"
+            aria-label="Severity"
             value={riskTier}
             onChange={(e) => {
               setRiskTier(e.target.value);
@@ -110,6 +129,7 @@ export function AlertsPage() {
           </select>
           <select
             className="pill"
+            aria-label="Detection type"
             value={signal}
             onChange={(e) => {
               setSignal(e.target.value);
@@ -125,6 +145,7 @@ export function AlertsPage() {
           </select>
           <select
             className="pill"
+            aria-label="Response state"
             value={status}
             onChange={(e) => {
               setStatus(e.target.value);
@@ -140,6 +161,7 @@ export function AlertsPage() {
           </select>
           <select
             className="pill"
+            aria-label="Host"
             value={host}
             onChange={(e) => {
               setHost(e.target.value);
@@ -187,8 +209,7 @@ export function AlertsPage() {
                       <td>{detectionTypeLabel(a.trigger)}</td>
                       <td>{a.host}</td>
                       <td>
-                        {a.entity}
-                        {a.trigger.process_id != null ? ` (PID ${a.trigger.process_id})` : ''}
+                        <ProcessActivityCell action={a} />
                       </td>
                       <td className="mono">{new Date(a.created_at).toLocaleString()}</td>
                       <td>

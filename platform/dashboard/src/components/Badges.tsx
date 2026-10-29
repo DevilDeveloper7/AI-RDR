@@ -12,7 +12,7 @@
 // decisions" already settled this: using the design's labels here would
 // imply response states (freeze/thaw/isolate as independently-tracked
 // stages) the backend genuinely doesn't have.
-import type { ActionStatus, Trigger } from '../lib/types';
+import type { ActionRecord, ActionStatus, Trigger } from '../lib/types';
 import { Icon } from '../lib/icons';
 
 type Tone = 'crit' | 'high' | 'med' | 'ok' | 'info' | 'gr';
@@ -77,6 +77,35 @@ export function detectionTypeLabel(trigger: Trigger): string {
   if (signals.includes('ml_anomaly')) return 'ML Behavioural Detection';
   if (signals.includes('threat_intel')) return 'Threat Intelligence Match';
   return signals.join(', ') || '—';
+}
+
+// "Process / activity" column (Dashboard's live feed, AlertsPage's
+// table) - real gap found live 2026-10-29, same root cause ResponsePage's
+// own "Process" field was already fixed for (see its comment): both
+// tables used to render `action.entity` here, which is risk_fusion.py's
+// host[:pid] identifier, never an actual process name - showing it under
+// a "Process" header is exactly as misleading as ResponsePage's old
+// "Process: airdr-target" bug was. `mlDetection.process_name` is the
+// real exe off the underlying auditd record when it was captured; "Not
+// captured" (never a silent re-fallback to entity/host) otherwise -
+// shortened from ResponsePage's own "Not captured for this alert" to fit
+// a dense table row, full wording kept in the title tooltip.
+export function ProcessActivityCell({ action }: { action: ActionRecord }) {
+  const processName = action.trigger.ml_detection?.process_name;
+  const pid = action.trigger.process_id != null ? ` (PID ${action.trigger.process_id})` : '';
+  if (processName) {
+    return (
+      <>
+        {processName}
+        {pid}
+      </>
+    );
+  }
+  return (
+    <span className="mut" title="Not captured for this alert">
+      Not captured{pid}
+    </span>
+  );
 }
 
 // Used by the Threat Intelligence page - task B1.2's real

@@ -28,13 +28,27 @@
 import { useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 
-import { SeverityBadge, StatusBadge } from '../components/Badges';
+import { SeverityBadge, StatusBadge, Tag } from '../components/Badges';
 import { PageHeader } from '../components/PageHeader';
+import { ShapExplanationPanel } from '../components/ShapExplanationPanel';
 import { useAction, useAlertExplanation, useApproveAction, useDenyAction, useUndoAction } from '../lib/queries';
+import { actionStepLabel, humanizeDetailKey, playbookDescription } from '../lib/playbooks';
+import type { ActionResult } from '../lib/types';
 
 const DENIAL_REASONS = [
   { value: 'false_positive', label: 'False positive - the detection itself was wrong' },
   { value: 'wrong_playbook', label: 'Detection was correct - wrong response/playbook' },
+  // Added 2026-10-29: distinct from false_positive (the detection fired
+  // correctly - the file really was touched) and from wrong_playbook
+  // (the response itself is correct too) - for our OWN authorized
+  // activity tripping a real detection, e.g. an administrator's own
+  // honey-file create/edit/delete (see HoneyFilesPage's own note: those
+  // are expected to raise a genuine Honey-File Trigger alert). A plain
+  // string, like every other reason here - only "false_positive" is
+  // ever trusted as an ML training signal (backend/arm.py's own
+  // DENIAL_REASON_FALSE_POSITIVE), so this is safe to add without
+  // touching that logic.
+  { value: 'confirmed_authorized_activity', label: 'This action has been confirmed - e.g. our own honey-file create/edit/delete' },
   { value: 'other', label: 'Other (explain below)' },
 ] as const;
 
@@ -99,6 +113,11 @@ export function ResponsePage() {
 
   const reasonToSend = denialReason === 'other' && denialNote ? denialNote : denialReason;
   const mlDetection = action.trigger.ml_detection;
+  // Keyed by playbook_id (the real, stable field - see lib/types.ts's
+  // ActionRecord), not playbook_name. undefined only if the backend ever
+  // adds a PB-05+ this frontend doesn't know about yet - handled honestly
+  // below (description dt/dd is simply omitted), never a fabricated guess.
+  const description = playbookDescription(action.playbook_id);
 
   return (
     <section className="screen">
@@ -119,11 +138,45 @@ export function ResponsePage() {
               <dd>{action.host}</dd>
               <dt>Process</dt>
               <dd>
-                {action.entity}
-                {action.trigger.process_id != null ? ` (PID ${action.trigger.process_id})` : ''}
+                {/* Real fix, 2026-10-29: this used to show action.entity
+                    unlabeled - entity is risk_fusion.py's own host[:pid]
+                    identifier, never an actual process name, and falls
+                    back to the bare host when there's no pid at all (the
+                    exact alert that surfaced this gap: action_id
+                    9fdda1f7f651b482 showed "Process: airdr-target" with
+                    no PID). mlDetection.process_name is the real exe off
+                    the underlying auditd record when it was captured -
+                    honest "not captured" fallback otherwise, same
+                    convention as FeatureRow's null handling below, never
+                    a silent re-fallback to entity/host. */}
+                {mlDetection?.process_name ? (
+                  <>
+                    {mlDetection.process_name}
+                    {action.trigger.process_id != null ? ` (PID ${action.trigger.process_id})` : ''}
+                  </>
+                ) : (
+                  <span className="mut">
+                    Not captured for this alert
+                    {action.trigger.process_id != null ? ` (PID ${action.trigger.process_id})` : ''}
+                  </span>
+                )}
+              </dd>
+              <dt>User</dt>
+              <dd>
+                {mlDetection?.user_id ? (
+                  mlDetection.user_id
+                ) : (
+                  <span className="mut">Not captured for this alert</span>
+                )}
               </dd>
               <dt>Playbook</dt>
               <dd>{action.playbook_name}</dd>
+              <dt>What it does</dt>
+              <dd>
+                {description ?? (
+                  <span className="mut">No description available for this playbook ({action.playbook_id}).</span>
+                )}
+              </dd>
               <dt>Current state</dt>
               <dd>
                 <StatusBadge status={action.status} />
@@ -161,11 +214,8 @@ export function ResponsePage() {
                   ))}
                 </dl>
                 <div className="note" style={{ marginTop: 16 }}>
-                  Real feature vector from this alert's ML scoring window (backend/ml_scoring.py) -{' '}
-                  <button type="button" className="link" onClick={() => navigate(`/alerts/${action.action_id}/shap`)}>
-                    full per-feature attribution
-                  </button>
-                  .
+                  Real feature vector from this alert's ML scoring window (backend/ml_scoring.py) - the full
+                  per-feature attribution is below.
                 </div>
               </>
             ) : (
@@ -175,6 +225,25 @@ export function ResponsePage() {
         </div>
 
         <div className="c6" style={{ display: 'flex', flexDirection: 'column', gap: 22 }}>
+          <div className="card">
+            <h3 className="rule">What this playbook did</h3>
+            <div className="pad">
+              {action.results.length === 0 ? (
+                <p className="mut">
+                  {action.status === 'pending_approval'
+                    ? 'Nothing has run yet - awaiting approval.'
+                    : 'Nothing has run yet.'}
+                </p>
+              ) : (
+                <ul className="tl">
+                  {action.results.map((result, i) => (
+                    <ResultRow key={`${result.action}-${i}`} result={result} />
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>
+
           {action.status === 'pending_approval' && (
             <>
               <div className="card">
@@ -182,6 +251,7 @@ export function ResponsePage() {
                 <div className="pad" style={{ paddingTop: 0 }}>
                   <p className="mut" style={{ marginBottom: 14 }}>
                     Confirms the automatic response ({action.playbook_name}) should proceed.
+                    {description ? ` This ${action.playbook_name} playbook ${description.charAt(0).toLowerCase()}${description.slice(1)}` : ''}
                   </p>
                   <button type="button" className="btn p" disabled={approve.isPending} onClick={() => approve.mutate(action.action_id)}>
                     {approve.isPending ? 'Approving…' : 'Approve response'}
@@ -265,7 +335,57 @@ export function ResponsePage() {
           )}
         </div>
       </div>
+
+      {mlDetection && (
+        <>
+          <h3 style={{ margin: '28px 0 14px', fontSize: 15, fontWeight: 650 }}>
+            Full per-feature model attribution
+          </h3>
+          {explanation.isLoading ? (
+            <div className="card">
+              <div className="pad mut">Loading attribution…</div>
+            </div>
+          ) : explanation.data?.available && explanation.data.contributions ? (
+            <div className="grid">
+              <ShapExplanationPanel data={explanation.data} />
+            </div>
+          ) : (
+            <div className="card">
+              <div className="pad mut">
+                No feature attribution available for this alert - the explanation couldn't be computed, or this
+                alert's ML-sourced trigger has no SHAP attribution yet.
+              </div>
+            </div>
+          )}
+        </>
+      )}
     </section>
+  );
+}
+
+function ResultRow({ result }: { result: ActionResult }) {
+  const label = actionStepLabel(result.action);
+  const tone = result.status === 'success' ? 'ok' : result.status === 'failed' ? 'crit' : 'gr';
+  const icon = result.status === 'success' ? 'check' : result.status === 'failed' ? 'xc' : 'minus';
+  const detailEntries = result.detail ? Object.entries(result.detail) : [];
+
+  return (
+    <li className={result.status === 'failed' ? 'hot' : undefined}>
+      <time>{new Date(result.timestamp).toLocaleTimeString()}</time>
+      <span style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+        <span style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          <b>{label}</b>
+          <Tag tone={tone} icon={icon}>
+            <span className="capitalize">{result.status}</span>
+          </Tag>
+        </span>
+        {detailEntries.length > 0 && (
+          <span className="mut mono" style={{ fontSize: 12 }}>
+            {detailEntries.map(([k, v]) => `${humanizeDetailKey(k)}: ${String(v)}`).join(' · ')}
+          </span>
+        )}
+      </span>
+    </li>
   );
 }
 

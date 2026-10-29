@@ -4,6 +4,26 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>AI-RDR Dashboard</title>
+    <script>
+      // Applies a persisted explicit theme choice (src/hooks/useTheme.ts)
+      // before first paint, so there's no flash of the wrong theme while
+      // the rest of the app loads. No persisted choice at all is left
+      // alone deliberately - tokens.css's own prefers-color-scheme block
+      // already handles that case with zero JS, and setting the
+      // attribute here too would make the system-preference path harder
+      // to distinguish from an explicit one later.
+      (function () {
+        try {
+          var saved = localStorage.getItem('airdr-theme');
+          if (saved === 'light' || saved === 'dark') {
+            document.documentElement.setAttribute('data-theme', saved);
+          }
+        } catch (e) {
+          // Private-mode/blocked storage - fall back to the system
+          // preference, same as a first-ever visit.
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

@@ -37,8 +37,10 @@ it uses `backend.tests.fakes.FakeHostController` instead.
 
 from __future__ import annotations
 
+import base64
 import ipaddress
 import os
+import shlex
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -132,6 +134,30 @@ class HostController(ABC):
         implementation-defined dict describing the backup (must carry
         whatever remove_backup() needs to clean it up later, e.g. a
         `backup_id`)."""
+
+    # ---- Remote honeyfile creation/update/deletion (task "remote honeyfile
+    # creation", 2026-10-29, extended 2026-10-29 with update/delete;
+    # backend/honeyfiles.py's own module docstring explains the feature).
+    # Purely-additive methods, same category as the two PathPredict-only
+    # ones above - no existing signature changes.
+    @abstractmethod
+    def create_honeyfile(self, host: str, path: str, content: str) -> None:
+        """Writes a decoy file at `path` with `content` - creates it if
+        absent, overwrites it in place if it already exists (an "update" is
+        just this same call again with new content - see backend/app.py's
+        PUT /api/honeyfiles). Callers are responsible for restricting
+        `path` to a directory auditd already watches
+        (honeyfiles.WATCHED_HONEYFILE_DIRS) before this is ever invoked -
+        this method itself does not re-derive that policy."""
+
+    @abstractmethod
+    def delete_honeyfile(self, host: str, path: str) -> None:
+        """Removes a decoy file at `path` (DELETE /api/honeyfiles).
+        backend/app.py only ever calls this for a runtime-created (custom-
+        registry) decoy, never one of the 7 Ansible-declared paths - see
+        that route's own comment for why deleting a declared decoy through
+        this API would leave StaticHoneyFileReader reporting a permanently
+        wrong present=True for a file that's actually gone."""
 
     # ---- reverse actions (6 reversible actions in Table 6.4.1b) ----
     @abstractmethod
@@ -359,6 +385,25 @@ class SSHHostController(HostController):
             "backup_path": f"{dest_dir}/{os.path.basename(path)}",
         }
 
+    def create_honeyfile(self, host: str, path: str, content: str) -> None:
+        # content is base64-encoded before it ever reaches a shell command -
+        # unlike every other method here, this one's path/content can come
+        # directly from a human-facing POST body (POST /api/honeyfiles), not
+        # just from ARM's own validated trigger pipeline, so it's held to a
+        # stricter quoting bar. shlex.quote(path) is defense in depth on top
+        # of backend/app.py's own directory allow-list check, not the only
+        # guard against a malicious path.
+        encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
+        quoted_path = shlex.quote(path)
+        self._exec(
+            host,
+            f"echo {encoded} | base64 -d | sudo tee {quoted_path} >/dev/null && "
+            f"sudo chown root:root {quoted_path} && sudo chmod 0640 {quoted_path}",
+        )
+
+    def delete_honeyfile(self, host: str, path: str) -> None:
+        self._exec(host, f"sudo rm -f {shlex.quote(path)}")
+
     # ---- reverse actions ----
     def release_host(self, host: str) -> None:
         self._exec(
@@ -518,6 +563,12 @@ class ProxmoxHostController(HostController):
 
     def backup_file(self, host: str, path: str) -> Dict[str, str]:
         self._not_implemented("backup_file")
+
+    def create_honeyfile(self, host: str, path: str, content: str) -> None:
+        self._not_implemented("create_honeyfile")
+
+    def delete_honeyfile(self, host: str, path: str) -> None:
+        self._not_implemented("delete_honeyfile")
 
     def remove_backup(self, host: str, backup_id: str) -> None:
         self._not_implemented("remove_backup")

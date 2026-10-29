@@ -30,6 +30,7 @@ def client(tmp_path):
         audit_log_path=tmp_path / "audit.jsonl",
         allow_list_path=tmp_path / "critical_assets.yml",
         trigger_dedupe_db_path=tmp_path / "trigger_dedupe.sqlite3",
+        honeyfile_registry_path=tmp_path / "custom_honeyfiles.json",
     )
     app.config["TESTING"] = True
     with app.test_client() as c:
@@ -816,6 +817,54 @@ def test_list_actions_filters_by_risk_tier(client):
     assert body["actions"][0]["action_id"] == medium_id
 
 
+def test_list_actions_shows_critical_for_an_honest_honeyfile_trigger(client):
+    # Real gap found live 2026-10-29: the stored trigger never has a
+    # literal risk_tier for a honeyfile signal, so the dashboard's
+    # SeverityBadge (reads action.trigger.risk_tier directly, no
+    # frontend change made for this fix) used to show a blank "-"
+    # instead of a severity, for what Table 6.4.1a classifies Critical.
+    honeyfile_id = client.post(
+        "/api/arm/trigger", json={"host": "airdr-target", "entity": "b04-h2", "signals": ["honeyfile"]}
+    ).get_json()["action_id"]
+
+    listing = client.get("/api/actions").get_json()["actions"]
+    record = next(a for a in listing if a["action_id"] == honeyfile_id)
+    assert record["trigger"]["risk_tier"] == "critical"
+
+
+def test_list_actions_risk_tier_filter_matches_honeyfile_triggers_as_critical(client):
+    honeyfile_id = client.post(
+        "/api/arm/trigger", json={"host": "airdr-target", "entity": "b04-h3", "signals": ["honeyfile"]}
+    ).get_json()["action_id"]
+    _triggered_action(client, entity="b04-h4", risk_tier="medium", signals=["ml_anomaly"])
+
+    body = client.get("/api/actions?risk_tier=critical").get_json()
+
+    assert {a["action_id"] for a in body["actions"]} == {honeyfile_id}
+
+
+def test_normalizing_risk_tier_for_display_does_not_mutate_the_stored_record(client):
+    # The ActionStore returns live references (InMemoryActionStore.all()/
+    # get()) - list_actions() must build a copy for the response, never
+    # mutate the stored trigger dict in place, or a later approve()/
+    # deny()/undo() lookup by the same action_id would see the faked
+    # "critical" value baked in as if it were real stored data.
+    honeyfile_id = client.post(
+        "/api/arm/trigger", json={"host": "airdr-target", "entity": "b04-h5", "signals": ["honeyfile"]}
+    ).get_json()["action_id"]
+
+    client.get("/api/actions")  # first read - this is what used to risk mutating the stored dict
+
+    listing = client.get("/api/actions").get_json()["actions"]
+    record = next(a for a in listing if a["action_id"] == honeyfile_id)
+    # Still correctly derived on the SECOND read too - would still pass
+    # even with the bug (it's a derived value either way), so the real
+    # assertion is against the underlying store directly, below.
+    assert record["trigger"]["risk_tier"] == "critical"
+    stored = client.application.config["ARM"].store.get(honeyfile_id)
+    assert "risk_tier" not in stored["trigger"]
+
+
 def test_list_actions_filters_by_signal_detection_type(client):
     """Severity/Detection-type dropdown mapping - "signal" filters on
     trigger.signals containing the given value (e.g. "ml_anomaly" vs
@@ -968,10 +1017,11 @@ def test_list_detections_filters_by_host_id(tmp_path):
 
 
 def test_dashboard_summary_counts_are_accurate(client):
-    # 2 critical triggers - one stays pending, one gets denied (denied
-    # still counts toward critical_alerts_count - see the route's own
-    # comment on why "ever logged at critical tier" is the chosen
-    # semantics, not "still pending").
+    # 2 critical triggers - one stays pending, one gets denied. Changed
+    # 2026-10-29 (explicit user request): critical_alerts_count now only
+    # counts the still-pending one - a resolved (denied/executed/undone)
+    # critical no longer counts, matching active_alerts_count's own
+    # real-time "needs attention right now" semantics for every tier.
     pending_critical = _triggered_action(client, entity="b04-c1", risk_tier="critical", signals=["ml_anomaly", "threat_intel"], indicator="1.2.3.4")
     denied_critical = _triggered_action(client, entity="b04-c2", risk_tier="critical", signals=["ml_anomaly", "threat_intel"], indicator="1.2.3.4")
     client.post(f"/api/actions/{denied_critical}/deny")
@@ -984,10 +1034,30 @@ def test_dashboard_summary_counts_are_accurate(client):
     # active_alerts_count: only the still-pending critical one (the medium
     # one auto-executed; the other critical one was denied).
     assert body["active_alerts_count"] == 1
-    # critical_alerts_count: BOTH critical triggers, regardless of their
-    # current status (pending AND denied).
-    assert body["critical_alerts_count"] == 2
+    # critical_alerts_count: only the still-pending critical one - the
+    # denied one has already been resolved, so it no longer counts.
+    assert body["critical_alerts_count"] == 1
     assert pending_critical != denied_critical  # sanity: these really are two distinct actions
+
+
+def test_dashboard_summary_critical_count_excludes_a_resolved_critical(client):
+    critical_id = _triggered_action(client, entity="b04-c3", risk_tier="critical", signals=["ml_anomaly", "threat_intel"], indicator="1.2.3.4")
+    assert client.get("/api/dashboard/summary").get_json()["critical_alerts_count"] == 1
+
+    client.post(f"/api/actions/{critical_id}/approve")
+
+    assert client.get("/api/dashboard/summary").get_json()["critical_alerts_count"] == 0
+
+
+def test_dashboard_summary_critical_count_includes_honeyfile_triggers(client):
+    # Real gap found live 2026-10-29: a honey-file trigger never carries a
+    # literal risk_tier (the Wazuh hook doesn't send one), even though
+    # Table 6.4.1a classifies it Critical - see arm.effective_risk_tier()'s
+    # own docstring. Without that fix this KPI would silently stay 0 here.
+    client.post("/api/arm/trigger", json={"host": "airdr-target", "entity": "b04-h1", "signals": ["honeyfile"]})
+
+    body = client.get("/api/dashboard/summary").get_json()
+    assert body["critical_alerts_count"] == 1
 
 
 def test_dashboard_summary_has_no_honeyfile_or_host_fields(client):
@@ -1294,3 +1364,261 @@ def test_cors_allowed_origins_env_var_supports_multiple_comma_separated(monkeypa
 
     monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "http://a.example, http://b.example")
     assert _cors_allowed_origins() == ["http://a.example", "http://b.example"]
+
+
+def test_cors_allowed_methods_covers_every_real_route_method(client):
+    """Real incident (2026-10-29): adding PUT/DELETE /api/honeyfiles
+    without also widening Access-Control-Allow-Methods meant a cross-
+    origin PUT/DELETE's preflight OPTIONS response still only listed
+    GET/POST/OPTIONS - the browser blocked the real request before it
+    ever reached this backend (no JSON body, so apiClient.ts's
+    ApiRequestError never fires - the dashboard just showed a generic
+    "Could not update/delete..." with no real error to show). Derives
+    the real method set from the app's own url_map rather than hardcoding
+    a list a second time, so adding any future PATCH/etc. route without
+    widening this header fails this test immediately instead of only
+    failing live, cross-origin, in a browser - the one environment none
+    of this suite's Flask-test-client or mocked-network e2e tests ever
+    exercises."""
+    exempt = {"HEAD", "OPTIONS"}
+    real_methods = set()
+    for rule in client.application.url_map.iter_rules():
+        real_methods |= rule.methods - exempt
+
+    resp = client.options("/api/actions", headers={"Origin": "http://10.20.0.63:3000"})
+    allowed = {m.strip() for m in resp.headers["Access-Control-Allow-Methods"].split(",")}
+
+    assert real_methods <= allowed
+
+
+# ---------------------------------------------------------------------------
+# POST /api/honeyfiles (task "remote honeyfile creation", 2026-10-29)
+# ---------------------------------------------------------------------------
+
+
+def _admin_header(app):
+    return _bearer_header(app, role="administrator")
+
+
+def test_create_honeyfile_requires_administrator_role(client):
+    """`client`'s default token is role=analyst (see the fixture above) -
+    SDD S9.2 reserves configuration actions for the administrator role."""
+    resp = client.post("/api/honeyfiles", json={"path": "/srv/finance/new_decoy.xlsx"})
+    assert resp.status_code == 403
+
+
+def test_create_honeyfile_success_is_visible_on_the_next_list_call(client):
+    resp = client.post(
+        "/api/honeyfiles",
+        json={"path": "/srv/finance/new_decoy.xlsx"},
+        headers=_admin_header(client.application),
+    )
+    body = resp.get_json()
+    assert resp.status_code == 201
+    assert body["path"] == "/srv/finance/new_decoy.xlsx"
+    assert body["present"] is True
+    assert body["deployed_at"]  # a real timestamp, not fabricated/omitted
+
+    # Really went over the (fake) SSH channel, not just recorded locally.
+    call_name, call_args = client.fake_controller.calls[-1]
+    assert call_name == "create_honeyfile"
+    assert call_args[0] == "airdr-target"
+    assert call_args[1] == "/srv/finance/new_decoy.xlsx"
+
+    listing = client.get("/api/honeyfiles").get_json()["honeyfiles"]
+    assert any(h["path"] == "/srv/finance/new_decoy.xlsx" and h["deployed_at"] == body["deployed_at"] for h in listing)
+
+
+def test_create_honeyfile_rejects_a_path_outside_the_watched_directories(client):
+    resp = client.post(
+        "/api/honeyfiles",
+        json={"path": "/etc/passwd"},
+        headers=_admin_header(client.application),
+    )
+    assert resp.status_code == 400
+    assert client.fake_controller.calls == []  # never even attempted remotely
+
+
+def test_create_honeyfile_rejects_path_traversal(client):
+    resp = client.post(
+        "/api/honeyfiles",
+        json={"path": "/srv/finance/../../etc/passwd"},
+        headers=_admin_header(client.application),
+    )
+    assert resp.status_code == 400
+    assert client.fake_controller.calls == []
+
+
+def test_create_honeyfile_rejects_a_path_that_already_exists(client):
+    resp = client.post(
+        "/api/honeyfiles",
+        # One of the 7 real Ansible-declared decoys (honeyfiles.
+        # KNOWN_HONEYFILE_PATHS) - must be rejected without ever touching
+        # the (fake) SSH channel.
+        json={"path": "/srv/finance/Q3_2026_Payroll_Master.xlsx"},
+        headers=_admin_header(client.application),
+    )
+    assert resp.status_code == 409
+    assert client.fake_controller.calls == []
+
+
+def test_create_honeyfile_reports_a_remote_failure_without_persisting_it(client):
+    client.fake_controller.fail_on.add("create_honeyfile")
+
+    resp = client.post(
+        "/api/honeyfiles",
+        json={"path": "/srv/records/new_decoy.pdf"},
+        headers=_admin_header(client.application),
+    )
+    assert resp.status_code == 502
+
+    listing = client.get("/api/honeyfiles").get_json()["honeyfiles"]
+    assert not any(h["path"] == "/srv/records/new_decoy.pdf" for h in listing)
+
+
+def test_create_honeyfile_marks_the_new_entry_source_custom(client):
+    client.post(
+        "/api/honeyfiles",
+        json={"path": "/srv/finance/new_decoy.xlsx"},
+        headers=_admin_header(client.application),
+    )
+    listing = client.get("/api/honeyfiles").get_json()["honeyfiles"]
+    entry = next(h for h in listing if h["path"] == "/srv/finance/new_decoy.xlsx")
+    assert entry["source"] == "custom"
+
+    static_entry = next(h for h in listing if h["path"] == "/srv/finance/Q3_2026_Payroll_Master.xlsx")
+    assert static_entry["source"] == "static"
+
+
+# ---------------------------------------------------------------------------
+# PUT /api/honeyfiles (task "remote honeyfile creation", extended with
+# update/delete, 2026-10-29)
+# ---------------------------------------------------------------------------
+
+
+def test_update_honeyfile_requires_administrator_role(client):
+    resp = client.put(
+        "/api/honeyfiles",
+        json={"path": "/srv/finance/Q3_2026_Payroll_Master.xlsx", "content": "new content"},
+    )
+    assert resp.status_code == 403
+
+
+def test_update_honeyfile_overwrites_content_on_a_static_decoy(client):
+    resp = client.put(
+        "/api/honeyfiles",
+        json={"path": "/srv/finance/Q3_2026_Payroll_Master.xlsx", "content": "updated content\n"},
+        headers=_admin_header(client.application),
+    )
+    body = resp.get_json()
+    assert resp.status_code == 200
+    assert body["path"] == "/srv/finance/Q3_2026_Payroll_Master.xlsx"
+    assert body["source"] == "static"
+
+    call_name, call_args = client.fake_controller.calls[-1]
+    assert call_name == "create_honeyfile"
+    assert call_args[1] == "/srv/finance/Q3_2026_Payroll_Master.xlsx"
+    assert call_args[2] == "updated content\n"
+
+
+def test_update_honeyfile_rejects_an_unknown_path(client):
+    resp = client.put(
+        "/api/honeyfiles",
+        json={"path": "/srv/finance/does_not_exist.xlsx", "content": "x"},
+        headers=_admin_header(client.application),
+    )
+    assert resp.status_code == 404
+    assert client.fake_controller.calls == []
+
+
+def test_update_honeyfile_reports_a_remote_failure(client):
+    client.fake_controller.fail_on.add("create_honeyfile")
+
+    resp = client.put(
+        "/api/honeyfiles",
+        json={"path": "/srv/finance/Q3_2026_Payroll_Master.xlsx", "content": "x"},
+        headers=_admin_header(client.application),
+    )
+    assert resp.status_code == 502
+
+
+# ---------------------------------------------------------------------------
+# DELETE /api/honeyfiles (task "remote honeyfile creation", extended with
+# update/delete, 2026-10-29)
+# ---------------------------------------------------------------------------
+
+
+def test_delete_honeyfile_requires_administrator_role(client):
+    client.post(
+        "/api/honeyfiles",
+        json={"path": "/srv/finance/new_decoy.xlsx"},
+        headers=_admin_header(client.application),
+    )
+    resp = client.delete("/api/honeyfiles", json={"path": "/srv/finance/new_decoy.xlsx"})
+    assert resp.status_code == 403
+
+
+def test_delete_honeyfile_removes_a_custom_decoy(client):
+    client.post(
+        "/api/honeyfiles",
+        json={"path": "/srv/finance/new_decoy.xlsx"},
+        headers=_admin_header(client.application),
+    )
+
+    resp = client.delete(
+        "/api/honeyfiles",
+        json={"path": "/srv/finance/new_decoy.xlsx"},
+        headers=_admin_header(client.application),
+    )
+    assert resp.status_code == 200
+    assert resp.get_json() == {"path": "/srv/finance/new_decoy.xlsx", "deleted": True}
+
+    call_name, call_args = client.fake_controller.calls[-1]
+    assert call_name == "delete_honeyfile"
+    assert call_args == ("airdr-target", "/srv/finance/new_decoy.xlsx")
+
+    listing = client.get("/api/honeyfiles").get_json()["honeyfiles"]
+    assert not any(h["path"] == "/srv/finance/new_decoy.xlsx" for h in listing)
+
+
+def test_delete_honeyfile_rejects_a_static_decoy(client):
+    resp = client.delete(
+        "/api/honeyfiles",
+        json={"path": "/srv/finance/Q3_2026_Payroll_Master.xlsx"},
+        headers=_admin_header(client.application),
+    )
+    assert resp.status_code == 400
+    assert client.fake_controller.calls == []
+
+    # Still reported as present - nothing was actually touched.
+    listing = client.get("/api/honeyfiles").get_json()["honeyfiles"]
+    assert any(h["path"] == "/srv/finance/Q3_2026_Payroll_Master.xlsx" for h in listing)
+
+
+def test_delete_honeyfile_rejects_an_unknown_path(client):
+    resp = client.delete(
+        "/api/honeyfiles",
+        json={"path": "/srv/finance/does_not_exist.xlsx"},
+        headers=_admin_header(client.application),
+    )
+    assert resp.status_code == 404
+    assert client.fake_controller.calls == []
+
+
+def test_delete_honeyfile_reports_a_remote_failure_without_removing_the_registry_entry(client):
+    client.post(
+        "/api/honeyfiles",
+        json={"path": "/srv/finance/new_decoy.xlsx"},
+        headers=_admin_header(client.application),
+    )
+    client.fake_controller.fail_on.add("delete_honeyfile")
+
+    resp = client.delete(
+        "/api/honeyfiles",
+        json={"path": "/srv/finance/new_decoy.xlsx"},
+        headers=_admin_header(client.application),
+    )
+    assert resp.status_code == 502
+
+    listing = client.get("/api/honeyfiles").get_json()["honeyfiles"]
+    assert any(h["path"] == "/srv/finance/new_decoy.xlsx" for h in listing)

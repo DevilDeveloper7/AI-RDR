@@ -9,7 +9,9 @@ import { apiClient } from './apiClient';
 import type {
   ActionRecord,
   AlertExplanation,
+  CreateHoneyFileRequest,
   DashboardSummary,
+  DeleteHoneyFileRequest,
   Detection,
   ListActionsParams,
   ListActionsResponse,
@@ -17,6 +19,7 @@ import type {
   ListDetectionsResponse,
   LoginResponse,
   MeResponse,
+  HoneyFileEntry,
   HoneyFileListResponse,
   StorageHealth,
   SystemHealth,
@@ -128,6 +131,38 @@ export function useHoneyFiles() {
   return useQuery({
     queryKey: ['honeyfiles'] as const,
     queryFn: () => apiClient.get<HoneyFileListResponse>('/api/honeyfiles'),
+  });
+}
+
+// POST /api/honeyfiles (administrator-only - task "remote honeyfile
+// creation", 2026-10-29). Invalidates the same ['honeyfiles'] key
+// useHoneyFiles() reads, same convention as useApproveAction() etc. below.
+export function useCreateHoneyFile() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreateHoneyFileRequest) => apiClient.post<HoneyFileEntry>('/api/honeyfiles', body),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['honeyfiles'] }),
+  });
+}
+
+// PUT /api/honeyfiles (administrator-only) - overwrites an existing
+// decoy's content, static or custom (see HoneyFileEntry's own `source`
+// field for which that is).
+export function useUpdateHoneyFile() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreateHoneyFileRequest) => apiClient.put<HoneyFileEntry>('/api/honeyfiles', body),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['honeyfiles'] }),
+  });
+}
+
+// DELETE /api/honeyfiles (administrator-only) - only ever valid for a
+// source="custom" entry; the backend rejects a static one.
+export function useDeleteHoneyFile() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: DeleteHoneyFileRequest) => apiClient.delete<{ path: string; deleted: boolean }>('/api/honeyfiles', body),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['honeyfiles'] }),
   });
 }
 

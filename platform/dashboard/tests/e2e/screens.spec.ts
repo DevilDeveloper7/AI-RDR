@@ -31,13 +31,13 @@ const SAMPLE_ACTION = {
 };
 
 const SAMPLE_HONEYFILES = [
-  { path: '/srv/finance/Q3_2026_Payroll_Master.xlsx', present: true },
-  { path: '/srv/finance/Vendor_Payments_2026.xlsx', present: true },
-  { path: '/srv/finance/Executive_Compensation_2026.xlsx', present: true },
-  { path: '/srv/records/Employee_SSN_Records.pdf', present: true },
-  { path: '/srv/records/Client_Contracts_Signed.pdf', present: true },
-  { path: '/srv/records/patient_database_backup.sql', present: false },
-  { path: '/srv/records/customer_pii_export.sql', present: false },
+  { path: '/srv/finance/Q3_2026_Payroll_Master.xlsx', present: true, deployed_at: '2026-09-21T13:19:40+00:00', source: 'static' },
+  { path: '/srv/finance/Vendor_Payments_2026.xlsx', present: true, deployed_at: '2026-09-21T13:19:40+00:00', source: 'static' },
+  { path: '/srv/finance/Executive_Compensation_2026.xlsx', present: true, deployed_at: '2026-09-21T13:19:40+00:00', source: 'static' },
+  { path: '/srv/records/Employee_SSN_Records.pdf', present: true, deployed_at: '2026-09-21T13:19:40+00:00', source: 'static' },
+  { path: '/srv/records/Client_Contracts_Signed.pdf', present: true, deployed_at: '2026-09-21T13:19:40+00:00', source: 'static' },
+  { path: '/srv/records/patient_database_backup.sql', present: false, deployed_at: '2026-09-21T13:19:40+00:00', source: 'static' },
+  { path: '/srv/records/customer_pii_export.sql', present: false, deployed_at: '2026-09-21T13:19:40+00:00', source: 'static' },
 ];
 
 const SAMPLE_SYSTEM_HEALTH = {
@@ -48,12 +48,18 @@ const SAMPLE_SYSTEM_HEALTH = {
   pathpredict_wired: false,
 };
 
-async function mockAuthAndBackend(page: Page, { actions = [SAMPLE_ACTION] } = {}) {
+async function mockAuthAndBackend(
+  page: Page,
+  {
+    actions = [SAMPLE_ACTION],
+    role = 'analyst',
+  }: { actions?: (typeof SAMPLE_ACTION)[]; role?: 'analyst' | 'administrator' } = {}
+) {
   await page.route('**/api/auth/login', (route) =>
-    route.fulfill({ json: { token: 'fake-test-token', username: 'test-analyst', role: 'analyst' } })
+    route.fulfill({ json: { token: 'fake-test-token', username: 'test-analyst', role } })
   );
   await page.route('**/api/auth/me', (route) =>
-    route.fulfill({ json: { username: 'test-analyst', role: 'analyst' } })
+    route.fulfill({ json: { username: 'test-analyst', role } })
   );
   await page.route('**/api/dashboard/summary', (route) =>
     route.fulfill({ json: { active_alerts_count: 3, critical_alerts_count: 2 } })
@@ -213,6 +219,32 @@ test('Denying a pending alert requires a reason and the confirmation checkbox', 
   await expect.poll(() => sentBody).toEqual({ denial_reason: 'false_positive' });
 });
 
+test('Denying can be reasoned as our own confirmed authorized activity', async ({ page }) => {
+  // Added 2026-10-29: for denying a real detection tripped by our OWN
+  // activity (e.g. testing honey-file create/edit/delete) - distinct
+  // from "false positive" (the detection itself was wrong - it wasn't,
+  // here) and "wrong playbook" (the response was also correct).
+  await mockAuthAndBackend(page);
+
+  let sentBody: unknown = null;
+  await page.route('**/api/actions/a1b2c3d4e5f6a7b8/deny', (route) => {
+    sentBody = route.request().postDataJSON();
+    route.fulfill({
+      json: { status: 'denied', action_id: 'a1b2c3d4e5f6a7b8', denial_reason: 'confirmed_authorized_activity' },
+    });
+  });
+
+  await login(page);
+  await page.goto('/alerts/a1b2c3d4e5f6a7b8/response');
+
+  await page.getByRole('button', { name: 'Deny response…' }).click();
+  await page.getByLabel(/This action has been confirmed/).check();
+  await page.getByLabel(/I confirm I am authorised to deny/).check();
+  await page.getByRole('button', { name: 'Confirm deny' }).click();
+
+  await expect.poll(() => sentBody).toEqual({ denial_reason: 'confirmed_authorized_activity' });
+});
+
 test('An executed action shows Undo, not Approve/Deny', async ({ page }) => {
   await mockAuthAndBackend(page, { actions: [{ ...SAMPLE_ACTION, status: 'executed' }] });
   await login(page);
@@ -220,4 +252,546 @@ test('An executed action shows Undo, not Approve/Deny', async ({ page }) => {
 
   await expect(page.getByRole('button', { name: 'Undo response' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Approve response' })).toHaveCount(0);
+});
+
+// Real dashboard gap, found live 2026-10-29: this screen used to show
+// action.entity (host[:pid], never a real process name) unlabeled under
+// "Process" - action_id 9fdda1f7f651b482 showed "Process: airdr-target"
+// with no further detail, even though the underlying pipeline sometimes
+// captures a real process_name/user_id (backend/ml_scoring.py's
+// build_live_windows()).
+test('Process/User show the real captured attribution when present', async ({ page }) => {
+  // ml_detection present below enables useAlertExplanation's fetch -
+  // mock it here (not in the shared helper) since most other tests in
+  // this file never set ml_detection and never trigger it.
+  await page.route('**/api/alerts/*/explanation', (route) =>
+    route.fulfill({ json: { action_id: 'a1b2c3d4e5f6a7b8', available: false } })
+  );
+  await mockAuthAndBackend(page, {
+    actions: [
+      {
+        ...SAMPLE_ACTION,
+        trigger: {
+          ...SAMPLE_ACTION.trigger,
+          ml_detection: {
+            model_version: 'v4',
+            feature_window_seconds: 30,
+            encryption_rate: null,
+            anomaly_score: 0.91,
+            predicted_label: 'ransomware',
+            confidence_level: 'critical',
+            host_id: 'airdr-target',
+            process_id: 4242,
+            window_index: 0,
+            file_mod_rate: 12.0,
+            n_events: 40,
+            write_read_ratio: 2.0,
+            rename_rate: 1.0,
+            unique_extensions_touched: 3,
+            event_mask: 2,
+            entropy_score: null,
+            process_name: 'python3',
+            user_id: '1001',
+          },
+        },
+      },
+    ],
+  });
+  await login(page);
+  await page.goto('/alerts/a1b2c3d4e5f6a7b8/response');
+
+  await expect(page.getByText('python3 (PID 4242)')).toBeVisible();
+  await expect(page.getByText('1001', { exact: true })).toBeVisible();
+  await expect(page.getByText('Not captured for this alert')).toHaveCount(0);
+});
+
+test('Process/User show an honest fallback when not captured', async ({ page }) => {
+  // SAMPLE_ACTION's own trigger has no ml_detection at all - the real,
+  // common case for a non-ML-sourced (e.g. honey-file) trigger.
+  await mockAuthAndBackend(page);
+  await login(page);
+  await page.goto('/alerts/a1b2c3d4e5f6a7b8/response');
+
+  // Appears twice (Process row + User row) - never silently falls back
+  // to printing the raw host/entity string as if it were a process name.
+  await expect(page.getByText('Not captured for this alert')).toHaveCount(2);
+});
+
+// Same root cause as the two tests above, found while investigating a
+// user report that the "Process" field looked inconsistent between
+// screens (2026-10-29) - the Dashboard's live feed and the Alerts list
+// both still rendered action.entity under a "Process / activity" header,
+// the exact same host[:pid]-as-process mislabeling ResponsePage's own
+// "Process" field was already fixed for. Host is its own separate
+// column on both tables - this only ever concerns the Process column.
+test('Dashboard live feed shows the real process name, not the raw host:pid entity', async ({ page }) => {
+  await mockAuthAndBackend(page, {
+    actions: [
+      {
+        ...SAMPLE_ACTION,
+        trigger: {
+          ...SAMPLE_ACTION.trigger,
+          ml_detection: {
+            model_version: 'v4',
+            feature_window_seconds: 30,
+            encryption_rate: null,
+            anomaly_score: 0.91,
+            predicted_label: 'ransomware',
+            confidence_level: 'critical',
+            host_id: 'airdr-target',
+            process_id: 4242,
+            window_index: 0,
+            file_mod_rate: 12.0,
+            n_events: 40,
+            write_read_ratio: 2.0,
+            rename_rate: 1.0,
+            unique_extensions_touched: 3,
+            event_mask: 2,
+            entropy_score: null,
+            process_name: '/usr/bin/chmod',
+            user_id: '0',
+          },
+        },
+      },
+    ],
+  });
+  await login(page);
+  await page.goto('/');
+
+  await expect(page.getByRole('cell', { name: '/usr/bin/chmod (PID 4242)' })).toBeVisible();
+  await expect(page.getByText('airdr-target:4242')).toHaveCount(0);
+});
+
+test('Alerts table shows an honest "Not captured" instead of the raw host:pid entity', async ({ page }) => {
+  // SAMPLE_ACTION's own trigger has no ml_detection - the real, common
+  // case for a non-ML-sourced trigger (e.g. honey-file).
+  await mockAuthAndBackend(page);
+  await login(page);
+  await page.goto('/alerts');
+
+  await expect(page.getByRole('cell', { name: 'Not captured (PID 4242)' })).toBeVisible();
+  await expect(page.getByText('airdr-target:4242')).toHaveCount(0);
+});
+
+// Real gap, two independent users: the Response screen used to show only
+// "Suspicious Behaviour / Executed" with zero explanation of what that
+// playbook actually does - fixed by weaving a human-readable description
+// (keyed off playbook_id, backend/playbooks.py's own step sequence) into
+// both the Alert summary ("What it does") and the Approve-confirmation
+// box, so "what am I approving" is answered before the click.
+test('Playbook description explains what the playbook does, in the summary and the Approve box', async ({ page }) => {
+  await mockAuthAndBackend(page);
+  await login(page);
+  await page.goto('/alerts/a1b2c3d4e5f6a7b8/response');
+
+  await expect(page.getByText('What it does')).toBeVisible();
+  // SAMPLE_ACTION is PB-02 (Suspicious Behaviour) - its real build_steps()
+  // sequence is snapshot_target -> update_policy (throttle) ->
+  // notify_and_open_case. The same description text is deliberately woven
+  // into both the summary dd and the Approve box below, so scope this
+  // first assertion to the dd specifically to avoid a strict-mode
+  // "multiple elements" match.
+  await expect(page.getByRole('definition').filter({ hasText: 'throttles (but does not kill) the suspicious process' })).toBeVisible();
+  // Same description also woven into the Approve box, not just the summary.
+  await expect(page.getByText(/Confirms the automatic response.*should proceed/)).toBeVisible();
+  await expect(page.getByText(/This Suspicious Behaviour playbook backs up the targeted files/)).toBeVisible();
+});
+
+// Real gap: action.results (ARM's real per-step execution outcomes) was
+// captured by the backend but never rendered anywhere on this screen.
+test('Executed action renders its real per-step results as "What this playbook did"', async ({ page }) => {
+  await mockAuthAndBackend(page, {
+    actions: [
+      {
+        ...SAMPLE_ACTION,
+        status: 'executed',
+        results: [
+          { action: 'snapshot_target', status: 'success', reversible: true, detail: { snapshot_id: 'snap-001' }, timestamp: '2026-10-15T09:41:15+00:00' },
+          { action: 'update_policy', status: 'success', reversible: true, detail: { rule: 'throttle_process:4242' }, timestamp: '2026-10-15T09:41:16+00:00' },
+          { action: 'notify_and_open_case', status: 'failed', reversible: false, detail: { error: 'case service unreachable' }, timestamp: '2026-10-15T09:41:17+00:00' },
+        ],
+      },
+    ],
+  });
+  await login(page);
+  await page.goto('/alerts/a1b2c3d4e5f6a7b8/response');
+
+  await expect(page.getByText('What this playbook did')).toBeVisible();
+  await expect(page.getByText('Snapshot created')).toBeVisible();
+  await expect(page.getByText('Policy updated')).toBeVisible();
+  await expect(page.getByText('Case opened, analyst notified')).toBeVisible();
+  await expect(page.getByText(/Snapshot Id: snap-001/)).toBeVisible();
+  await expect(page.getByText(/Rule: throttle_process:4242/)).toBeVisible();
+  await expect(page.getByText(/Error: case service unreachable/)).toBeVisible();
+  await expect(page.getByText('failed', { exact: true })).toBeVisible();
+});
+
+test('A pending action with no results yet shows an honest "nothing has run" message', async ({ page }) => {
+  await mockAuthAndBackend(page);
+  await login(page);
+  await page.goto('/alerts/a1b2c3d4e5f6a7b8/response');
+
+  await expect(page.getByText('What this playbook did')).toBeVisible();
+  await expect(page.getByText('Nothing has run yet - awaiting approval.')).toBeVisible();
+});
+
+// Real gap: the SHAP breakdown used to require a click-through to a
+// separate page even though most of the Response screen was empty space.
+// It should now render inline by default.
+test('SHAP explanation renders inline on the Response screen, no click-through required', async ({ page }) => {
+  await page.route('**/api/alerts/*/explanation', (route) =>
+    route.fulfill({
+      json: {
+        action_id: 'a1b2c3d4e5f6a7b8',
+        available: true,
+        model: 'RF+XGBoost ensemble',
+        ransomware_probability: 0.91,
+        threshold: 0.7,
+        base_value: 0.1,
+        explanation_line: 'File modification rate drove this prediction toward ransomware.',
+        contributions: [
+          { feature: 'file_mod_rate', label: 'File modification rate', value: 12.0, shap_value: 0.42, direction: 'toward_ransomware' },
+        ],
+      },
+    })
+  );
+  await mockAuthAndBackend(page, {
+    actions: [
+      {
+        ...SAMPLE_ACTION,
+        trigger: {
+          ...SAMPLE_ACTION.trigger,
+          ml_detection: {
+            model_version: 'v4',
+            feature_window_seconds: 30,
+            encryption_rate: null,
+            anomaly_score: 0.91,
+            predicted_label: 'ransomware',
+            confidence_level: 'critical',
+            host_id: 'airdr-target',
+            process_id: 4242,
+            window_index: 0,
+            file_mod_rate: 12.0,
+            n_events: 40,
+            write_read_ratio: 2.0,
+            rename_rate: 1.0,
+            unique_extensions_touched: 3,
+            event_mask: 2,
+            entropy_score: null,
+          },
+        },
+      },
+    ],
+  });
+  await login(page);
+  await page.goto('/alerts/a1b2c3d4e5f6a7b8/response');
+
+  await expect(page.getByText('Full per-feature model attribution')).toBeVisible();
+  // "Feature contributions" (the panel's own card title), "Detection
+  // threshold"/"70%" (its stat tile) and the formatted SHAP value
+  // ("+0.420") only ever render inside the embedded panel - unlike
+  // ransomware_probability/model/explanation_line, which the Evidence
+  // section above already shows its own copy of, so asserting on those
+  // here would hit Playwright's strict-mode "multiple elements" error.
+  await expect(page.getByText('Feature contributions')).toBeVisible();
+  await expect(page.getByText('Detection threshold')).toBeVisible();
+  await expect(page.getByText('70%', { exact: true })).toBeVisible();
+  await expect(page.getByText('+0.420')).toBeVisible();
+  // The old click-through button is gone now that the content is inline.
+  await expect(page.getByRole('button', { name: 'full per-feature attribution' })).toHaveCount(0);
+});
+
+// ---------------------------------------------------------------------------
+// Dashboard KPI tiles -> deep-linked, pre-filtered Alerts/Honey Files/
+// Integrations screens (real user request: "click active alerts... click
+// critical alerts counter - same redirect but with already applied filter").
+// ---------------------------------------------------------------------------
+
+test('Clicking Active Alerts goes to Alerts, pre-filtered to Pending approval', async ({ page }) => {
+  await mockAuthAndBackend(page);
+  await login(page);
+  await page.goto('/');
+
+  await page.getByText('Active Alerts').click();
+  await page.waitForURL('**/alerts?status=pending_approval');
+  // Matches backend/app.py's own active_alerts_count definition exactly -
+  // status=="pending_approval" - confirmed by the dropdown reflecting it,
+  // not just the URL.
+  await expect(page.getByRole('combobox', { name: 'Response state' })).toHaveValue('pending_approval');
+});
+
+test('Clicking Critical Alerts goes to Alerts, pre-filtered to critical severity', async ({ page }) => {
+  await mockAuthAndBackend(page);
+  await login(page);
+  await page.goto('/');
+
+  await page.getByText('Critical Alerts').click();
+  await page.waitForURL('**/alerts?risk_tier=critical');
+  // Matches critical_alerts_count exactly - risk_tier=="critical".
+  await expect(page.getByRole('combobox', { name: 'Severity' })).toHaveValue('critical');
+});
+
+test('An /alerts URL with an unrecognized filter value is ignored, not applied blindly', async ({ page }) => {
+  await mockAuthAndBackend(page);
+  await login(page);
+  await page.goto('/alerts?risk_tier=not-a-real-tier&status=also-not-real');
+
+  await expect(page.getByRole('combobox', { name: 'Severity' })).toHaveValue('');
+  await expect(page.getByRole('combobox', { name: 'Response state' })).toHaveValue('');
+});
+
+test('Clicking Honey Files goes to the Honey Files screen', async ({ page }) => {
+  await mockAuthAndBackend(page);
+  await login(page);
+  await page.goto('/');
+
+  await page.getByText('Honey Files').click();
+  await page.waitForURL('**/honey-files');
+  await expect(page.getByRole('heading', { name: 'Honey Files' })).toBeVisible();
+});
+
+test('Clicking Systems Monitored goes to the Integrations screen', async ({ page }) => {
+  await mockAuthAndBackend(page);
+  await login(page);
+  await page.goto('/');
+
+  await page.getByText('Systems Monitored').click();
+  await page.waitForURL('**/integrations');
+});
+
+test('Honey Files recent triggers show the full date, not just the time', async ({ page }) => {
+  await mockAuthAndBackend(page);
+  await login(page);
+  await page.goto('/honey-files');
+
+  // SAMPLE_ACTION's created_at is 2026-10-15T09:41:14+00:00 - the list
+  // used to render toLocaleTimeString() alone (time only, no date, no
+  // way to tell "today" from "last week" apart). Asserting on the real
+  // locale-formatted date substring rather than hardcoding one locale's
+  // exact string.
+  const expectedDate = new Date('2026-10-15T09:41:14+00:00').toLocaleDateString();
+  await expect(page.getByText(expectedDate)).toBeVisible();
+});
+
+// ---------------------------------------------------------------------------
+// Remote honeyfile creation (task "remote honeyfile creation", 2026-10-29).
+// ---------------------------------------------------------------------------
+
+test('Decoy files table shows a real Deployed date for every row', async ({ page }) => {
+  await mockAuthAndBackend(page);
+  await login(page);
+  await page.goto('/honey-files');
+
+  const expectedDate = new Date('2026-09-21T13:19:40+00:00').toLocaleDateString();
+  await expect(page.getByRole('cell', { name: expectedDate }).first()).toBeVisible();
+});
+
+test('The create-decoy form is hidden from an analyst session', async ({ page }) => {
+  await mockAuthAndBackend(page, { role: 'analyst' });
+  await login(page);
+  await page.goto('/honey-files');
+
+  await expect(page.getByRole('heading', { name: 'Decoy files' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Add a decoy file' })).not.toBeVisible();
+});
+
+test('An administrator can create a new decoy file over the real endpoint', async ({ page }) => {
+  await mockAuthAndBackend(page, { role: 'administrator' });
+
+  let sentBody: unknown = null;
+  await page.route('**/api/honeyfiles', (route) => {
+    if (route.request().method() !== 'POST') {
+      return route.fallback();
+    }
+    sentBody = route.request().postDataJSON();
+    route.fulfill({
+      status: 201,
+      json: { path: '/srv/finance/Annual_Audit_2027.xlsx', present: true, deployed_at: '2026-10-29T12:00:00+00:00' },
+    });
+  });
+
+  await login(page);
+  await page.goto('/honey-files');
+
+  await page.getByLabel(/Path \(under/).fill('/srv/finance/Annual_Audit_2027.xlsx');
+  await page.getByRole('button', { name: 'Create decoy file' }).click();
+
+  await expect.poll(() => sentBody).toEqual({ path: '/srv/finance/Annual_Audit_2027.xlsx' });
+  await expect(page.getByText('Created /srv/finance/Annual_Audit_2027.xlsx on airdr-target.')).toBeVisible();
+});
+
+test('A rejected decoy creation shows the real backend error, not a generic one', async ({ page }) => {
+  await mockAuthAndBackend(page, { role: 'administrator' });
+
+  await page.route('**/api/honeyfiles', (route) => {
+    if (route.request().method() !== 'POST') {
+      return route.fallback();
+    }
+    route.fulfill({ status: 400, json: { error: 'path must be an absolute path with no \'..\' segments' } });
+  });
+
+  await login(page);
+  await page.goto('/honey-files');
+
+  await page.getByLabel(/Path \(under/).fill('relative/path.xlsx');
+  await page.getByRole('button', { name: 'Create decoy file' }).click();
+
+  await expect(page.getByText("path must be an absolute path with no '..' segments")).toBeVisible();
+});
+
+test('The decoy path input is styled, not a bare unstyled browser input', async ({ page }) => {
+  // Regression test: the "ta" CSS class used to be scoped to `textarea.ta`
+  // only, so this <input className="ta"> silently fell back to default
+  // browser styling - too narrow to comfortably read a real file path.
+  // Only width is asserted, not a color: --surface is #fff in light mode
+  // (tokens.css), identical to a totally unstyled input's own default
+  // background, so color can't reliably distinguish "styled" from "not"
+  // across both themes - width is the one theme-independent signal that
+  // directly verifies the actual complaint (too short to read).
+  await mockAuthAndBackend(page, { role: 'administrator' });
+  await login(page);
+  await page.goto('/honey-files');
+
+  const pathInput = page.getByLabel(/Path \(under/);
+  const box = await pathInput.boundingBox();
+  expect(box?.width ?? 0).toBeGreaterThan(300); // a bare default <input> is ~170-250px
+});
+
+test('An administrator can edit an existing decoy\'s content over the real endpoint', async ({ page }) => {
+  await mockAuthAndBackend(page, { role: 'administrator' });
+
+  let sentBody: unknown = null;
+  let method: string | null = null;
+  await page.route('**/api/honeyfiles', (route) => {
+    if (route.request().method() !== 'PUT') {
+      return route.fallback();
+    }
+    method = route.request().method();
+    sentBody = route.request().postDataJSON();
+    route.fulfill({
+      json: {
+        path: '/srv/finance/Q3_2026_Payroll_Master.xlsx',
+        present: true,
+        deployed_at: '2026-09-21T13:19:40+00:00',
+        source: 'static',
+      },
+    });
+  });
+
+  await login(page);
+  await page.goto('/honey-files');
+
+  await page.getByRole('row', { name: /Q3_2026_Payroll_Master/ }).getByRole('button', { name: 'Edit' }).click();
+  await page.getByLabel(/New content/).fill('replacement content');
+  await page.getByRole('button', { name: 'Save' }).click();
+
+  await expect.poll(() => method).toBe('PUT');
+  await expect.poll(() => sentBody).toEqual({
+    path: '/srv/finance/Q3_2026_Payroll_Master.xlsx',
+    content: 'replacement content',
+  });
+  // The inline editor closes back to the normal row on success.
+  await expect(page.getByLabel(/New content/)).not.toBeVisible();
+});
+
+test('Deleting a static decoy is disabled with an explanation, not offered', async ({ page }) => {
+  await mockAuthAndBackend(page, { role: 'administrator' });
+  await login(page);
+  await page.goto('/honey-files');
+
+  const deleteButton = page
+    .getByRole('row', { name: /Q3_2026_Payroll_Master/ })
+    .getByRole('button', { name: 'Delete' });
+  await expect(deleteButton).toBeDisabled();
+  await expect(deleteButton).toHaveAttribute('title', /Ansible-declared/);
+});
+
+test('An administrator can delete a custom decoy through a two-step confirm', async ({ page }) => {
+  await mockAuthAndBackend(page, { role: 'administrator' });
+  await page.route('**/api/honeyfiles', (route) => {
+    if (route.request().method() !== 'GET') {
+      return route.fallback();
+    }
+    route.fulfill({
+      json: {
+        honeyfiles: [
+          ...SAMPLE_HONEYFILES,
+          {
+            path: '/srv/finance/Annual_Audit_2027.xlsx',
+            present: true,
+            deployed_at: '2026-10-29T12:00:00+00:00',
+            source: 'custom',
+          },
+        ],
+      },
+    });
+  });
+
+  let deleteCalled = false;
+  await page.route('**/api/honeyfiles', (route) => {
+    if (route.request().method() !== 'DELETE') {
+      return route.fallback();
+    }
+    deleteCalled = true;
+    route.fulfill({ json: { path: '/srv/finance/Annual_Audit_2027.xlsx', deleted: true } });
+  });
+
+  await login(page);
+  await page.goto('/honey-files');
+
+  const row = page.getByRole('row', { name: /Annual_Audit_2027/ });
+  await row.getByRole('button', { name: 'Delete' }).click();
+  // Armed, not yet deleted.
+  await expect.poll(() => deleteCalled).toBe(false);
+  await row.getByRole('button', { name: 'Confirm delete' }).click();
+
+  await expect.poll(() => deleteCalled).toBe(true);
+});
+
+test('The honeyfile-write-triggers-a-real-alert note is shown to administrators only', async ({ page }) => {
+  await mockAuthAndBackend(page, { role: 'administrator' });
+  await login(page);
+  await page.goto('/honey-files');
+  await expect(page.getByText(/Honey-File Trigger.*alert in the Alerts feed/)).toBeVisible();
+});
+
+// ---------------------------------------------------------------------------
+// Dark theme toggle (design-review follow-up, 2026-10-29).
+// ---------------------------------------------------------------------------
+
+test('The theme toggle flips the real resolved theme and persists it across a reload', async ({ page }) => {
+  await mockAuthAndBackend(page);
+  await login(page);
+  await page.goto('/');
+
+  const html = page.locator('html');
+  // Whatever the system/default resolved to, the toggle's own aria-label
+  // names the state it'll switch TO - asserting on that rather than a
+  // hardcoded starting theme, since CI's own OS-level color-scheme
+  // default isn't this test's concern.
+  const toggle = page.getByRole('button', { name: /Switch to (dark|light) theme/ });
+  const goingTo = (await toggle.getAttribute('aria-label'))!.includes('dark') ? 'dark' : 'light';
+
+  await toggle.click();
+  await expect(html).toHaveAttribute('data-theme', goingTo);
+
+  // Persisted - a reload must not lose the explicit choice (index.html's
+  // own inline script applies it before React mounts).
+  await page.reload();
+  await expect(html).toHaveAttribute('data-theme', goingTo);
+
+  // The real visual effect, not just the attribute: body's computed
+  // background actually changes between the two themes.
+  const bg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+  if (goingTo === 'dark') {
+    expect(bg).toBe('rgb(11, 12, 15)');
+  } else {
+    expect(bg).toBe('rgb(247, 247, 248)');
+  }
+
+  // Toggling again returns to the other theme and label.
+  await toggle.click();
+  const backTo = goingTo === 'dark' ? 'light' : 'dark';
+  await expect(html).toHaveAttribute('data-theme', backTo);
+  await expect(page.getByRole('button', { name: new RegExp(`Switch to ${goingTo} theme`) })).toBeVisible();
 });

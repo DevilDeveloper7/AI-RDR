@@ -9,7 +9,7 @@
 *{box-sizing:border-box}
 button{font:inherit;cursor:pointer;color:inherit}
 svg.icon{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round;flex:none}
-.mono{font-family:var(--mono);font-size:13px;font-variant-numeric:tabular-nums}.mut{color:var(--text-secondary)}
+.mono{font-family:var(--mono);font-size:var(--fs-xs);font-variant-numeric:tabular-nums}.mut{color:var(--text-secondary)}
 
 /* ---------- Shell: logo, floating navigation, main column ---------- */
 .logo{position:fixed;left:24px;top:36px;width:44px;height:44px;z-index:12;display:block}
@@ -21,9 +21,11 @@ svg.icon{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.5;s
 .floatnav a:hover{background:var(--surface-secondary);color:var(--text-primary)}
 .floatnav a.on{background:var(--primary-red-light);color:var(--primary-red)}
 .airdr-main{padding:34px 32px 56px 112px;min-width:0}
-.screen{max-width:1500px;margin:0 auto 0 0}
+.screen{max-width:1500px;margin:0 auto}
 .topbar{position:fixed;top:28px;right:32px;z-index:12;display:flex;align-items:center;gap:12px;border-radius:999px;background:var(--surface);
-  padding:8px 16px;box-shadow:0 0 0 1px var(--glow),0 4px 16px var(--glow);font-size:13px;color:var(--text-secondary)}
+  padding:8px 16px;box-shadow:0 0 0 1px var(--shadow),0 4px 16px var(--shadow);font-size:var(--fs-xs);color:var(--text-secondary)}
+.topbar .theme-toggle{display:inline-flex;border:0;background:none;color:var(--text-secondary);padding:2px;border-radius:50%}
+.topbar .theme-toggle:hover{color:var(--text-primary);background:var(--surface-secondary)}
 .topbar .dot{width:8px;height:8px;border-radius:50%;background:#9CA3AF}
 .topbar .dot.live{background:var(--success)}
 .topbar button{border:0;background:none;color:var(--primary-red-dark);font-weight:500}
@@ -31,21 +33,26 @@ svg.icon{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.5;s
 
 /* ---------- Page header ---------- */
 .ph{display:flex;align-items:flex-start;gap:16px;margin-bottom:26px;flex-wrap:wrap;min-height:60px}
-.ph h2{margin:0;font-size:28px;line-height:1.2;font-weight:700;letter-spacing:-.02em}
-.ph .ttl{flex:1 1 320px;min-width:0}.ph p{margin:4px 0 0;color:var(--text-secondary);font-size:15px}
+.ph h2{margin:0;font-size:var(--fs-lg);line-height:1.2;font-weight:700;letter-spacing:-.02em}
+.ph .ttl{flex:1 1 320px;min-width:0}.ph p{margin:4px 0 0;color:var(--text-secondary);font-size:var(--fs-md)}
 .ph .sp{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-left:auto;padding-top:2px}
-.back{border:0;background:none;color:var(--text-secondary);display:flex;align-items:center;gap:6px;padding:0;margin:0 0 6px;font-size:14px}.back:hover{color:var(--text-primary)}
+.back{border:0;background:none;color:var(--text-secondary);display:flex;align-items:center;gap:6px;padding:0;margin:0 0 6px;font-size:var(--fs-sm)}.back:hover{color:var(--text-primary)}
 
 /* ---------- Grid and cards ---------- */
 .grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:22px}
 .c12{grid-column:span 12}.c8{grid-column:span 8}.c7{grid-column:span 7}.c6{grid-column:span 6}.c5{grid-column:span 5}.c4{grid-column:span 4}.c3{grid-column:span 3}
-.card{background:var(--surface);border-radius:var(--r-card);box-shadow:0 0 0 1px var(--glow),0 8px 28px var(--glow);min-width:0;overflow:hidden}
-.card>h3{margin:0;padding:20px 22px 16px;font-size:15px;font-weight:650;display:flex;align-items:center;gap:8px}
+.card{background:var(--surface);border-radius:var(--r-card);border:1px solid var(--border);min-width:0;overflow:hidden}
+.card>h3{margin:0;padding:20px 22px 16px;font-size:var(--fs-md);font-weight:650;display:flex;align-items:center;gap:8px}
 .card>h3.rule{border-bottom:1px solid var(--hair)}
-.card>h3>span:not(.tag){margin-left:auto;font-weight:400;color:var(--text-secondary);font-size:14px}
+.card>h3>span:not(.tag){margin-left:auto;font-weight:400;color:var(--text-secondary);font-size:var(--fs-sm)}
 .pad{padding:18px 22px 22px}
-.stat{padding:20px 22px 22px;box-shadow:0 0 0 1px var(--glow-strong),0 6px 22px var(--glow-strong)}
-.stat small{display:block;color:var(--text-secondary);font-size:15px}.stat b{display:block;font-size:32px;line-height:1.2;font-weight:700;margin-top:4px;letter-spacing:-.01em}.stat.crit b{color:var(--primary-red)}
+.stat{padding:20px 22px 22px}
+.stat small{display:block;color:var(--text-secondary);font-size:var(--fs-md)}.stat b{display:block;font-size:var(--fs-xl);line-height:1.2;font-weight:700;margin-top:4px;letter-spacing:-.01em}
+/* Critical KPI tiles get their own distinct red border+wash instead of
+   sharing the generic card border - severity-level emphasis, not
+   ambient branding (see tokens.css's own design-review comment). */
+.stat.crit{border-color:var(--primary-red);background:var(--primary-red-light)}
+.stat.crit b{color:var(--primary-red)}
 
 /* ---------- Buttons ---------- */
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:9px 16px;border:1px solid var(--border);background:var(--surface);border-radius:var(--r);font-weight:500;color:var(--text-primary);line-height:1.25}
@@ -53,30 +60,30 @@ svg.icon{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.5;s
 .btn.p{background:var(--primary-red);border-color:var(--primary-red);color:#fff;font-weight:600}.btn.p:hover{background:var(--primary-red-dark);border-color:var(--primary-red-dark)}
 .btn.d{color:var(--primary-red-dark);border-color:var(--danger-border)}.btn.d:hover{background:var(--primary-red-light)}
 .btn:disabled{opacity:.5;cursor:default}.btn:disabled:hover{background:var(--surface)}.btn.p:disabled:hover{background:var(--primary-red)}.btn.d:disabled:hover{background:var(--surface)}
-.btn.pill{border-radius:999px;padding:10px 20px;background:var(--surface);box-shadow:0 0 0 1px var(--glow),0 4px 16px var(--glow);border-color:transparent}
-.sm{padding:6px 12px;font-size:13px}
+.btn.pill{border-radius:999px;padding:10px 20px;background:var(--surface)}
+.sm{padding:6px 12px;font-size:var(--fs-xs)}
 .link{border:0;background:none;color:var(--primary-red);font-weight:500;padding:0 6px}.link:hover{text-decoration:underline}
 .acts{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
 
 /* ---------- Tables ---------- */
 .tw{overflow-x:auto}
-.tw table{width:100%;border-collapse:collapse;font-size:14px}
-.tw th{text-align:left;font-weight:500;font-size:13.5px;color:var(--text-secondary);padding:13px 22px;background:var(--surface-secondary);white-space:nowrap}
+.tw table{width:100%;border-collapse:collapse;font-size:var(--fs-sm)}
+.tw th{text-align:left;font-weight:500;font-size:var(--fs-xs);color:var(--text-secondary);padding:13px 22px;background:var(--surface-secondary);white-space:nowrap}
 .tw td{padding:15px 22px;border-bottom:1px solid var(--hair);vertical-align:middle}
 .tw tr:last-child td{border-bottom:0}
 .tw tbody tr.row{cursor:pointer;transition:background .1s}.tw tbody tr.row:hover,.tw tbody tr.row:focus-visible{background:var(--row-hover)}
 .tw tr.sel{background:var(--primary-red-light)!important}
-.tw td .sub{display:block;color:var(--text-secondary);font-family:var(--mono);font-size:13px;margin-top:1px}
+.tw td .sub{display:block;color:var(--text-secondary);font-family:var(--mono);font-size:var(--fs-xs);margin-top:1px}
 
 /* ---------- Badges ---------- */
-.tag{display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:600;line-height:1.35;padding:3px 9px;border-radius:5px;white-space:nowrap;color:#fff}
+.tag{display:inline-flex;align-items:center;gap:6px;font-size:var(--fs-xs);font-weight:600;line-height:1.35;padding:3px 9px;border-radius:5px;white-space:nowrap;color:#fff}
 .tag svg{width:14px;height:14px;stroke-width:1.7}
 .tag.crit{background:#C81E1E}.tag.high{background:#C2410C}.tag.med{background:#F2B705;color:#2E2200}.tag.ok{background:#15803D}.tag.info{background:#4338CA}.tag.gr{background:#6B7280}
 
 /* ---------- Definition lists, sections ---------- */
 dl{display:grid;grid-template-columns:150px 1fr;gap:13px 14px;margin:0;align-items:center}dt{color:var(--text-secondary)}dd{margin:0;min-width:0}
-.note{background:var(--surface-secondary);border-radius:var(--r);padding:14px 16px;color:var(--text-secondary);font-size:14px;line-height:1.5}
-.evid dt,.evid dd{font-family:var(--mono);font-size:13px}.evid{grid-template-columns:200px 1fr}
+.note{background:var(--surface-secondary);border-radius:var(--r);padding:14px 16px;color:var(--text-secondary);font-size:var(--fs-sm);line-height:1.5}
+.evid dt,.evid dd{font-family:var(--mono);font-size:var(--fs-xs)}.evid{grid-template-columns:200px 1fr}
 
 /* ---------- Timelines ---------- */
 .tl{list-style:none;margin:0;padding:0}
@@ -84,19 +91,19 @@ dl{display:grid;grid-template-columns:150px 1fr;gap:13px 14px;margin:0;align-ite
 .tl li:last-child{border-left-color:transparent;padding-bottom:0}
 .tl li:before{content:"";position:absolute;left:-4px;top:7px;width:7px;height:7px;border-radius:50%;background:var(--text-secondary)}
 .tl li.hot:before{background:var(--primary-red)}
-.tl time{width:70px;flex:none;color:var(--text-secondary);font-family:var(--mono);font-size:13px}
+.tl time{width:70px;flex:none;color:var(--text-secondary);font-family:var(--mono);font-size:var(--fs-xs)}
 
 /* ---------- SHAP-style attribution bars ---------- */
 .bar{display:grid;grid-template-columns:minmax(120px,190px) 1fr 56px;gap:14px;align-items:center;margin:12px 0}
 .bar .t{background:var(--surface-secondary);height:20px;border-radius:5px;position:relative}.bar i{position:absolute;top:0;bottom:0;border-radius:4px}
-.bar .axis{position:absolute;left:50%;top:-3px;bottom:-3px;border-left:1px solid #B8B8C0}
+.bar .axis{position:absolute;left:50%;top:-3px;bottom:-3px;border-left:1px solid var(--border)}
 .bar b{text-align:left}
 
 /* ---------- Response actions ---------- */
 .opt{display:flex;flex-direction:column;gap:12px}
-.opt.dz{border:1px solid var(--danger-border);background:var(--danger-surface);border-radius:var(--r-card);padding:18px 22px 22px}
-textarea.ta{width:100%;min-height:78px;border:1px solid var(--hair);border-radius:var(--r);padding:12px;font:inherit;resize:vertical;background:var(--surface);color:var(--text-primary)}
-textarea.ta::placeholder{color:var(--text-secondary)}
+.opt.dz{border:1px solid var(--danger-border);background:var(--danger-surface);border-radius:var(--r-md);padding:18px 22px 22px}
+.ta{width:100%;min-height:78px;border:1px solid var(--hair);border-radius:var(--r);padding:12px;font:inherit;resize:vertical;background:var(--surface);color:var(--text-primary)}
+.ta::placeholder{color:var(--text-secondary)}
 input[type=checkbox]{accent-color:var(--primary-red);width:16px;height:16px;vertical-align:-3px;margin-right:6px}
 
 /* ---------- Filters, pagination, selects ---------- */
@@ -106,6 +113,19 @@ select.pill{appearance:none;-webkit-appearance:none;border:1px solid transparent
   background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%236B7280' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m19.5 8.25-7.5 7.5-7.5-7.5'/%3E%3C/svg%3E");
   background-repeat:no-repeat;background-position:right 14px center;background-size:14px}
 select.pill:hover{border-color:var(--border)}
+/* The chevron is a data-URI SVG with its stroke color baked in as a
+   literal hex, not a CSS var - it can't follow --text-secondary across
+   themes on its own, so it gets an explicit dark-mode override here
+   (lighter gray, matching dark mode's own --text-secondary) instead of
+   staying stuck on the light-mode gray against a dark background. */
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]) select.pill{
+    background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%239CA3AF' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m19.5 8.25-7.5 7.5-7.5-7.5'/%3E%3C/svg%3E");
+  }
+}
+:root[data-theme="dark"] select.pill{
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%239CA3AF' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m19.5 8.25-7.5 7.5-7.5-7.5'/%3E%3C/svg%3E");
+}
 .pg{display:flex;justify-content:space-between;align-items:center;padding:16px 22px;color:var(--text-secondary);flex-wrap:wrap;gap:10px;border-top:1px solid var(--hair)}
 .pg .acts{gap:8px}.pg .btn{padding:7px 14px;min-width:38px;font-weight:500}.pg .btn.p{font-weight:600}
 

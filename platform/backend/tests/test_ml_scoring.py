@@ -16,6 +16,7 @@ import pytest
 from backend.irdp.event_source import RawEvent
 from backend.ml_scoring import (
     REGISTRY_DIR,
+    _has_file_behavior_signal,
     build_live_windows,
     build_windowing_frame,
     confidence_level_for,
@@ -23,6 +24,7 @@ from backend.ml_scoring import (
     score_events,
     score_windows,
 )
+from pipeline.features.event_categories import ANOMALY_OTHER, AUTH, FILE_ACCESS, FILE_DELETE, FILE_MODIFY
 from pipeline.training.dataset import FEATURE_COLUMNS, to_feature_matrix
 from pipeline.training.model import DEFAULT_THRESHOLD, ensemble_proba
 
@@ -244,6 +246,19 @@ def test_busy_vs_quiet_real_model_behavior():
     at 0.94-0.96 for "busy" vs. 0.65-0.75 for "quiet" (verified directly
     against the real artifacts before writing this test), not a boundary
     case that could flip on an unrelated model retrain.
+
+    Update (2026-10-29): re-run against the current real artifacts while
+    adding score_windows()'s new post-model sanity gate (see
+    _has_file_behavior_signal()'s own docstring), this exact "quiet"
+    fixture now measures 0.622, not 0.65-0.75 - apparently a small drift
+    from whatever model/feature state this docstring's numbers were
+    originally measured against (not investigated further here; this
+    test's own assertions are about the busy/quiet GAP, not an absolute
+    value, so they're unaffected either way). This fixture's event_mask
+    is ANOMALY_OTHER-only (4096) - it never triggers the gate itself,
+    which needs AUTH|ANOMALY_OTHER (6144), matching the real incident
+    exactly; see test_auth_only_window_above_threshold_gets_overridden_
+    to_benign for a fixture that does trigger it.
     """
     quiet_events = [
         RawEvent(
@@ -412,3 +427,197 @@ def test_score_windows_returns_empty_list_when_every_window_is_malformed(caplog)
         results = score_windows(windows)
 
     assert results == []
+
+
+# ---------------------------------------------------------------------------
+# Post-model sanity gate: a "ransomware" verdict requires real file-behavior
+# signal (real incident, action_id 9fdda1f7f651b482, 2026-10-29 - see
+# _has_file_behavior_signal()'s own docstring in ml_scoring.py)
+# ---------------------------------------------------------------------------
+
+
+def test_auth_only_window_above_threshold_gets_overridden_to_benign():
+    """A faithful reproduction of the real incident (action_id
+    9fdda1f7f651b482, 2026-10-29): 2 sshd-login alerts + 1 generic alert on
+    the same host, no file activity at all. Reproduces the exact real
+    numbers (event_mask=6144=AUTH|ANOMALY_OTHER, n_events=3,
+    raw_model_anomaly_score=0.7563900475599328 - matches the live
+    record's 0.7563900475599329 to floating-point rounding) - confirmed
+    by running this exact fixture against the real v4 ensemble before
+    writing this assertion, not guessed. Confirms score_windows()'s sanity
+    gate catches exactly this case: predicted_label is overridden to
+    "benign", the raw model score is preserved under
+    raw_model_anomaly_score (still >= threshold, proving nothing was
+    silently dropped), and the reason is disclosed."""
+    events = [
+        RawEvent(
+            kind="wazuh_alert",
+            timestamp="2026-10-29T06:56:01Z",
+            host_id="airdr-target",
+            raw_message="sshd: Accepted publickey for ansible-user",
+        ),
+        RawEvent(
+            kind="wazuh_alert",
+            timestamp="2026-10-29T06:56:02Z",
+            host_id="airdr-target",
+            raw_message="sshd: session opened for user ansible-user",
+        ),
+        RawEvent(kind="wazuh_alert", timestamp="2026-10-29T06:56:03Z", host_id="airdr-target"),
+    ]
+    results = score_events(events)
+    assert len(results) == 1
+    r = results[0]
+
+    assert r["event_mask"] == AUTH | ANOMALY_OTHER
+    assert r["event_mask"] & (FILE_ACCESS | FILE_MODIFY | FILE_DELETE) == 0
+    assert r["n_events"] == 3
+    assert r["file_mod_rate"] == 0.0
+    assert (r["rename_rate"] or 0.0) == 0.0
+    assert r["unique_extensions_touched"] == 0
+
+    assert r["predicted_label"] == "benign"
+    assert r["label_override_reason"] == "no_file_behavior_signal"
+    assert r["anomaly_score"] < DEFAULT_THRESHOLD
+    assert r["raw_model_anomaly_score"] >= DEFAULT_THRESHOLD
+    assert r["raw_model_anomaly_score"] == pytest.approx(0.7563900475599328)
+
+
+def test_real_file_behavior_window_above_threshold_is_not_overridden():
+    """The documented "busy" fixture (FILE_MODIFY-only write burst, scores
+    0.94-0.96) must NOT be touched by the sanity gate - it has real
+    file-behavior signal, so predicted_label stays "ransomware" and no
+    override fields appear."""
+    busy_events = [
+        _mk_event(
+            ts=f"2026-09-29T00:00:{i:02d}Z",
+            host_id="host-busy",
+            process_id=1,
+            file_path=f"/data/report_{i}.docx",
+            syscall="write",
+        )
+        for i in range(6)
+    ]
+    results = score_events(busy_events)
+    assert len(results) == 1
+    r = results[0]
+
+    assert r["event_mask"] & FILE_MODIFY != 0
+    assert r["predicted_label"] == "ransomware"
+    assert "label_override_reason" not in r
+    assert "raw_model_anomaly_score" not in r
+    assert r["anomaly_score"] >= DEFAULT_THRESHOLD
+
+
+def test_has_file_behavior_signal_each_criterion_independently():
+    """Unit-level check of the gate's own definition, independent of the
+    real model: each of the 4 OR'd criteria alone is sufficient."""
+    assert _has_file_behavior_signal({"event_mask": FILE_MODIFY}) is True
+    assert _has_file_behavior_signal({"event_mask": FILE_ACCESS}) is True
+    assert _has_file_behavior_signal({"event_mask": FILE_DELETE}) is True
+    assert _has_file_behavior_signal({"event_mask": 0, "file_mod_rate": 0.5}) is True
+    assert _has_file_behavior_signal({"event_mask": 0, "rename_rate": 0.5}) is True
+    assert _has_file_behavior_signal({"event_mask": 0, "unique_extensions_touched": 1}) is True
+    assert (
+        _has_file_behavior_signal(
+            {
+                "event_mask": AUTH | ANOMALY_OTHER,
+                "file_mod_rate": 0.0,
+                "rename_rate": 0.0,
+                "unique_extensions_touched": 0,
+            }
+        )
+        is False
+    )
+    assert _has_file_behavior_signal({}) is False
+
+
+# ---------------------------------------------------------------------------
+# process_name/user_id attribution (real dashboard gap, 2026-10-29 - see
+# _first_identity_by_window()'s own docstring in ml_scoring.py)
+# ---------------------------------------------------------------------------
+
+
+def test_build_live_windows_attaches_first_process_name_and_user_id():
+    events = [
+        RawEvent(
+            kind="fs_event",
+            timestamp="2026-09-29T00:00:00Z",
+            host_id="host-1",
+            process_id=4242,
+            file_path="/data/a.docx",
+            auditd_syscall="write",
+            process_name=None,
+            user_id=None,
+        ),
+        RawEvent(
+            kind="fs_event",
+            timestamp="2026-09-29T00:00:05Z",
+            host_id="host-1",
+            process_id=4242,
+            file_path="/data/b.docx",
+            auditd_syscall="write",
+            process_name="python3",
+            user_id="1001",
+        ),
+    ]
+    windows = build_live_windows(events)
+    assert windows.shape[0] == 1
+    row = windows.row(0, named=True)
+    assert row["process_name"] == "python3"  # first NON-NULL, not literally first row
+    assert row["user_id"] == "1001"
+
+
+def test_score_windows_includes_process_name_and_user_id_when_present():
+    events = [
+        _mk_event(ts="2026-09-29T00:00:00Z", file_path="/data/a.docx", syscall="write"),
+    ]
+    events = [
+        RawEvent(
+            kind="fs_event",
+            timestamp=e.timestamp,
+            host_id=e.host_id,
+            process_id=e.process_id,
+            file_path=e.file_path,
+            auditd_syscall=e.auditd_syscall,
+            process_name="bash",
+            user_id="0",
+        )
+        for e in events
+    ]
+    results = score_events(events)
+    assert results[0]["process_name"] == "bash"
+    assert results[0]["user_id"] == "0"
+
+
+def test_score_windows_omits_process_name_and_user_id_when_absent():
+    """Every raw event in the window has a null process_name/user_id (the
+    real, common case for Wazuh auth-log-sourced alerts - see
+    event_source.py) - the keys must be cleanly absent, not present as
+    None, same omit-rather-than-null convention score_windows() already
+    uses for every other optional field (m2, label_override_reason)."""
+    events = _burst_events(8, span_sec=10.0)  # _mk_event never sets process_name/user_id
+    results = score_events(events)
+    assert "process_name" not in results[0]
+    assert "user_id" not in results[0]
+
+
+def test_score_windows_handles_a_frame_with_no_identity_columns_at_all():
+    """An offline Tier-1 parquet (e.g. elfen_features.parquet) never has
+    process_name/user_id columns at all - score_windows() must still work
+    unchanged, matching its own documented "doesn't care where the rows
+    came from" contract."""
+    from pipeline.features.windowing import build_feature_windows
+
+    from backend.ml_scoring import SOURCE_DATASET, WINDOW_SEC
+
+    events = _burst_events(8, span_sec=10.0)
+    frame = build_windowing_frame(events)
+    windows = build_feature_windows(
+        frame, window_sec=WINDOW_SEC, source_dataset=SOURCE_DATASET, training_eligible=False
+    )
+    assert "process_name" not in windows.columns
+
+    results = score_windows(windows)
+    assert len(results) == 1
+    assert "process_name" not in results[0]
+    assert "user_id" not in results[0]

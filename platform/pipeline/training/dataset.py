@@ -82,6 +82,18 @@ FLEET_SIEM_SOURCE_PATH = DATA_DIR / "fleet_siem_homelab_features.parquet"
 LIVE_HUMAN_FEEDBACK_SOURCE_NAME = "live_airdr_human_feedback"
 LIVE_HUMAN_FEEDBACK_SOURCE_PATH = DATA_DIR / "live_airdr_human_feedback_features.parquet"
 
+# track_b_detonation_cycle (Track B live detonation-cycle harness;
+# pipeline/features/track_b_detonation_cycle.py) - same "not yet present"
+# tolerance as live_airdr_human_feedback above, for the same reason: this
+# parquet is built from an ops-synced directory of per-run capture JSON
+# files (ansible-devops-staff's run_detonation_cycle.yml), not a static
+# file this repo ships. Every row here is label="ransomware" only (a
+# single-label pure source, like elfen/lifecycle/en2025 - not mixed like
+# live_airdr_human_feedback's own approve/deny split), so it gets the
+# same single-label assertion treatment as the other pure sources.
+TRACK_B_SOURCE_NAME = "track_b_detonation_cycle"
+TRACK_B_SOURCE_PATH = DATA_DIR / "track_b_detonation_cycle_features.parquet"
+
 # Validation-only — training_eligible=false in the file itself; never enters the split.
 VALIDATION_SOURCE_NAME = "linux_apt_2024"
 VALIDATION_SOURCE_PATH = DATA_DIR / "linux_apt_2024_features.parquet"
@@ -226,6 +238,26 @@ def load_all() -> tuple[dict[str, pd.DataFrame], pd.DataFrame, pd.DataFrame, dic
         metadata["sources"][LIVE_HUMAN_FEEDBACK_SOURCE_NAME] = {
             "rows": 0,
             "role": "training (file not yet present — no human decisions exported yet)",
+        }
+
+    if TRACK_B_SOURCE_PATH.exists():
+        track_b_df = load_source(TRACK_B_SOURCE_NAME, TRACK_B_SOURCE_PATH)
+        assert (track_b_df["label"] == "ransomware").all(), (
+            "track_b_detonation_cycle: expected every row to be label=ransomware"
+        )
+        train_dfs[TRACK_B_SOURCE_NAME] = track_b_df
+        metadata["sources"][TRACK_B_SOURCE_NAME] = {
+            "path": str(TRACK_B_SOURCE_PATH.relative_to(TRACK_B_SOURCE_PATH.parents[2])),
+            "rows": int(len(track_b_df)),
+            "sha256_16": _sha256(TRACK_B_SOURCE_PATH),
+        }
+    else:
+        # Expected for a long time (see that module's own "Volume, honestly"
+        # section) — never a FileNotFoundError just because no cycle has
+        # produced real telemetry yet.
+        metadata["sources"][TRACK_B_SOURCE_NAME] = {
+            "rows": 0,
+            "role": "training (file not yet present — no cycle has produced real telemetry yet)",
         }
 
     validation_df = load_source(VALIDATION_SOURCE_NAME, VALIDATION_SOURCE_PATH)

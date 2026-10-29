@@ -44,7 +44,7 @@ export interface Trigger {
   source?: string;
   // ml_detection (task "human-feedback training loop") - the full
   // feature vector, present only for ML-anomaly-sourced triggers.
-  ml_detection?: Record<string, unknown>;
+  ml_detection?: Detection;
   [key: string]: unknown;
 }
 
@@ -102,6 +102,26 @@ export interface Detection {
   event_mask: number;
   entropy_score: number | null;
   m2?: Record<string, unknown>;
+  // process_name/user_id (real dashboard attribution gap, found live
+  // 2026-10-29): the real exe/auid off the underlying auditd record, when
+  // the window's raw events carried that detail (backend/ml_scoring.py's
+  // build_live_windows()) - absent, not null, when no raw event in the
+  // window had it (e.g. a Wazuh auth-log-sourced alert with no auditd
+  // detail at all).
+  process_name?: string;
+  user_id?: string;
+  // label_override_reason/raw_model_anomaly_score (post-model sanity
+  // gate, same incident): present only when score_windows() overrode a
+  // "ransomware" verdict to "benign" because the window had zero real
+  // file-behavior signal - raw_model_anomaly_score is the real,
+  // pre-override model output, kept for audit; predicted_label/
+  // anomaly_score above are already the overridden values.
+  label_override_reason?: string;
+  raw_model_anomaly_score?: number;
+  // Same dynamic-key-lookup need Trigger's own index signature serves
+  // (ResponsePage.tsx iterates FEATURE_ORDER and indexes this object by
+  // each feature name as a plain string).
+  [key: string]: unknown;
 }
 
 export interface ListDetectionsParams {
@@ -177,14 +197,36 @@ export interface ThreatIntelListResponse {
 // GET /api/honeyfiles (task B1.3 - Honey Files screen). present=null
 // means "couldn't check" (no SSH access) - never fabricated as true/false.
 // Trigger history is NOT here - see Trigger's own file_path field (from
-// GET /api/actions) for that.
+// GET /api/actions) for that. deployed_at (task "remote honeyfile
+// creation", 2026-10-29) is the real IaC-commit date for the 7 static
+// decoys (identical for all 7 - they were declared in one playbook run)
+// or the real creation timestamp for one created via POST /api/honeyfiles.
+// source (same task, extended same day with update/delete) tells an
+// Ansible-declared decoy ("static") apart from one this dashboard can
+// actually delete ("custom") - see backend/honeyfiles.py's module
+// docstring for why a static one can never be deleted through this API.
 export interface HoneyFileEntry {
   path: string;
   present: boolean | null;
+  deployed_at: string;
+  source: 'static' | 'custom';
 }
 
 export interface HoneyFileListResponse {
   honeyfiles: HoneyFileEntry[];
+}
+
+// POST/PUT /api/honeyfiles (administrator-only - task "remote honeyfile
+// creation", 2026-10-29). Mirrors HoneyFileEntry's shape minus the
+// present=null case: a successful create/update is always present=true.
+export interface CreateHoneyFileRequest {
+  path: string;
+  content?: string;
+}
+
+// DELETE /api/honeyfiles - only ever valid for a source="custom" entry.
+export interface DeleteHoneyFileRequest {
+  path: string;
 }
 
 // GET /api/alerts/<id>/explanation (task B1.5 - SHAP Explanation screen).

@@ -146,11 +146,19 @@ from functools import wraps
 
 from . import aicm
 from .aicm import CaseStore, OpenSearchCaseStore
-from .arm import ARM, ActionStore, OpenSearchActionStore, OpenSearchResponseAuditWriter, ResponseAuditWriter
+from .arm import ARM, ActionStore, OpenSearchActionStore, OpenSearchResponseAuditWriter, ResponseAuditWriter, effective_risk_tier
 from .auth import DEFAULT_USERS_PATH, InMemoryUserStore, UserStore, YamlUserStore, decode_token, issue_token, verify_password
 from .detections import DetectionStore, InMemoryDetectionStore, OpenSearchDetectionStore
 from .events import EventBus
-from .honeyfiles import StaticHoneyFileReader
+from .honeyfiles import (
+    KNOWN_HONEYFILE_PATHS,
+    StaticHoneyFileReader,
+    WATCHED_HONEYFILE_DIRS,
+    load_custom_honeyfiles,
+    now_iso as honeyfile_now_iso,
+    remove_custom_honeyfile,
+    save_custom_honeyfile,
+)
 from .host_controller import HostController, SSHHostController
 from .irdp.writer import EventWriter, OpenSearchEventWriter
 from .live_ingest import LiveWindowBuffer, ingest_raw_alert
@@ -524,10 +532,14 @@ def create_app(
     storage_health_reader: Optional[StorageHealthReader] = None,
     system_health_reader: Optional[SystemHealthReader] = None,
     threat_intel_listing_reader: Optional[ThreatIntelListingReader] = None,
+    honeyfile_registry_path: Optional[Path] = None,
     **arm_kwargs: Any,
 ) -> Flask:
     """Build the Flask app. Tests should pass a fake `controller` (see
-    backend/tests/fakes.py) and/or an explicit `arm_instance`, and should
+    backend/tests/fakes.py) and/or an explicit `arm_instance`, `honeyfile_
+    registry_path` pointing at a tmp_path (same reasoning as audit_log_path/
+    allow_list_path below - POST /api/honeyfiles must never write into the
+    real backend/ package directory during a test run), and should
     always pass `audit_log_path=`/`allow_list_path=` pointing at a tmp_path so
     test runs don't write into the real backend/ package directory."""
     app = Flask(__name__)
@@ -552,7 +564,17 @@ def create_app(
             response.headers["Access-Control-Allow-Origin"] = origin
             response.headers["Vary"] = "Origin"
             response.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
-            response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+            # PUT/DELETE added 2026-10-29 for /api/honeyfiles' update/
+            # delete routes - missing them here was a real live bug: a
+            # cross-origin PUT/DELETE needs its preflight OPTIONS response
+            # to list the real method before the browser will even send
+            # the actual request, so it failed as a raw network-level CORS
+            # rejection (never reaching this backend at all, no JSON body,
+            # no ApiRequestError on the frontend - just "Could not update/
+            # delete the decoy file."). See test_cors_allowed_methods_
+            # covers_every_real_route_method below for the regression test
+            # that should catch this class of bug for any future method.
+            response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
         return response
 
     # Task B0.5 (dashboard auth) - always real/non-None (see each
@@ -662,7 +684,7 @@ def create_app(
     # honeypot's contents is indistinguishable from an attacker doing
     # the same thing, so it was setting off its own alarm on every
     # dashboard page load).
-    live_honeyfile_reader = StaticHoneyFileReader()
+    live_honeyfile_reader = StaticHoneyFileReader(custom_registry_path=honeyfile_registry_path)
 
     @app.post("/api/auth/login")
     def login() -> Any:
@@ -767,7 +789,12 @@ def create_app(
 
         risk_tier_filter = request.args.get("risk_tier")
         if risk_tier_filter:
-            records = [r for r in records if r.get("trigger", {}).get("risk_tier") == risk_tier_filter]
+            # effective_risk_tier(), not the literal trigger.risk_tier -
+            # see its own docstring (arm.py): a honey-file trigger never
+            # carries a literal risk_tier at all, even though Table
+            # 6.4.1a classifies it Critical, so a literal match would
+            # silently exclude every honeyfile alert from this filter.
+            records = [r for r in records if effective_risk_tier(r.get("trigger", {})) == risk_tier_filter]
 
         signal_filter = request.args.get("signal")
         if signal_filter:
@@ -820,6 +847,20 @@ def create_app(
 
         page = records[offset : offset + limit]
 
+        # Normalize each record's own `trigger.risk_tier` to
+        # effective_risk_tier() for the response ONLY - a shallow copy of
+        # `trigger` (never the stored record itself: InMemoryActionStore.
+        # all()/get() return live references, and approve()/deny()/
+        # undo() later look records up by the same identity, so mutating
+        # in place here would corrupt what they see). This is what lets
+        # the frontend's existing SeverityBadge (reads action.trigger.
+        # risk_tier directly, no frontend change needed) show "Critical"
+        # for a honey-file trigger instead of a blank dash.
+        page = [
+            {**r, "trigger": {**r.get("trigger", {}), "risk_tier": effective_risk_tier(r.get("trigger", {}))}}
+            for r in page
+        ]
+
         return jsonify({"actions": page, "total": total})
 
     @app.get("/api/detections")
@@ -860,18 +901,27 @@ def create_app(
         records = arm.list_actions()
 
         active_alerts_count = sum(1 for r in records if r.get("status") == "pending_approval")
-        # critical_alerts_count counts every action EVER logged at
-        # critical tier, regardless of its current status (not just
-        # still-pending ones) - a judgment call, since the Figma design
-        # doesn't specify this KPI tile's exact semantics. Chosen over
-        # "critical AND still pending" because a critical incident that
-        # was already approved/denied/undone is still a real critical
-        # event this system detected and responded to - the KPI reads as
-        # "how many critical-tier incidents has the system handled," not
-        # "how many are currently stuck in my queue" (active_alerts_count
-        # above already covers the latter, across every tier).
+        # critical_alerts_count counts only STILL-PENDING critical-tier
+        # actions (changed 2026-10-29, explicit user request: "this metric
+        # should be more accurate and do not count resolved"). Previously
+        # counted every action EVER logged at critical tier regardless of
+        # status - deliberately reversed because a critical incident
+        # that's already been approved/denied/undone has already been
+        # handled, and showing it as if it still needed attention made
+        # this KPI tile read as a running total rather than "how many
+        # critical alerts need my attention right now" (which is exactly
+        # what active_alerts_count already means for every OTHER tier -
+        # this just makes the Critical tile use the same real-time
+        # semantics, instead of being the one exception).
+        # effective_risk_tier(), not the literal trigger.risk_tier - a
+        # honey-file trigger never carries one at all (see its own
+        # docstring in arm.py), even though it's real Critical-tier per
+        # Table 6.4.1a; a literal-field check here would silently
+        # under-count every honeyfile incident out of this KPI.
         critical_alerts_count = sum(
-            1 for r in records if r.get("trigger", {}).get("risk_tier") == "critical"
+            1
+            for r in records
+            if r.get("status") == "pending_approval" and effective_risk_tier(r.get("trigger", {})) == "critical"
         )
 
         # Deliberately NOT included, even though the real Figma Dashboard
@@ -948,6 +998,128 @@ def create_app(
         # "honeyfile_path" only on the AICM case's own campaign-linking
         # context, a separate copy).
         return jsonify({"honeyfiles": live_honeyfile_reader.list_honeyfiles()})
+
+    _DEFAULT_HONEYFILE_CONTENT = (
+        "This is a decoy file placed by the AI-RDR honey-file detection "
+        "system. Any access to this file is a strong ransomware/insider-"
+        "threat indicator.\n"
+    )
+
+    @app.post("/api/honeyfiles")
+    @require_auth(roles={"administrator"})
+    def create_honeyfile() -> Any:
+        # Task "remote honeyfile creation" (2026-10-29) - administrator-only
+        # (SDD S9.2: "allowing the administrator to configure and
+        # integrate"), unlike every other action here which is either
+        # analyst-approved or trigger-driven from Wazuh. Writes the file
+        # over the SAME SSH channel (arm.controller) ARM's own atomic
+        # actions already run against airdr-target - see
+        # host_controller.create_honeyfile()'s docstring for why that's the
+        # right layer, and backend/honeyfiles.py's module docstring for why
+        # this is a genuinely different, safe operation from the "check
+        # presence" probe that caused the 2026-10-28 false-positive
+        # incident (writing a brand-new file isn't the attacker-
+        # indistinguishable action `ls`-ing the watched directories was).
+        body: Dict[str, Any] = request.get_json(force=True, silent=True) or {}
+        path = (body.get("path") or "").strip()
+        content = body.get("content") or _DEFAULT_HONEYFILE_CONTENT
+
+        if not path.startswith("/") or ".." in path.split("/"):
+            return jsonify({"error": "path must be an absolute path with no '..' segments"}), 400
+        if not any(path == d or path.startswith(d + "/") for d in WATCHED_HONEYFILE_DIRS):
+            return (
+                jsonify(
+                    {
+                        "error": (
+                            "path must be under one of the auditd-watched "
+                            f"directories: {WATCHED_HONEYFILE_DIRS}"
+                        )
+                    }
+                ),
+                400,
+            )
+        existing_paths = {entry["path"] for entry in live_honeyfile_reader.list_honeyfiles()}
+        if path in existing_paths:
+            return jsonify({"error": "a honeyfile already exists at this path"}), 409
+
+        try:
+            arm.controller.create_honeyfile("airdr-target", path, content)
+        except Exception as exc:  # noqa: BLE001 - same broad-catch convention as actions._run()
+            return jsonify({"error": f"remote creation failed: {exc}"}), 502
+
+        deployed_at = honeyfile_now_iso()
+        save_custom_honeyfile(path, deployed_at, registry_path=honeyfile_registry_path)
+        return jsonify({"path": path, "present": True, "deployed_at": deployed_at}), 201
+
+    @app.put("/api/honeyfiles")
+    @require_auth(roles={"administrator"})
+    def update_honeyfile() -> Any:
+        # Extends "remote honeyfile creation" (2026-10-29) - an "update" is
+        # just overwriting an EXISTING decoy's content over the same
+        # create_honeyfile() SSH call (tee already overwrites in place;
+        # no separate controller method needed). Identified by `path` in
+        # the body, not a URL path segment - our paths are full
+        # filesystem paths full of slashes, which Flask's own <path:...>
+        # converter handles awkwardly (it wouldn't preserve the leading
+        # "/" without extra reconstruction); a body field sidesteps that
+        # entirely and matches this project's existing convention of
+        # putting identifiers in the body for POST (see deny's own
+        # denial_reason, never query-string-encoded).
+        body: Dict[str, Any] = request.get_json(force=True, silent=True) or {}
+        path = (body.get("path") or "").strip()
+        content = body.get("content") or _DEFAULT_HONEYFILE_CONTENT
+
+        existing = {entry["path"]: entry for entry in live_honeyfile_reader.list_honeyfiles()}
+        if path not in existing:
+            return jsonify({"error": "no honeyfile exists at this path - create it first"}), 404
+
+        try:
+            arm.controller.create_honeyfile("airdr-target", path, content)
+        except Exception as exc:  # noqa: BLE001 - same broad-catch convention as actions._run()
+            return jsonify({"error": f"remote update failed: {exc}"}), 502
+
+        # deployed_at is untouched by an update - it records when this
+        # decoy was first declared/created, not when it was last edited.
+        return jsonify(existing[path])
+
+    @app.delete("/api/honeyfiles")
+    @require_auth(roles={"administrator"})
+    def delete_honeyfile() -> Any:
+        # Deletion is only ever allowed for a runtime-created (source=
+        # "custom") decoy - never one of the 7 Ansible-declared paths. See
+        # backend/honeyfiles.py's module docstring for why: StaticHoneyFile
+        # Reader's present=True for those 7 is a declared FACT, never a
+        # live check, so deleting the real file out from under it would
+        # leave the dashboard reporting a permanently wrong present=True
+        # with no way for this system to ever notice.
+        body: Dict[str, Any] = request.get_json(force=True, silent=True) or {}
+        path = (body.get("path") or "").strip()
+
+        if path in KNOWN_HONEYFILE_PATHS:
+            return (
+                jsonify(
+                    {
+                        "error": (
+                            "cannot delete an Ansible-declared decoy through this API - "
+                            "remove it via ansible-devops-staff's setup_airdr_target.yml instead"
+                        )
+                    }
+                ),
+                400,
+            )
+        custom_paths = {
+            entry["path"] for entry in load_custom_honeyfiles(honeyfile_registry_path)
+        }
+        if path not in custom_paths:
+            return jsonify({"error": "no honeyfile exists at this path"}), 404
+
+        try:
+            arm.controller.delete_honeyfile("airdr-target", path)
+        except Exception as exc:  # noqa: BLE001 - same broad-catch convention as actions._run()
+            return jsonify({"error": f"remote deletion failed: {exc}"}), 502
+
+        remove_custom_honeyfile(path, registry_path=honeyfile_registry_path)
+        return jsonify({"path": path, "deleted": True})
 
     @app.get("/api/alerts/<action_id>/explanation")
     @require_auth()

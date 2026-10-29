@@ -8,27 +8,10 @@
 import { useNavigate, useParams } from 'react-router-dom';
 
 import { PageHeader } from '../components/PageHeader';
+import { ShapExplanationPanel } from '../components/ShapExplanationPanel';
 import { StateMessage } from '../components/StateMessage';
 import { ApiRequestError } from '../lib/apiClient';
 import { useAlertExplanation } from '../lib/queries';
-import type { ShapContribution } from '../lib/types';
-
-function ContributionBar({ contribution, scale }: { contribution: ShapContribution; scale: number }) {
-  const pct = scale > 0 ? (Math.abs(contribution.shap_value) / scale) * 50 : 0;
-  const color = contribution.direction === 'toward_ransomware' ? 'var(--danger)' : 'var(--success)';
-  const left = contribution.shap_value >= 0 ? '50%' : `${50 - pct}%`;
-
-  return (
-    <div className="bar">
-      <b>{contribution.label}</b>
-      <div className="t">
-        <div className="axis" />
-        <i style={{ left, width: `${pct}%`, background: color }} />
-      </div>
-      <span className="mono">{contribution.shap_value >= 0 ? '+' : ''}{contribution.shap_value.toFixed(3)}</span>
-    </div>
-  );
-}
 
 export function ShapPage() {
   const { actionId } = useParams<{ actionId: string }>();
@@ -62,43 +45,11 @@ export function ShapPage() {
     );
   }
 
-  const scale = Math.max(...data.contributions.map((c) => Math.abs(c.shap_value)), 1e-9);
-
   return (
     <section className="screen">
       <PageHeader title="SHAP Explanation" sub="Per-feature model attribution for this alert" back={backProps} />
       <div className="grid">
-        <div className="c4">
-          <div className="card stat crit">
-            <small>Ransomware likelihood</small>
-            <b>{((data.ransomware_probability ?? 0) * 100).toFixed(0)}%</b>
-          </div>
-        </div>
-        <div className="c4">
-          <div className="card stat">
-            <small>Detection threshold</small>
-            <b>{((data.threshold ?? 0) * 100).toFixed(0)}%</b>
-          </div>
-        </div>
-        <div className="c4">
-          <div className="card stat">
-            <small>Model</small>
-            <b style={{ fontSize: 18 }}>{data.model}</b>
-          </div>
-        </div>
-        <div className="c12">
-          <div className="card">
-            <h3 className="rule">Feature contributions</h3>
-            <div className="pad">
-              <p className="mut" style={{ marginTop: 0 }}>
-                {data.explanation_line}
-              </p>
-              {data.contributions.map((c) => (
-                <ContributionBar key={c.feature} contribution={c} scale={scale} />
-              ))}
-            </div>
-          </div>
-        </div>
+        <ShapExplanationPanel data={data} />
       </div>
     </section>
   );

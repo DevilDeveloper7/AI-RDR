@@ -4,7 +4,27 @@ allow-list, and undo. Uses FakeHostController exclusively - no live SSH/
 Proxmox access.
 """
 
-from backend.arm import ARM, TokenBucket
+from backend.arm import ARM, TokenBucket, effective_risk_tier
+
+
+def test_effective_risk_tier_treats_honeyfile_triggered_flag_as_critical():
+    assert effective_risk_tier({"honeyfile_triggered": True}) == "critical"
+
+
+def test_effective_risk_tier_treats_honeyfile_signal_as_critical():
+    assert effective_risk_tier({"signals": ["honeyfile"]}) == "critical"
+
+
+def test_effective_risk_tier_ignores_a_real_risk_tier_on_a_honeyfile_trigger():
+    # Should never happen in practice (the real Wazuh hook never sends
+    # one), but if it ever did, honeyfile's real Critical classification
+    # (Table 6.4.1a) still wins - never trust a stray literal value here.
+    assert effective_risk_tier({"signals": ["honeyfile"], "risk_tier": "low"}) == "critical"
+
+
+def test_effective_risk_tier_passes_through_the_literal_value_otherwise():
+    assert effective_risk_tier({"risk_tier": "high"}) == "high"
+    assert effective_risk_tier({}) is None
 
 
 def test_pb01_critical_is_gated_not_executed(arm, controller):

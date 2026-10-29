@@ -8,14 +8,31 @@ export function StatCard({
   value,
   crit,
   muted,
+  onClick,
 }: {
   label: string;
   value?: ReactNode;
   crit?: boolean;
   muted?: boolean;
+  onClick?: () => void;
 }) {
   return (
-    <div className={`card stat c3${crit ? ' crit' : ''}`}>
+    <div
+      className={`card stat c3${crit ? ' crit' : ''}${onClick ? ' row' : ''}`}
+      role={onClick ? 'button' : undefined}
+      tabIndex={onClick ? 0 : undefined}
+      onClick={onClick}
+      onKeyDown={
+        onClick
+          ? (e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onClick();
+              }
+            }
+          : undefined
+      }
+    >
       <small>{label}</small>
       <b style={muted ? { fontSize: 15, fontWeight: 500, color: 'var(--text-secondary)' } : undefined}>
         {value ?? '—'}

@@ -21,7 +21,7 @@
 // summary widgets for them yet.
 import { useNavigate } from 'react-router-dom';
 
-import { detectionTypeLabel, SeverityBadge, StatusBadge } from '../components/Badges';
+import { detectionTypeLabel, ProcessActivityCell, SeverityBadge, StatusBadge } from '../components/Badges';
 import { PageHeader } from '../components/PageHeader';
 import { StatCard } from '../components/StatCard';
 import { useActions, useDashboardSummary, useHoneyFiles, useStorageHealth, useSystemHealth } from '../lib/queries';
@@ -58,17 +58,32 @@ export function DashboardPage() {
       <PageHeader title="Dashboard" sub="Monitoring active" />
 
       <div className="grid" style={{ marginBottom: 22 }}>
-        <StatCard label="Active Alerts" value={summary.isLoading ? '…' : summary.data?.active_alerts_count} />
+        <StatCard
+          label="Active Alerts"
+          value={summary.isLoading ? '…' : summary.data?.active_alerts_count}
+          // Matches backend/app.py's own active_alerts_count definition
+          // exactly - status=="pending_approval", across every tier.
+          onClick={() => navigate('/alerts?status=pending_approval')}
+        />
         <StatCard
           label="Critical Alerts"
           value={summary.isLoading ? '…' : summary.data?.critical_alerts_count}
           crit
+          // Matches critical_alerts_count exactly - risk_tier=="critical",
+          // regardless of status.
+          onClick={() => navigate('/alerts?risk_tier=critical')}
         />
-        <StatCard label="Honey Files" value={honeyFiles.isLoading ? '…' : honeyFilesKpi(honeyFiles.data)} muted />
+        <StatCard
+          label="Honey Files"
+          value={honeyFiles.isLoading ? '…' : honeyFilesKpi(honeyFiles.data)}
+          muted
+          onClick={() => navigate('/honey-files')}
+        />
         <StatCard
           label="Systems Monitored"
           value={systemHealth.isLoading ? '…' : systemsMonitoredKpi(systemHealth.data)}
           muted
+          onClick={() => navigate('/integrations')}
         />
       </div>
 
@@ -110,7 +125,9 @@ export function DashboardPage() {
                     </td>
                     <td className="mono">{new Date(a.created_at).toLocaleTimeString()}</td>
                     <td>{a.host}</td>
-                    <td>{a.entity}</td>
+                    <td>
+                      <ProcessActivityCell action={a} />
+                    </td>
                     <td>
                       <StatusBadge status={a.status} />
                     </td>

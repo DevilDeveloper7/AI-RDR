@@ -220,6 +220,38 @@ def test_backup_file_command_and_return_value(controller, fake_ssh):
     }
 
 
+def test_create_honeyfile_command(controller, fake_ssh):
+    import base64
+
+    controller.create_honeyfile("airdr-target", "/srv/finance/new_decoy.xlsx", "decoy content\n")
+    encoded = base64.b64encode(b"decoy content\n").decode("ascii")
+    assert fake_ssh.clients[0].exec_calls[0] == (
+        f"echo {encoded} | base64 -d | sudo tee /srv/finance/new_decoy.xlsx >/dev/null && "
+        "sudo chown root:root /srv/finance/new_decoy.xlsx && "
+        "sudo chmod 0640 /srv/finance/new_decoy.xlsx"
+    )
+
+
+def test_create_honeyfile_quotes_a_path_with_shell_metacharacters(controller, fake_ssh):
+    # Defense in depth (backend/app.py's own WATCHED_HONEYFILE_DIRS check is
+    # the primary guard) - this still must never let a path break out of
+    # its quoting and run a second command.
+    controller.create_honeyfile("airdr-target", "/srv/finance/evil; rm -rf /.xlsx", "x")
+    cmd = fake_ssh.clients[0].exec_calls[0]
+    assert "'/srv/finance/evil; rm -rf /.xlsx'" in cmd
+
+
+def test_delete_honeyfile_command(controller, fake_ssh):
+    controller.delete_honeyfile("airdr-target", "/srv/finance/new_decoy.xlsx")
+    assert fake_ssh.clients[0].exec_calls[0] == "sudo rm -f /srv/finance/new_decoy.xlsx"
+
+
+def test_delete_honeyfile_quotes_a_path_with_shell_metacharacters(controller, fake_ssh):
+    controller.delete_honeyfile("airdr-target", "/srv/finance/evil; rm -rf /.xlsx")
+    cmd = fake_ssh.clients[0].exec_calls[0]
+    assert cmd == "sudo rm -f '/srv/finance/evil; rm -rf /.xlsx'"
+
+
 def test_release_host_command(controller, fake_ssh):
     controller.release_host("airdr-target")
     assert fake_ssh.clients[0].exec_calls[0] == (

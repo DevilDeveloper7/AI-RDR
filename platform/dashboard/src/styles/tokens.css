@@ -4,7 +4,40 @@
    stays ours (lib/apiClient.ts, lib/queries.ts, lib/types.ts untouched).
    --primary-red (#C81E1E) is coincidentally the exact same value as this
    project's own tailwind.config.js "thunderbird" token - both were pulled
-   from the same real Figma file, so this is not a brand clash. */
+   from the same real Figma file, so this is not a brand clash.
+
+   Design review follow-up (2026-10-29), all four points below plus a
+   real dark theme:
+
+   1. --shadow/--shadow-strong are NEW, neutral tokens (black-based, not
+      red-tinted) - app.css's generic chrome (.card/.stat/.btn.pill) now
+      uses these instead of the brand-red-tinted --glow/--glow-strong.
+      Red stays reserved for actual severity/danger (.stat.crit, the
+      .tag.* badges, buttons/links) - on a SOC dashboard, a faint red
+      wash on every neutral surface competes with the one color that's
+      supposed to mean "something's wrong." --glow/--glow-strong are
+      kept (still used for .stat.crit's own deliberately-red emphasis)
+      rather than removed outright.
+   2. Elevation itself is reduced in app.css, not here - .card/.stat/
+      .btn.pill move to a flat 1px border, no blur-shadow; real shadows
+      stay on .floatnav/.topbar, the two fixed-position chrome elements
+      genuinely floating above the page.
+   3. --fs-xs/sm/md/lg/xl is a real 5-step type scale - app.css's own
+      13px/13.5px/14px/15px near-duplicates (all meaning roughly "small
+      secondary text" in different places) collapse onto it; 13.5px in
+      particular had no reason to differ from the other 13px uses.
+   4. --r-md (14px) fills the real gap between --r (8px, buttons/inputs)
+      and --r-card (24px, cards) - jumping straight from 8 to 24 left no
+      token for a mid-sized nested element (see .opt.dz in app.css,
+      which used to borrow the full card radius for a smaller, nested
+      box).
+
+   Dark theme: system-preference-aware by default (the
+   prefers-color-scheme block), with an explicit toggle (AppShell's
+   theme button, via useTheme.ts) that sets data-theme="light"|"dark" on
+   <html> and overrides the system preference either way - index.html's
+   own tiny inline script applies the persisted/system choice before
+   first paint, so there's no flash of the wrong theme on load. */
 :root{
   --primary-red:#C81E1E;--primary-red-dark:#9F1717;--primary-red-light:#FCE8E8;
   --background:#F7F7F8;--surface:#fff;--surface-secondary:#F2F2F4;
@@ -12,11 +45,43 @@
   --border:#E4E4E7;--hair:#F0F0F2;
   --success:#15803D;--warning:#B45309;--danger:#C81E1E;
   --glow:rgba(200,30,30,.07);--glow-strong:rgba(200,30,30,.13);
+  --shadow:rgba(20,20,25,.06);--shadow-strong:rgba(20,20,25,.12);
   --row-hover:#FDF1F1;--danger-border:#F1B5B5;--danger-surface:#FFF9F9;
   --nav-bg:linear-gradient(180deg,#fff 0%,#FFF5F5 100%);
   --success-soft:#E3F4E8;
   --font:'Inter Variable',Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
   --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;
-  --r:8px;--r-card:24px;
+  --fs-xs:13px;--fs-sm:14px;--fs-md:15px;--fs-lg:28px;--fs-xl:32px;
+  --r:8px;--r-md:14px;--r-card:24px;
   color-scheme:light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]){
+    --primary-red:#E24B4B;--primary-red-dark:#F17272;--primary-red-light:#2A1515;
+    --background:#0B0C0F;--surface:#15161B;--surface-secondary:#1E2027;
+    --text-primary:#F2F2F4;--text-secondary:#9CA3AF;
+    --border:#2A2C33;--hair:#22242B;
+    --success:#22C55E;--warning:#F59E0B;--danger:#E24B4B;
+    --glow:rgba(226,75,75,.14);--glow-strong:rgba(226,75,75,.22);
+    --shadow:rgba(0,0,0,.5);--shadow-strong:rgba(0,0,0,.7);
+    --row-hover:#241616;--danger-border:#5B2A2A;--danger-surface:#1D1414;
+    --nav-bg:linear-gradient(180deg,#15161B 0%,#1F1518 100%);
+    --success-soft:#123621;
+    color-scheme:dark;
+  }
+}
+
+:root[data-theme="dark"]{
+  --primary-red:#E24B4B;--primary-red-dark:#F17272;--primary-red-light:#2A1515;
+  --background:#0B0C0F;--surface:#15161B;--surface-secondary:#1E2027;
+  --text-primary:#F2F2F4;--text-secondary:#9CA3AF;
+  --border:#2A2C33;--hair:#22242B;
+  --success:#22C55E;--warning:#F59E0B;--danger:#E24B4B;
+  --glow:rgba(226,75,75,.14);--glow-strong:rgba(226,75,75,.22);
+  --shadow:rgba(0,0,0,.5);--shadow-strong:rgba(0,0,0,.7);
+  --row-hover:#241616;--danger-border:#5B2A2A;--danger-surface:#1D1414;
+  --nav-bg:linear-gradient(180deg,#15161B 0%,#1F1518 100%);
+  --success-soft:#123621;
+  color-scheme:dark;
 }

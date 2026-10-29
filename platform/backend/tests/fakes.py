@@ -103,6 +103,12 @@ class FakeHostController(HostController):
             "backup_path": f"/fake/backups/{backup_id}",
         }
 
+    def create_honeyfile(self, host, path, content):
+        self._record("create_honeyfile", host, path, content)
+
+    def delete_honeyfile(self, host, path):
+        self._record("delete_honeyfile", host, path)
+
     # ---- reverse actions ----
     def release_host(self, host):
         self._record("release_host", host)

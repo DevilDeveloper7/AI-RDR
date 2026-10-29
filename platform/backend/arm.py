@@ -69,6 +69,14 @@ _AUTO_EXECUTE_PLAYBOOK_ID = "PB-02"
 # (compare ActionStore's own never-raise-vs-trust-the-contract reasoning).
 DENIAL_REASON_FALSE_POSITIVE = "false_positive"
 DENIAL_REASON_WRONG_PLAYBOOK = "wrong_playbook"
+# Added 2026-10-29 (dashboard's own DENIAL_REASONS list) - the detection
+# AND the playbook were both correct; this was our own authorized
+# activity tripping a real detection (e.g. an administrator's own
+# honey-file create/edit/delete - see backend/honeyfiles.py's module
+# docstring on why that's expected to raise a genuine alert). Same
+# "never trusted as a training signal" status as WRONG_PLAYBOOK/OTHER
+# below - only FALSE_POSITIVE above is.
+DENIAL_REASON_CONFIRMED_AUTHORIZED_ACTIVITY = "confirmed_authorized_activity"
 DENIAL_REASON_OTHER = "other"
 
 
@@ -684,6 +692,30 @@ def select_playbook(trigger: Dict[str, Any]) -> Optional[playbooks.Playbook]:
     if tier == "medium":
         return playbooks.PB_02
     return None
+
+
+def effective_risk_tier(trigger: Dict[str, Any]) -> Optional[str]:
+    """The real severity tier a trigger belongs to - NOT always the
+    literal `trigger.risk_tier` field. Real gap found live 2026-10-29:
+    Table 6.4.1a classifies every honey-file access at the Critical tier
+    (select_playbook()'s own docstring above cites this exactly), but the
+    Wazuh active-response hook (ansible-devops-staff's setup_airdr_arm_
+    active_response.yml) never sends `risk_tier` for a honeyfile-sourced
+    trigger - it doesn't need to, since select_playbook() bypasses tier-
+    checking for that signal entirely. The field being simply absent made
+    every honeyfile ActionRecord (historical and future) show a blank "-"
+    severity on the dashboard, get excluded from the Critical Alerts KPI,
+    and never match a Severity=Critical filter.
+
+    Centralizing the rule here - rather than duplicating "honeyfile ==
+    critical" in app.py's filter/KPI-count/serialization separately -
+    means it applies uniformly and retroactively with no backfill of
+    already-stored records: every honeyfile ActionRecord already carries
+    `signals`/`honeyfile_triggered`, this just reads that correctly."""
+    signals = trigger.get("signals") or []
+    if trigger.get("honeyfile_triggered") or "honeyfile" in signals:
+        return "critical"
+    return trigger.get("risk_tier")
 
 
 class ARM:

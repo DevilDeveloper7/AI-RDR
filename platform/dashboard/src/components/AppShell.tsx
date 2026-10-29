@@ -9,11 +9,14 @@ import { Link, Outlet } from 'react-router-dom';
 import logoSymbol from '../assets/brand/ai-rdr-symbol.svg';
 import { useAIRDREventStream } from '../hooks/useAIRDREventStream';
 import { useAuth } from '../hooks/useAuth';
+import { useTheme } from '../hooks/useTheme';
+import { Icon } from '../lib/icons';
 import { Sidebar } from './Sidebar';
 
 export function AppShell() {
   const { username, role, logout } = useAuth();
   const { connected } = useAIRDREventStream(true);
+  const { theme, toggleTheme } = useTheme();
 
   return (
     <>
@@ -27,6 +30,15 @@ export function AppShell() {
         <span className="mut">
           {username} ({role})
         </span>
+        <button
+          type="button"
+          className="theme-toggle"
+          aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+          title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+          onClick={toggleTheme}
+        >
+          <Icon name={theme === 'dark' ? 'sun' : 'moon'} />
+        </button>
         <button type="button" onClick={logout}>
           Sign out
         </button>

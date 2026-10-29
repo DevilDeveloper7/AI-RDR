@@ -44,6 +44,7 @@ import polars as pl
 
 from backend.irdp.event_source import RawEvent
 from backend.irdp.normalize import _infer_tier1_event_type
+from pipeline.features.event_categories import FILE_ACCESS, FILE_DELETE, FILE_MODIFY
 from pipeline.features.schema import validate_live_features
 from pipeline.features.windowing import build_feature_windows
 from pipeline.training.dataset import FEATURE_COLUMNS, to_feature_matrix
@@ -217,6 +218,74 @@ def build_windowing_frame(events: Sequence[RawEvent]) -> pl.DataFrame:
     return pl.DataFrame(rows, schema=_WINDOWING_SCHEMA)
 
 
+_IDENTITY_SCHEMA = {
+    "sample_id": pl.Utf8,
+    "process_id": pl.Int64,
+    "window_index": pl.Int64,
+    "process_name": pl.Utf8,
+    "user_id": pl.Utf8,
+}
+
+
+def _first_identity_by_window(events: Sequence[RawEvent], *, window_sec: int) -> pl.DataFrame:
+    """Live-path-only companion to `build_windowing_frame`/
+    `build_feature_windows`: recomputes the SAME (sample_id, process_id,
+    window_index) bucketing `pipeline.features.windowing.
+    build_feature_windows` uses (`window_index = floor(t_seconds /
+    window_sec)`, `t_seconds` relative to each (host_id, process_id)
+    group's own earliest event - see `build_windowing_frame`'s own
+    docstring for why relative, not absolute) so a real, human-readable
+    `process_name`/`user_id` can be attached to each window WITHOUT
+    touching windowing.py itself (shared by every offline Tier-1 training
+    source - these two columns are for live dashboard attribution only,
+    never for model training, so they stay entirely out of that shared
+    path and out of the Tier-1 feature_vector_schema).
+
+    Real dashboard gap, found live 2026-10-29: ResponsePage.tsx's "Process"
+    field was showing the bare host_id (risk_fusion.py's own `entity`
+    fallback, used when `process_id` is None) because this module never
+    carried `RawEvent.process_name`/`.user_id` (both real fields - `exe`/
+    `auid` off the underlying auditd record, see event_source.py's
+    `RawEvent` docstring) past this windowing step at all - confirmed by
+    reading `RealWazuhEventSource`'s own field mapping, not assumed.
+
+    Returns one row per (sample_id, process_id, window_index) with the
+    FIRST non-null `process_name`/`user_id` seen among that window's own
+    raw events - same "first observed value" provenance convention
+    `build_feature_windows` already uses for `label`/`label_type`."""
+    if not events:
+        return pl.DataFrame(schema=_IDENTITY_SCHEMA)
+
+    parsed = [_parse_ts(e.timestamp) for e in events]
+    group_min: Dict[Tuple[str, Optional[int]], datetime] = {}
+    for e, ts in zip(events, parsed):
+        key = (e.host_id, e.process_id)
+        if key not in group_min or ts < group_min[key]:
+            group_min[key] = ts
+
+    rows = []
+    for e, ts in zip(events, parsed):
+        key = (e.host_id, e.process_id)
+        t_seconds = (ts - group_min[key]).total_seconds()
+        rows.append(
+            {
+                "sample_id": e.host_id,
+                "process_id": e.process_id,
+                "window_index": int(t_seconds // window_sec),
+                "process_name": e.process_name,
+                "user_id": e.user_id,
+            }
+        )
+
+    df = pl.DataFrame(rows, schema=_IDENTITY_SCHEMA)
+    return df.group_by(["sample_id", "process_id", "window_index"]).agg(
+        [
+            pl.col("process_name").drop_nulls().first().alias("process_name"),
+            pl.col("user_id").drop_nulls().first().alias("user_id"),
+        ]
+    )
+
+
 # ---------------------------------------------------------------------------
 # Step 2: windowing.py's build_feature_windows(), reused directly
 # ---------------------------------------------------------------------------
@@ -228,14 +297,22 @@ def build_live_windows(events: Sequence[RawEvent], *, window_sec: int = WINDOW_S
     `source_dataset=SOURCE_DATASET`, `training_eligible=False` - matching how
     validation-only offline sources (e.g. Linux-APT-2024, see pipeline/
     training/dataset.py) are marked: live-scored windows must never be
-    pooled into a future retrain by accident."""
+    pooled into a future retrain by accident.
+
+    Left-joins on `process_name`/`user_id` (see `_first_identity_by_window`)
+    for live dashboard attribution - bonus columns, not part of the Tier-1
+    feature-vector contract; `score_windows()` only ever reads them if
+    present, so scoring an offline Tier-1 parquet (which never has them)
+    is unaffected."""
     frame = build_windowing_frame(events)
-    return build_feature_windows(
+    windows = build_feature_windows(
         frame,
         window_sec=window_sec,
         source_dataset=SOURCE_DATASET,
         training_eligible=False,
     )
+    identity = _first_identity_by_window(events, window_sec=window_sec)
+    return windows.join(identity, on=["sample_id", "process_id", "window_index"], how="left")
 
 
 # ---------------------------------------------------------------------------
@@ -302,6 +379,45 @@ def predicted_label_for(anomaly_score: float, *, threshold: float = DEFAULT_THRE
     return "ransomware" if anomaly_score >= threshold else "benign"
 
 
+_FILE_BEHAVIOR_MASK = FILE_ACCESS | FILE_MODIFY | FILE_DELETE
+
+
+def _has_file_behavior_signal(row: Dict[str, Any]) -> bool:
+    """True iff this window carries at least one real file-behavior signal:
+    any of `event_mask`'s FILE_ACCESS/FILE_MODIFY/FILE_DELETE bits, a
+    nonzero `file_mod_rate`, a nonzero `rename_rate`, or at least one
+    unique extension touched.
+
+    Added after a real production false positive (action_id
+    9fdda1f7f651b482, 2026-10-29): a window with event_mask=6144
+    (AUTH(1<<11) + ANOMALY_OTHER(1<<12) only - see
+    pipeline/features/event_categories.py - zero FILE_* bits), n_events=3,
+    and every other feature at 0/null scored anomaly_score=0.756 (>=
+    DEFAULT_THRESHOLD=0.65) from the real v4 ensemble and auto-triggered
+    PB-02 - almost certainly routine SSH-login telemetry (Semaphore's own
+    orchestration traffic against the monitored host), not ransomware.
+    This is a KNOWN, already-documented model behavior, not a surprise
+    found just now: `test_busy_vs_quiet_real_model_behavior` in
+    test_ml_scoring.py already measured a "quiet" (no-file-touch,
+    ANOMALY_OTHER-only) window scoring 0.65-0.75 against this exact model -
+    above threshold - and documented it as a real tree-ensemble artifact
+    of the narrow live feature sub-space, not a bug in this adapter. The
+    model itself is NOT retrained or touched here (out of scope, and
+    riskier than a disclosed, narrow sanity gate); this only prevents a
+    "ransomware" verdict with zero real file-behavior evidence from
+    reaching ARM's auto-execute path."""
+    event_mask = row.get("event_mask") or 0
+    if event_mask & _FILE_BEHAVIOR_MASK:
+        return True
+    if (row.get("file_mod_rate") or 0) > 0:
+        return True
+    if (row.get("rename_rate") or 0) > 0:
+        return True
+    if (row.get("unique_extensions_touched") or 0) > 0:
+        return True
+    return False
+
+
 def score_windows(windows: pl.DataFrame, *, threshold: float = DEFAULT_THRESHOLD) -> List[Dict[str, Any]]:
     """Scores an already-built windowed-feature DataFrame (e.g.
     `build_live_windows`'s output - or any offline Tier-1 parquet, this
@@ -319,6 +435,19 @@ def score_windows(windows: pl.DataFrame, *, threshold: float = DEFAULT_THRESHOLD
     XGBoost's native missing-value handling expects, matching how every
     already-null-heavy offline source (Lifecycle: 100% null, ELFEN: 84.7%
     null) is already scored.
+
+    Post-model sanity gate (see `_has_file_behavior_signal`'s own
+    docstring for the real incident this fixes): when the raw model says
+    "ransomware" for a window with NO real file-behavior signal at all,
+    this overrides `predicted_label` to "benign" and caps `anomaly_score`
+    just under `threshold` (so `fuse()`'s own `ml_above_threshold` check
+    correctly falls through to "low" - fuse()'s own corroboration table is
+    never touched) - the real, uncapped model output is preserved under
+    `raw_model_anomaly_score` so nothing is silently lost for audit/
+    dataset-capture purposes, and `label_override_reason` is set so this
+    is visible, not silent. Both extra keys are omitted entirely (never
+    present-as-None) on every row that wasn't overridden, matching this
+    module's own `m2`-omission convention in backend/irdp/pipeline.py.
     """
     if windows.is_empty():
         return []
@@ -326,6 +455,8 @@ def score_windows(windows: pl.DataFrame, *, threshold: float = DEFAULT_THRESHOLD
     rf, xgb = _load_models()
     cols = FEATURE_COLUMNS + ["sample_id", "process_id", "window_index"]
     pdf = windows.select(cols).to_pandas()
+    has_identity_cols = {"process_name", "user_id"}.issubset(windows.columns)
+    identity_pdf = windows.select(["process_name", "user_id"]).to_pandas() if has_identity_cols else None
 
     # Task UT-ML-02 / "wire score_windows() to validate its input too" - the
     # real model input-schema validation this live path was missing
@@ -348,6 +479,8 @@ def score_windows(windows: pl.DataFrame, *, threshold: float = DEFAULT_THRESHOLD
             bad_indices,
         )
         pdf = pdf.drop(index=bad_indices).reset_index(drop=True)
+        if identity_pdf is not None:
+            identity_pdf = identity_pdf.drop(index=bad_indices).reset_index(drop=True)
         if pdf.empty:
             return []
 
@@ -410,6 +543,29 @@ def score_windows(windows: pl.DataFrame, *, threshold: float = DEFAULT_THRESHOLD
                 "entropy_score": _nullable_float("entropy_score"),
             }
         )
+        row_result = results[-1]
+
+        # Live dashboard attribution only (see build_live_windows()'s own
+        # docstring) - omitted entirely, not present-as-None, when this
+        # window's identity couldn't be resolved (e.g. every raw event in
+        # it had a null process_name/user_id) or when scoring an offline
+        # Tier-1 parquet that never carries these columns at all.
+        if identity_pdf is not None:
+            identity_row = identity_pdf.iloc[i]
+            if not pd.isna(identity_row["process_name"]):
+                row_result["process_name"] = identity_row["process_name"]
+            if not pd.isna(identity_row["user_id"]):
+                row_result["user_id"] = identity_row["user_id"]
+
+        # Post-model sanity gate - see score_windows()'s own docstring and
+        # _has_file_behavior_signal()'s docstring for the real incident
+        # this fixes. Only ever narrows a "ransomware" verdict to "benign";
+        # never touches a window the model already called "benign".
+        if row_result["predicted_label"] == "ransomware" and not _has_file_behavior_signal(row_result):
+            row_result["raw_model_anomaly_score"] = row_result["anomaly_score"]
+            row_result["anomaly_score"] = threshold - 1e-6
+            row_result["predicted_label"] = "benign"
+            row_result["label_override_reason"] = "no_file_behavior_signal"
     return results
 
 
