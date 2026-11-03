@@ -1,0 +1,59 @@
+# Offline training pipeline (`python -m pipeline.training.train`) — today a
+# one-off script run by hand in a dev venv, never a service. Per
+# planning/dockerization-spec.md: this image's job is reproducing the real
+# v4/v5 training run byte-for-byte-comparable, not just "some working ML
+# stack" — so its base image and pins deliberately do NOT match
+# Dockerfile.backend's airdr-detect-matching python:3.10-slim.
+#
+# python:3.14-slim, matching the actual dev interpreter
+# (models/registry/v5/metadata.json's own library_versions records
+# python 3.14.8) that produced the committed v4/v5 joblib files — training on
+# 3.10 would need different wheel resolutions for scikit-learn/xgboost than
+# the ones that actually produced the registry's artifacts.
+FROM python:3.14-slim AS training
+
+WORKDIR /app
+
+# NOT `pip install -r backend/requirements.txt` here, despite the spec's
+# general "install from each part's own existing requirements.txt" guidance
+# — a real, empirically-found incompatibility (caught building this exact
+# image, not assumed): backend/requirements.txt pins shap==0.49.1 for
+# backend/shap_explain.py, which `pipeline/training/*` never imports.
+# shap 0.49.1 ships prebuilt wheels only up to Python 3.10/3.11 (the same
+# ceiling backend/requirements.txt's own comment already documents from the
+# OTHER direction — no wheel newer than 0.49.1 installs on 3.10); on this
+# image's python:3.14, pip falls back to a from-source build, which fails
+# outright. Flask/paramiko/proxmoxer/PyJWT/pytest are equally unneeded here
+# (backend-only or test-only). So: the exact set pipeline/training/* and
+# pipeline/features/* actually import, pinned to what this repo's own
+# .venv used to train v5 (verified live via `pip show` against that venv,
+# matching models/registry/v5/metadata.json's recorded scikit_learn/
+# xgboost/joblib exactly).
+RUN pip install --no-cache-dir \
+        numpy==2.5.3 \
+        pandas==3.0.6 \
+        scikit-learn==1.9.1 \
+        xgboost==3.4.1 \
+        joblib==1.6.0 \
+        pandera==0.33.1 \
+        polars-lts-cpu==1.33.1 \
+        pyarrow==25.0.1
+
+COPY backend/ backend/
+COPY pipeline/ pipeline/
+
+# data/features/*.parquet stays a bind mount (data/ is intentionally
+# untracked/local-only per .gitignore — see the fleet-siem-homelab retrain
+# commit history for why), never baked into this image. models/registry/
+# is writable: pipeline/training/registry.py's ModelRegistry.save() creates
+# a new version directory on every run, so this has to be a bind mount too,
+# not a COPY, or a run's output would vanish when the container exits.
+VOLUME ["/app/data", "/app/models"]
+
+RUN useradd --create-home --shell /usr/sbin/nologin airdr \
+    && chown -R airdr:airdr /app
+USER airdr
+
+# No HEALTHCHECK/EXPOSE — this is a one-shot batch job, never a long-running
+# service (the spec's own framing: "Not a service — a one-off script").
+ENTRYPOINT ["python", "-m", "pipeline.training.train"]

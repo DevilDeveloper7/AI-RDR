@@ -62,6 +62,38 @@ def build_feature_windows(
     training_eligible: bool,
     extra_aggs: list[pl.Expr] | None = None,
 ) -> pl.DataFrame:
+    """Adds two features (`new_extension_rate`, `distinct_paths_touched`) on top of the
+    original 6 (`planning/model-methodology-review-progress.md` — read before touching
+    this), both computed from columns every caller already provides (`extension`,
+    `file_path`), added here because the original 6-feature live-feasible subset
+    (everything except `entropy_score`/`encryption_rate`, which are null for every
+    Wazuh-alert-derived source) was empirically found NOT to separate a real legitimate
+    high-volume single-extension write burst from a ransomware-shaped one — confirmed
+    directly: 1.01% of fleet_siem_file_activity's real benign windows are already
+    at-or-busier than the project's own synthetic "ransomware-shaped" canary, and an
+    unsupervised IsolationForest trained on real benign data (zero ransomware labels)
+    couldn't separate the canary from quiet either. Both new features are grounded in
+    real anti-ransomware product design (NetApp ONTAP's own "never-before-seen
+    extensions" signal), not invented from scratch — see the methodology doc for the
+    full research.
+
+    `new_extension_rate`: within each (sample_id, process_id) entity, the fraction of a
+    window's extension-bearing events whose extension has never been seen before in
+    THIS entity's own history (by `t_seconds` order) — not a host-wide baseline,
+    because not every source has a reliable absolute cross-process timeline (see the
+    module docstring above), but an entity's own relative time order is already load-
+    bearing for `window_index` itself. An entity's first window is trivially 1.0 (every
+    extension is new the first time) — expected, matching "a freshly-spawned process
+    starts with no established baseline," not a bug.
+
+    `distinct_paths_touched`: count of distinct non-null `file_path` values in the
+    window — unlike `unique_extensions_touched` (extension diversity), this tracks
+    whether a window touches a SMALL REPEATED set of files (e.g. a log-rotator/WAL
+    writer repeatedly touching its own tracking file) vs. MANY DISTINCT files (e.g.
+    ransomware touching many different user documents) — real legitimate high-volume
+    writers were found to score low here even when `n_events`/`file_mod_rate` are
+    extreme, which the original 6 features had no way to express at all.
+    """
     minutes = window_sec / 60.0
 
     df = df.with_columns(
@@ -77,6 +109,18 @@ def build_feature_windows(
         )
     )
 
+    # First-occurrence-of-this-extension-for-this-entity marker, by the entity's own
+    # relative time order (rank 1 within (sample_id, process_id, extension) == the
+    # earliest event, for every entity, of this extension). Computed on the full
+    # row-level frame, before window aggregation, since "ever seen before" spans
+    # window boundaries.
+    df = df.with_columns(
+        pl.col("t_seconds").rank(method="ordinal").over([*_GROUP_COLS, "extension"]).alias("_ext_rank")
+    )
+    df = df.with_columns(
+        (pl.col("extension").is_not_null() & (pl.col("_ext_rank") == 1)).alias("_is_new_extension")
+    )
+
     agg = df.group_by(_WINDOW_COLS).agg(
         [
             pl.len().alias("n_events"),
@@ -85,6 +129,9 @@ def build_feature_windows(
             pl.col("is_rename").sum().alias("_n_rename"),
             pl.col("_is_filemod").sum().alias("_n_filemod"),
             pl.col("extension").drop_nulls().n_unique().alias("unique_extensions_touched"),
+            pl.col("file_path").drop_nulls().n_unique().alias("distinct_paths_touched"),
+            pl.col("_is_new_extension").sum().alias("_n_new_ext"),
+            pl.col("extension").is_not_null().sum().alias("_n_ext_events"),
             pl.col("_bit").unique().alias("_bits"),
             pl.col("entropy_bits").drop_nulls().alias("_entropy_list"),
             pl.col("label").first().alias("label"),
@@ -109,6 +156,15 @@ def build_feature_windows(
             (pl.col("_n_write") / pl.when(pl.col("_n_read") > 0).then(pl.col("_n_read")).otherwise(1)).alias(
                 "write_read_ratio"
             ),
+            # fraction of this window's extension-bearing events introducing an
+            # extension never seen before for this entity. 0/0 (no extension events at
+            # all in the window) -> 0, same "honest zero, not null" treatment as every
+            # other rate feature here — there is genuinely no novelty signal to report,
+            # which is different from "unknown."
+            (
+                pl.col("_n_new_ext")
+                / pl.when(pl.col("_n_ext_events") > 0).then(pl.col("_n_ext_events")).otherwise(1)
+            ).alias("new_extension_rate"),
             pl.col("_bits").list.sum().alias("event_mask"),
             pl.col("_entropy_list").list.mean().alias("entropy_score"),
             pl.when(pl.col("_entropy_list").list.len() > 0)

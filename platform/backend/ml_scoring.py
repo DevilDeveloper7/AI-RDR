@@ -56,10 +56,16 @@ log = logging.getLogger(__name__)
 # Registry / windowing constants
 # ---------------------------------------------------------------------------
 
-MODEL_VERSION = "v4"
-"""Matches models/registry/v4/metadata.json's own "version" field. In this
+MODEL_VERSION = "v5"
+"""Matches models/registry/v5/metadata.json's own "version" field. In this
 project's convention the registry directory name IS the version string - not
-a separately tracked value that could drift from it."""
+a separately tracked value that could drift from it.
+
+v4 -> v5 (2026-11-01, planning/model-methodology-review-progress.md): adds
+fleet_siem_file_activity to the training pool and 2 new features
+(new_extension_rate/distinct_paths_touched, pipeline/training/dataset.FEATURE_COLUMNS
+8 -> 10) needed to do that safely - see that doc for the full real-data investigation
+and the real, measured numbers behind this change."""
 
 REGISTRY_DIR = Path(__file__).resolve().parent.parent / "models" / "registry" / MODEL_VERSION
 
@@ -115,6 +121,7 @@ _WINDOWING_SCHEMA = {
     "t_seconds": pl.Float64,
     "event_type": pl.Utf8,
     "extension": pl.Utf8,
+    "file_path": pl.Utf8,
     "is_write": pl.Boolean,
     "is_read": pl.Boolean,
     "is_rename": pl.Boolean,
@@ -162,6 +169,11 @@ def build_windowing_frame(events: Sequence[RawEvent]) -> pl.DataFrame:
                      established mapping (backend/irdp/normalize.py),
                      imported and reused, never redone here.
       extension    = `_extension_of(raw.file_path)`.
+      file_path    = raw.file_path, unchanged - added 2026-11-01
+                     (planning/model-methodology-review-progress.md) once
+                     `distinct_paths_touched` made this a required
+                     windowing.py input, not just `extension` derived from
+                     it.
       is_write/is_read/is_rename = directly from `raw.auditd_syscall`
                      ("write"/"read"/"rename" respectively) - already
                      resolved by event_source.py, no further classification
@@ -204,6 +216,7 @@ def build_windowing_frame(events: Sequence[RawEvent]) -> pl.DataFrame:
                 "t_seconds": t_seconds,
                 "event_type": _infer_tier1_event_type(e),
                 "extension": _extension_of(e.file_path),
+                "file_path": e.file_path,
                 "is_write": syscall == "write",
                 "is_read": syscall == "read",
                 "is_rename": syscall == "rename",
@@ -541,6 +554,14 @@ def score_windows(windows: pl.DataFrame, *, threshold: float = DEFAULT_THRESHOLD
                 "unique_extensions_touched": int(pdf.iloc[i]["unique_extensions_touched"]),
                 "event_mask": int(pdf.iloc[i]["event_mask"]),
                 "entropy_score": _nullable_float("entropy_score"),
+                # v5 (2026-11-01, planning/model-methodology-review-progress.md) -
+                # same "complete FEATURE_COLUMNS, not half of it" reasoning as the
+                # block above. Both real (never null) for this live path -
+                # build_live_windows() computes them fresh from the same raw events
+                # every other feature here comes from, unlike the 5 offline sources
+                # that need dataset.py's imputed backfill.
+                "new_extension_rate": _nullable_float("new_extension_rate"),
+                "distinct_paths_touched": int(pdf.iloc[i]["distinct_paths_touched"]),
             }
         )
         row_result = results[-1]

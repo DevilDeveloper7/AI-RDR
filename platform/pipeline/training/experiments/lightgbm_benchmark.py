@@ -138,6 +138,15 @@ def main() -> None:
     model.assert_native_missing_support()
 
     train_sources, validation_df, lidds_exploit_validation_df, _ = dataset.load_all()
+    # fleet_siem_file_activity is excluded from every real training pool - see
+    # pipeline/training/train.py's main() docstring and
+    # pipeline/training/sweep_fleet_siem_file_activity.py for the measured negative
+    # result. Dropped here too so this benchmark stays comparable to v4's actual saved
+    # numbers, and so it doesn't silently inflate non_lidds_total the way v2's
+    # regression happened.
+    train_sources = {
+        name: df for name, df in train_sources.items() if name != dataset.FLEET_FILE_ACTIVITY_SOURCE_NAME
+    }
 
     fleet_siem_raw_df = train_sources.get(dataset.FLEET_SIEM_SOURCE_NAME)
     non_fleet_sources = {

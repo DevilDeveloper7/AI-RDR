@@ -93,6 +93,10 @@ _ML_DETECTION_FEATURE_KEYS = [
     "event_mask",
     "entropy_score",
     "encryption_rate",
+    # v5 (2026-11-01, planning/model-methodology-review-progress.md) - `.get(key)`
+    # already returns None for older capture files predating this change.
+    "new_extension_rate",
+    "distinct_paths_touched",
 ]
 
 
@@ -155,6 +159,8 @@ _EMPTY_SCHEMA = {
     "event_mask": pl.Int64,
     "entropy_score": pl.Float64,
     "encryption_rate": pl.Float64,
+    "new_extension_rate": pl.Float64,
+    "distinct_paths_touched": pl.Int64,
     "source_dataset": pl.Utf8,
     "label": pl.Utf8,
     "label_type": pl.Utf8,

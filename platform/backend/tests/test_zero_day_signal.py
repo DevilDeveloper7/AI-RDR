@@ -189,6 +189,9 @@ def _feature_vector(**overrides):
         event_mask=0,
         entropy_score=None,
         encryption_rate=None,
+        # v5 (2026-11-01, planning/model-methodology-review-progress.md)
+        new_extension_rate=0,
+        distinct_paths_touched=0,
     )
     base.update(overrides)
     return base
@@ -208,8 +211,11 @@ def test_sklearn_zero_day_source_flags_a_real_ransomware_shaped_write_burst():
     source = SklearnZeroDaySource()
     # Same "busy" shape test_ml_scoring.py's own live-telemetry canary uses
     # - a real write-burst pattern, never seen in training (benign-only).
+    # new_extension_rate/distinct_paths_touched (v5) set to match
+    # train._LIVE_BUSY_ROW's own shape - many distinct files, a never-seen extension.
     detection = _feature_vector(
-        n_events=6, file_mod_rate=12, write_read_ratio=6, unique_extensions_touched=1, event_mask=2
+        n_events=6, file_mod_rate=12, write_read_ratio=6, unique_extensions_touched=1, event_mask=2,
+        new_extension_rate=1.0, distinct_paths_touched=6,
     )
     result = source.check(detection)
     assert result.matched is True

@@ -1178,8 +1178,8 @@ def test_explanation_available_true_for_an_ml_sourced_trigger(client):
     body = client.get(f"/api/alerts/{action_id}/explanation").get_json()
     assert body["action_id"] == action_id
     assert body["available"] is True
-    assert body["model"] == "rf_xgb_ensemble_v4"
-    assert len(body["contributions"]) == 8
+    assert body["model"] == "rf_xgb_ensemble_v5"
+    assert len(body["contributions"]) == 10  # v5: 8 original + new_extension_rate/distinct_paths_touched
     assert isinstance(body["explanation_line"], str) and body["explanation_line"]
 
 

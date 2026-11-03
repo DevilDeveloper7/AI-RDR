@@ -114,6 +114,9 @@ FEATURE_LABELS: Dict[str, str] = {
     "event_mask": "Activity category mix",
     "entropy_score": "File content entropy",
     "encryption_rate": "Encryption-pattern rate",
+    # v5 (2026-11-01, planning/model-methodology-review-progress.md)
+    "new_extension_rate": "Never-seen-before extension rate",
+    "distinct_paths_touched": "Distinct files touched",
 }
 
 

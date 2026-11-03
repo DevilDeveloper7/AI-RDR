@@ -22,6 +22,7 @@ def _row(
     t_seconds=0.0,
     event_type="file_modify",
     extension=".txt",
+    file_path=None,
     is_write=True,
     is_read=False,
     is_rename=False,
@@ -31,12 +32,19 @@ def _row(
     label_confidence=1.0,
     family=None,
 ):
+    # file_path defaults to a synthetic path matching `extension` (when set) so
+    # existing fixtures that never pass file_path explicitly still get a sensible,
+    # non-null distinct_paths_touched signal rather than all-null paths - a test
+    # fixture with a real extension but no real file is less realistic, not more.
+    if file_path is None and extension is not None:
+        file_path = f"/test/file{extension}"
     return {
         "sample_id": sample_id,
         "process_id": process_id,
         "t_seconds": t_seconds,
         "event_type": event_type,
         "extension": extension,
+        "file_path": file_path,
         "is_write": is_write,
         "is_read": is_read,
         "is_rename": is_rename,
@@ -173,3 +181,59 @@ def test_entropy_score_and_encryption_rate_are_null_when_no_real_entropy_observe
     out = _build(rows, window_sec=30)
     assert out["entropy_score"][0] is None
     assert out["encryption_rate"][0] is None
+
+
+def test_distinct_paths_touched_counts_distinct_non_null_file_paths():
+    rows = [
+        _row(t_seconds=0.0, extension=".txt", file_path="/a/report.txt"),
+        _row(t_seconds=1.0, extension=".txt", file_path="/a/report.txt"),  # same file again
+        _row(t_seconds=2.0, extension=".txt", file_path="/a/other.txt"),  # distinct file
+        _row(t_seconds=3.0, extension=None, file_path=None),
+    ]
+    out = _build(rows, window_sec=30)
+    assert out["distinct_paths_touched"][0] == 2
+
+
+def test_new_extension_rate_is_1_for_an_entitys_first_window():
+    """An entity's very first window is trivially all-novel - nothing has been seen
+    before it, which is the correct/expected reading, not a bug."""
+    rows = [
+        _row(t_seconds=0.0, extension=".txt", file_path="/a/one.txt"),
+        _row(t_seconds=1.0, extension=".pdf", file_path="/a/two.pdf"),
+    ]
+    out = _build(rows, window_sec=30)
+    assert out["new_extension_rate"][0] == pytest.approx(1.0)
+
+
+def test_new_extension_rate_drops_once_an_extension_recurs_for_the_same_entity():
+    """Same entity, two windows: window 0 touches .txt (novel); window 1 touches .txt
+    again (not novel) and .pdf (novel) - window 1's new_extension_rate should be 0.5,
+    not 1.0, since .txt was already established by window 0."""
+    rows = [
+        _row(t_seconds=0.0, extension=".txt", file_path="/a/one.txt"),
+        _row(t_seconds=31.0, extension=".txt", file_path="/a/one.txt"),
+        _row(t_seconds=32.0, extension=".pdf", file_path="/a/two.pdf"),
+    ]
+    out = _build(rows, window_sec=30)
+    by_window = {row["window_index"]: row for row in out.sort("window_index").to_dicts()}
+    assert by_window[0]["new_extension_rate"] == pytest.approx(1.0)
+    assert by_window[1]["new_extension_rate"] == pytest.approx(0.5)
+
+
+def test_new_extension_rate_and_distinct_paths_are_0_when_no_extension_events():
+    rows = [_row(t_seconds=0.0, extension=None, file_path=None, event_type="other")]
+    out = _build(rows, window_sec=30)
+    assert out["new_extension_rate"][0] == pytest.approx(0.0)
+    assert out["distinct_paths_touched"][0] == 0
+
+
+def test_novelty_tracking_is_per_entity_not_global():
+    """Two different (sample_id, process_id) entities each touching .txt for the first
+    time must both score new_extension_rate=1.0 - novelty is per-entity, not a shared
+    global baseline across unrelated processes."""
+    rows = [
+        _row(sample_id="s1", process_id=1, t_seconds=0.0, extension=".txt", file_path="/a/one.txt"),
+        _row(sample_id="s2", process_id=2, t_seconds=0.0, extension=".txt", file_path="/b/one.txt"),
+    ]
+    out = _build(rows, window_sec=30)
+    assert (out["new_extension_rate"] == 1.0).all()

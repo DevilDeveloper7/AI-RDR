@@ -51,6 +51,8 @@ def _valid_row(**overrides):
         "event_mask": 1,
         "entropy_score": 3.5,
         "encryption_rate": 0.1,
+        "new_extension_rate": 0.0,
+        "distinct_paths_touched": 1,
         "source_dataset": "test",
         "label": "benign",
         "label_type": "benign_baseline",

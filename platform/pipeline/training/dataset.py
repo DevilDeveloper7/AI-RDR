@@ -68,6 +68,20 @@ LIDDS_VALIDATION_SOURCE_NAME = "lidds_exploit"
 FLEET_SIEM_SOURCE_NAME = "fleet_siem_homelab"
 FLEET_SIEM_SOURCE_PATH = DATA_DIR / "fleet_siem_homelab_features.parquet"
 
+# fleet_siem_file_activity (task fleet-siem-benign-data Phase 4, retrain extending the
+# fleet_siem_homelab precedent) — sibling of fleet_siem_homelab, same simple/pure
+# treatment (100% training_eligible=True, 100% label=benign, no mixed validation split),
+# subsampled the same way for the same reason: its raw size (459,387 windows) would
+# again swing the pooled training set's class ratio if added unbounded. Unlike
+# fleet_siem_homelab (100% null-entropy, single PROCESS_SPAWN event_mask bit), this
+# source carries real FILE_ACCESS/FILE_MODIFY/FILE_DELETE event_mask variety and a real
+# (non-fallback) write_read_ratio — still 100% null-entropy though (audit records carry
+# no byte content), so the same live-telemetry-sensitivity canary train.py already
+# checks for fleet_siem_homelab applies here too, not assumed to be fine just because
+# the event_mask is less monotonous.
+FLEET_FILE_ACTIVITY_SOURCE_NAME = "fleet_siem_file_activity"
+FLEET_FILE_ACTIVITY_SOURCE_PATH = DATA_DIR / "fleet_siem_file_activity_features.parquet"
+
 # live_airdr_human_feedback (task "human-feedback training loop", 2026-10-15;
 # pipeline/features/live_airdr_human_feedback.py) — unlike every other source above, this
 # one is NOT a pre-built, always-present static file: it's exported from ARM's own live
@@ -114,6 +128,17 @@ FEATURE_COLUMNS = [
     "event_mask",
     "entropy_score",
     "encryption_rate",
+    # Activated 2026-11-01 (planning/model-methodology-review-progress.md), after the
+    # tradeoff below was resolved with the user directly - no further source data
+    # exists to find, so the decision had to be made with what's already collected.
+    # Real values for fleet_siem_homelab/fleet_siem_file_activity; neutrally imputed
+    # (not null - see _backfill_new_feature_columns()'s own docstring for why null
+    # measurably backfired) for elfen/lifecycle/en2025/lid_ds/linux_apt_2024, whose raw
+    # Tier-1 data isn't available on this machine to compute real values. This is now
+    # a saved, retrained model (v5) - this list changing again means retraining again,
+    # same as every prior schema-affecting change in this project's history.
+    "new_extension_rate",
+    "distinct_paths_touched",
 ]
 
 RANDOM_STATE = 42
@@ -126,12 +151,42 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()[:16]
 
 
+def _backfill_new_feature_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Backfills `new_extension_rate`/`distinct_paths_touched` for a feature parquet
+    that predates them entirely (planning/model-methodology-review-progress.md — this
+    machine's raw/normalized Tier-1 data for elfen/lifecycle/en2025/lid_ds/
+    linux_apt_2024 isn't available to regenerate their feature parquets with real
+    values, and no further source data exists to find — confirmed with the user
+    directly, 2026-11-01, this project has already exhausted what's publicly
+    findable).
+
+    A disclosed, neutral IMPUTED default, not a null and not a fabricated "measured"
+    value: a first attempt left these genuinely null, which measurably backfired — a
+    pure null correlates almost perfectly with "this row's source is one of the
+    5 ransomware-skewed sources," which the tree ensemble partly learned as a
+    shortcut ("null in these 2 features -> ransomware"), spiking Linux-APT-2024's FPR
+    to 85-99%. `new_extension_rate=0.5` is a true "no information" value (equidistant
+    from 0.0/1.0, breaking the missingness-correlates-with-label link);
+    `distinct_paths_touched=unique_extensions_touched` reuses the closest feature
+    these sources already compute (both are path/extension-diversity counts) as a
+    deliberate, imperfect-but-real-valued stand-in, not a guess at the true value.
+    Verified this actually fixes the regression (not just plausible): Linux-APT-2024
+    FPR measured at 19.1% with this imputation in place, vs. 85-99% with pure null and
+    36.6% for the pre-this-change v4 baseline — see the methodology doc for the full
+    sweep."""
+    if "new_extension_rate" not in df.columns:
+        df["new_extension_rate"] = 0.5
+        df["distinct_paths_touched"] = df["unique_extensions_touched"]
+    return df
+
+
 def load_source(name: str, path: Path) -> pd.DataFrame:
     """Read + re-validate one windowed feature parquet. Re-running validate_features here
     (cheap at this row count) rather than trusting the file was never touched since task
     3.2 wrote it — matches this codebase's habit of verifying rather than assuming
     (data/features/SUMMARY.md's own EN2025 write_events bug was caught exactly this way)."""
     df = pd.read_parquet(path)
+    df = _backfill_new_feature_columns(df)
     df = validate_features(df)
     if name != VALIDATION_SOURCE_NAME:
         assert df["training_eligible"].all(), (
@@ -148,6 +203,7 @@ def load_lidds_source(name: str, path: Path) -> tuple[pd.DataFrame, pd.DataFrame
     in this module where a single input file legitimately contains both training and
     validation-only rows (see module docstring)."""
     df = pd.read_parquet(path)
+    df = _backfill_new_feature_columns(df)
     df = validate_features(df)
     benign_df = df[df["training_eligible"]].reset_index(drop=True)
     exploit_df = df[~df["training_eligible"]].reset_index(drop=True)
@@ -218,6 +274,19 @@ def load_all() -> tuple[dict[str, pd.DataFrame], pd.DataFrame, pd.DataFrame, dic
         "path": str(FLEET_SIEM_SOURCE_PATH.relative_to(FLEET_SIEM_SOURCE_PATH.parents[2])),
         "rows": int(len(fleet_siem_df)),
         "sha256_16": _sha256(FLEET_SIEM_SOURCE_PATH),
+    }
+
+    fleet_file_activity_df = load_source(FLEET_FILE_ACTIVITY_SOURCE_NAME, FLEET_FILE_ACTIVITY_SOURCE_PATH)
+    assert (fleet_file_activity_df["label"] == "benign").all(), (
+        "fleet_siem_file_activity: expected every row to be label=benign"
+    )
+    train_dfs[FLEET_FILE_ACTIVITY_SOURCE_NAME] = fleet_file_activity_df
+    metadata["sources"][FLEET_FILE_ACTIVITY_SOURCE_NAME] = {
+        "path": str(
+            FLEET_FILE_ACTIVITY_SOURCE_PATH.relative_to(FLEET_FILE_ACTIVITY_SOURCE_PATH.parents[2])
+        ),
+        "rows": int(len(fleet_file_activity_df)),
+        "sha256_16": _sha256(FLEET_FILE_ACTIVITY_SOURCE_PATH),
     }
 
     if LIVE_HUMAN_FEEDBACK_SOURCE_PATH.exists():
@@ -489,5 +558,62 @@ def subsample_fleet_siem_benign(
 
     assert excess_df.empty or (excess_df["label"] == "benign").all(), (
         "fleet-siem-homelab excess frame must be entirely label=benign"
+    )
+    return new_sources, excess_df
+
+
+def subsample_fleet_siem_file_activity_benign(
+    train_sources: dict[str, pd.DataFrame],
+    target_benign_share: float,
+    random_state: int = RANDOM_STATE,
+) -> tuple[dict[str, pd.DataFrame], pd.DataFrame]:
+    """Same mechanism as `subsample_fleet_siem_benign` (read that function's docstring,
+    itself deferring to `subsample_lidds_benign`'s — not re-derived a third time here),
+    for `fleet_siem_file_activity` instead of `fleet_siem_homelab`.
+
+    Call this AFTER both `subsample_lidds_benign` (LID-DS's already-fixed share) AND
+    `subsample_fleet_siem_benign` (fleet_siem_homelab's already-fixed share) have run —
+    `target_benign_share` here is computed against the pool with BOTH of those already
+    bounded, never the raw pool. `train_sources` passed in here should already have
+    LID-DS's and fleet_siem_homelab's kept counts baked in.
+
+    Real rows only, no replacement, no synthesis — same
+    `np.random.RandomState(random_state).permutation` approach. Excluded rows are
+    returned as a second "excess" frame (all real, all label=benign), never discarded,
+    for a reported "fleet-siem-file-activity excess benign" evaluation slice mirroring
+    fleet_siem_homelab's own.
+
+    Returns (new_train_sources dict with fleet_siem_file_activity replaced by its
+    subsampled frame, excess_benign_df).
+    """
+    assert 0.0 < target_benign_share < 1.0, (
+        f"target_benign_share must be in (0, 1), got {target_benign_share}"
+    )
+    if FLEET_FILE_ACTIVITY_SOURCE_NAME not in train_sources:
+        return dict(train_sources), pd.DataFrame()
+
+    fleet_df = train_sources[FLEET_FILE_ACTIVITY_SOURCE_NAME]
+    fleet_total = len(fleet_df)
+    non_fleet_total = sum(
+        len(df) for name, df in train_sources.items() if name != FLEET_FILE_ACTIVITY_SOURCE_NAME
+    )
+    if fleet_total == 0 or non_fleet_total == 0:
+        return dict(train_sources), pd.DataFrame()
+
+    target_fleet_total = int(round(target_benign_share * non_fleet_total / (1 - target_benign_share)))
+    # Never upsample — if the requested share is already at or above the raw share,
+    # keep everything and report an empty excess frame rather than fabricating rows.
+    target_fleet_total = min(target_fleet_total, fleet_total)
+
+    rng = np.random.RandomState(random_state)
+    idx = rng.permutation(fleet_total)
+    keep_idx, excess_idx = idx[:target_fleet_total], idx[target_fleet_total:]
+
+    new_sources = dict(train_sources)
+    new_sources[FLEET_FILE_ACTIVITY_SOURCE_NAME] = fleet_df.iloc[keep_idx].reset_index(drop=True)
+    excess_df = fleet_df.iloc[excess_idx].reset_index(drop=True)
+
+    assert excess_df.empty or (excess_df["label"] == "benign").all(), (
+        "fleet-siem-file-activity excess frame must be entirely label=benign"
     )
     return new_sources, excess_df

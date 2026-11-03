@@ -37,6 +37,18 @@ _FEATURE_VALUE_COLUMNS = {
     "event_mask": Column("Int64", Check.ge(0), nullable=False, coerce=True),
     "entropy_score": Column(float, Check.in_range(0.0, 8.0), nullable=True, coerce=True),
     "encryption_rate": Column(float, Check.in_range(0.0, 1.0), nullable=True, coerce=True),
+    # Added 2026-11-01 (planning/model-methodology-review-progress.md) - the
+    # live-feasible original 6 features above were found NOT to separate a real
+    # legitimate high-volume single-extension write burst from a ransomware-shaped
+    # one. Nullable, unlike the original 6: computed fresh by
+    # pipeline/features/windowing.py for every source going forward, but this
+    # machine lacks the raw/normalized Tier-1 data to regenerate elfen/lifecycle/
+    # en2025/lid_ds/linux_apt_2024's own feature parquets right now, so
+    # dataset.load_source() backfills them as null for those sources rather than
+    # fabricating a value - same honest-null treatment as entropy_score/
+    # encryption_rate already get for sources with no byte content.
+    "new_extension_rate": Column(float, Check.in_range(0.0, 1.0), nullable=True, coerce=True),
+    "distinct_paths_touched": Column("Int64", Check.ge(0), nullable=True, coerce=True),
 }
 
 feature_vector_schema = DataFrameSchema(

@@ -115,6 +115,16 @@ def _build_pool() -> tuple[pd.DataFrame, pd.DataFrame]:
     callers filter to benign-only where that's what they need (training),
     and use both labels where that's the point (held-out separation eval)."""
     train_sources, _, _, _ = dataset.load_all()
+    # fleet_siem_file_activity is excluded from this (and every other real training)
+    # pool - see pipeline/training/train.py's main() docstring and
+    # pipeline/training/sweep_fleet_siem_file_activity.py for the real, measured
+    # negative result (no safe subsampling share exists for this source). Must be
+    # dropped here too, same as train.py's own main() - dataset.load_all() always
+    # returns its full raw frame, and leaving it in would silently inflate
+    # non_lidds_total exactly the way v2's regression happened.
+    train_sources = {
+        name: df for name, df in train_sources.items() if name != dataset.FLEET_FILE_ACTIVITY_SOURCE_NAME
+    }
 
     fleet_siem_raw_df = train_sources.get(dataset.FLEET_SIEM_SOURCE_NAME)
     non_fleet_sources = {

@@ -232,7 +232,7 @@ def test_run_once_writes_real_ml_detections(writer, checkpoint_store):
 
     honeyfile_detection = by_process_id[4321]
     assert honeyfile_detection["host_id"] == "airdr-target"
-    assert honeyfile_detection["model_version"] == "v4"
+    assert honeyfile_detection["model_version"] == "v5"
     assert 0.0 <= honeyfile_detection["anomaly_score"] <= 1.0
     assert honeyfile_detection["predicted_label"] in {"ransomware", "benign"}
 

@@ -1,0 +1,69 @@
+# ARM/IRDP/Risk-Fusion/AICM backend — packages what `airdr-flask.service`
+# already runs (`venv/bin/python -m backend.app`), per
+# planning/dockerization-spec.md. Packaging-only: this does not replace the
+# live systemd+venv deployment on airdr-detect, it's a reproducible artifact
+# alongside it (that open question is deliberately left to a later decision).
+#
+# python:3.10-slim, not the dev machine's 3.14 — matches airdr-detect's real
+# Python 3.10.12, the ONLY combination empirically verified live (see
+# backend/requirements.txt's own version-range comments: pandas 3.0/
+# scikit-learn 1.9 both require a higher Python floor than 3.10 has, so this
+# is a genuine environment constraint, not a style choice).
+FROM python:3.10-slim AS backend
+
+WORKDIR /app
+
+# System deps: paramiko (ARM's SSHHostController) needs no extra system
+# packages beyond what python:3.10-slim already ships; curl is added only
+# for the HEALTHCHECK below (not a runtime dependency of the app itself).
+RUN apt-get update && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install from backend's own requirements.txt — never a separately
+# maintained version list that could drift from the one already kept
+# correct for the bare-venv deployment (same file scripts/
+# deploy_to_airdr_detect.sh installs from on every live deploy).
+COPY backend/requirements.txt backend/requirements.txt
+RUN pip install --no-cache-dir -r backend/requirements.txt
+
+# backend/*.py imports pipeline/features/* and pipeline/training/* directly
+# (reuses the real ML engine's bitmask mapping and dataset/model code rather
+# than reimplementing it — see backend/irdp/normalize.py and
+# backend/ml_scoring.py), so both top-level packages ship in this image.
+COPY backend/ backend/
+COPY pipeline/ pipeline/
+
+# Ships the full models/ directory (registry + zero_day_registry, every
+# version currently committed, ~43MB) rather than hardcoding "v5" here —
+# backend/ml_scoring.py's MODEL_VERSION and backend/risk_fusion.py's
+# _ZERO_DAY_MODEL_VERSION are the single source of truth for which version
+# actually loads; keeping this COPY version-agnostic means a future model
+# promotion (v5 -> v6) needs zero Dockerfile change, consistent with this
+# whole task's purpose of removing drift sources, not adding a new one.
+COPY models/ models/
+
+# backend/tests/ and pipeline/training/experiments/ are intentionally not
+# copied — this image runs the app, it doesn't run the test suite (that
+# still happens on the real deploy path per scripts/deploy_to_airdr_detect.sh,
+# against the production venv, before any restart).
+
+# Secrets (arm_opensearch.env / irdp.env / pathpredict.env / threat_intel.env,
+# the arm-executor SSH key) are never COPY'd into this image — inject at
+# `docker run --env-file ... -v <key>:/run/secrets/arm-executor-key:ro`,
+# same Infisical-sourced-env-file convention already in use on airdr-detect.
+ENV AIRDR_SSH_KEY_PATH=/run/secrets/arm-executor-key
+ENV PORT=5000
+
+RUN useradd --create-home --shell /usr/sbin/nologin airdr \
+    && chown -R airdr:airdr /app
+USER airdr
+
+EXPOSE 5000
+
+# Mirrors scripts/deploy_to_airdr_detect.sh's own post-restart check
+# (curl -sf http://127.0.0.1:5000/health) — /health has no auth requirement
+# by design (backend/app.py's route-by-route auth-boundary comments).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -sf http://127.0.0.1:${PORT}/health || exit 1
+
+CMD ["python", "-m", "backend.app"]

@@ -1618,7 +1618,11 @@ class NullZeroDaySource(ZeroDaySource):
 # monkeypatch ZERO_DAY_REGISTRY_DIR before constructing
 # SklearnZeroDaySource, same seam style backend/ml_scoring.py's own
 # REGISTRY_DIR constant already gives callers).
-_ZERO_DAY_MODEL_VERSION = "v1"
+_ZERO_DAY_MODEL_VERSION = "v2"
+# v1 -> v2 (2026-11-01, planning/model-methodology-review-progress.md): retrained on
+# the same new 10-feature schema as backend/ml_scoring.py's v4 -> v5 move - v1 was
+# trained on 8 features and would crash with a shape mismatch against this version's
+# live input otherwise.
 ZERO_DAY_REGISTRY_DIR = Path(__file__).resolve().parent.parent / "models" / "zero_day_registry" / _ZERO_DAY_MODEL_VERSION
 
 
