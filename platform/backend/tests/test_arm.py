@@ -5,6 +5,7 @@ Proxmox access.
 """
 
 from backend.arm import ARM, TokenBucket, effective_risk_tier
+from backend.detections import InMemoryDetectionStore
 
 
 def test_effective_risk_tier_treats_honeyfile_triggered_flag_as_critical():
@@ -540,3 +541,79 @@ def test_no_event_bus_is_a_safe_no_op(arm, controller):
         {"host": "airdr-target", "entity": "eb6", "risk_tier": "critical", "process_id": 6}
     )
     arm.approve(result["action_id"])  # must not raise with no event_bus wired
+
+
+def test_uncorroborated_honeyfile_trigger_never_isolates(arm, controller):
+    """Task "wire-honeyfile-into-fusion" (2026-11-11) - the actual fix for
+    task-breakdown.md's "Remaining pipeline gaps" item 11. The `arm`
+    fixture has no detection_store, so there is never a PID-bearing signal
+    to correlate a honey-file access against - `containment_eligible` is
+    always False on this path, by design. A bare honey-file trigger must
+    still open a case (PB-04 is still selected, nothing is silently
+    dropped) but must NOT isolate the host."""
+    result = arm.handle_trigger(
+        {"host": "airdr-target", "entity": "wire-hf-1", "signals": ["honeyfile"]}
+    )
+
+    assert result["status"] == "pending_approval"  # PB-04 is not the PB-02 auto-execute gate
+    assert result["playbook_id"] == "PB-04"
+
+    approved = arm.approve(result["action_id"])
+    actions_taken = [r["action"] for r in approved["results"]]
+    assert "isolate_host" not in actions_taken
+    assert "notify_and_open_case" in actions_taken
+    assert controller.calls == []  # isolate() never called on the fake controller
+
+
+def test_honeyfile_trigger_with_pid_correlation_isolates_when_policy_allows(tmp_path, controller):
+    """The companion case: a honey-file access that DOES correlate (same
+    host, within the correlation window) with a recent PID-bearing ML
+    detection - routed through `risk_fusion.final_detection_model()`
+    exactly as the uncorroborated case above is. Per that function's own
+    §5.3 "recommended (safer)" reading, a mere `possible_link` (never
+    `confirmed_same_process` - honey-file carries no PID of its own) only
+    becomes containment-eligible when `allow_single_signal_containment`
+    is explicitly turned on - the Final Detection Architecture doc's own
+    open §10.2 policy question, deliberately NOT flipped on by default by
+    this task. This test proves the escalation wiring itself works end to
+    end once that sign-off flag is set; it is not today's default live
+    behavior (see the uncorroborated test above and arm.py's own
+    ARM.__init__ docstring for why that default stays off)."""
+    detection_store = InMemoryDetectionStore()
+    detection_store.add(
+        {
+            "host_id": "airdr-target",
+            "process_id": 4242,
+            "anomaly_score": 0.91,
+            "window_start_at": "2026-11-11T07:00:00Z",
+            "@timestamp": "2026-11-11T07:00:05Z",
+        }
+    )
+    arm = ARM(
+        controller=controller,
+        audit_log_path=tmp_path / "audit_log.jsonl",
+        allow_list_path=tmp_path / "critical_assets.yml",
+        trigger_dedupe_db_path=tmp_path / "trigger_dedupe.sqlite3",
+        detection_store=detection_store,
+        allow_single_signal_containment=True,
+    )
+
+    result = arm.handle_trigger(
+        {
+            "host": "airdr-target",
+            "entity": "wire-hf-2",
+            "signals": ["honeyfile"],
+            "trigger_timestamp": "2026-11-11T07:00:10Z",  # 10s after the ML window - inside the 120s correlation window
+        }
+    )
+
+    assert result["status"] == "pending_approval"
+    assert result["playbook_id"] == "PB-04"
+
+    approved = arm.approve(result["action_id"])
+    actions_taken = [r["action"] for r in approved["results"]]
+    assert "isolate_host" in actions_taken
+    assert controller.calls == [("isolate", ("airdr-target",))]
+    record = arm.store.get(result["action_id"])
+    assert record["trigger"]["detection_model"]["containment_eligible"] is True
+    assert record["trigger"]["detection_model"]["correlation"]["outcome"] == "possible_link"

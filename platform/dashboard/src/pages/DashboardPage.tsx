@@ -19,12 +19,28 @@
 // HoneyFilesPage/ThreatIntelligencePage/IntegrationsPage for the real,
 // now-wired versions of that data; this page just doesn't have its own
 // summary widgets for them yet.
+//
+// Host-down banner (2026-11-07) - real gap found live: a downed peer host
+// produced no alarm anywhere on this dashboard, because nothing was
+// polling host reachability at all. useHostHealth()/backend/
+// host_health.py is the real fix; this banner only renders when it
+// actually finds an unreachable host (never a fabricated "all clear").
+// See HostsPage for the full per-host table and this check's one
+// disclosed blind spot (airdr-detect/pve-node-1 going down can't
+// self-report here).
 import { useNavigate } from 'react-router-dom';
 
-import { detectionTypeLabel, ProcessActivityCell, SeverityBadge, StatusBadge } from '../components/Badges';
+import { detectionTypeLabel, ProcessActivityCell, SeverityBadge, StatusBadge, Tag } from '../components/Badges';
 import { PageHeader } from '../components/PageHeader';
 import { StatCard } from '../components/StatCard';
-import { useActions, useDashboardSummary, useHoneyFiles, useStorageHealth, useSystemHealth } from '../lib/queries';
+import {
+  useActions,
+  useDashboardSummary,
+  useHoneyFiles,
+  useHostHealth,
+  useStorageHealth,
+  useSystemHealth,
+} from '../lib/queries';
 
 function honeyFilesKpi(data: ReturnType<typeof useHoneyFiles>['data']): string {
   if (!data) return '…';
@@ -52,10 +68,58 @@ export function DashboardPage() {
   const feed = useActions({ limit: 5 });
   const honeyFiles = useHoneyFiles();
   const systemHealth = useSystemHealth();
+  const hostHealth = useHostHealth();
+  const unreachableHosts = (hostHealth.data?.hosts ?? []).filter((h) => h.status === 'unreachable');
+  // "isolated" (backend/host_isolation.py) - confirmed deliberate lockdown
+  // (e.g. Track B pre-detonation isolation), not a down host - informational
+  // only, deliberately rendered separately from the critical banner above so
+  // a planned multi-day isolation window never reads as an active incident.
+  const isolatedHosts = (hostHealth.data?.hosts ?? []).filter((h) => h.status === 'isolated');
 
   return (
     <section className="screen">
       <PageHeader title="Dashboard" sub="Monitoring active" />
+
+      {unreachableHosts.length > 0 && (
+        <div
+          className="card"
+          style={{ marginBottom: 22, borderColor: 'var(--primary-red)', background: 'var(--primary-red-light)' }}
+          role="alert"
+        >
+          <div className="pad" style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <Tag tone="crit" icon="alert">
+              Host down
+            </Tag>
+            <span style={{ color: 'var(--primary-red)' }}>
+              {unreachableHosts.map((h) => h.label).join(', ')} unreachable - monitoring coverage is degraded.
+            </span>
+            <button type="button" className="link" style={{ marginLeft: 'auto' }} onClick={() => navigate('/hosts')}>
+              View hosts
+            </button>
+          </div>
+        </div>
+      )}
+
+      {isolatedHosts.length > 0 && (
+        <div
+          className="card"
+          style={{ marginBottom: 22, borderColor: 'var(--warning)', background: 'var(--surface)' }}
+          role="status"
+        >
+          <div className="pad" style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <Tag tone="med" icon="alert">
+              Isolated
+            </Tag>
+            <span style={{ color: 'var(--warning)' }}>
+              {isolatedHosts.map((h) => h.label).join(', ')} deliberately locked down (confirmed via
+              Proxmox - not a down host) - monitoring coverage is reduced while isolated.
+            </span>
+            <button type="button" className="link" style={{ marginLeft: 'auto' }} onClick={() => navigate('/hosts')}>
+              View hosts
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="grid" style={{ marginBottom: 22 }}>
         <StatCard

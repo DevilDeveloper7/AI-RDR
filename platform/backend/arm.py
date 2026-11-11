@@ -44,8 +44,10 @@ import requests
 import yaml
 
 from . import actions, aicm, playbooks
+from .detections import DetectionStore
 from .events import EventBus
 from .host_controller import HostController
+from .risk_fusion import DEFAULT_HONEYFILE_CORRELATION_WINDOW_SECONDS, HoneyFileEvidence, final_detection_model
 
 DEFAULT_ALLOW_LIST_PATH = Path(__file__).resolve().parent / "critical_assets.yml"
 DEFAULT_AUDIT_LOG_PATH = Path(__file__).resolve().parent / "audit_log.jsonl"
@@ -711,10 +713,26 @@ def effective_risk_tier(trigger: Dict[str, Any]) -> Optional[str]:
     critical" in app.py's filter/KPI-count/serialization separately -
     means it applies uniformly and retroactively with no backfill of
     already-stored records: every honeyfile ActionRecord already carries
-    `signals`/`honeyfile_triggered`, this just reads that correctly."""
+    `signals`/`honeyfile_triggered`, this just reads that correctly.
+
+    Task "wire-honeyfile-into-fusion" (2026-11-11): a honey-file trigger's
+    tier is no longer unconditionally "critical". When `ARM.handle_trigger()`
+    has computed a Final Detection Model verdict for this trigger (stamped
+    under `trigger["detection_model"]` - see `_pb04_steps()`'s matching
+    docstring in playbooks.py for the full reasoning), the tier instead
+    follows `containment_eligible`: "critical" when a PID-bearing signal
+    corroborated the honey-file access (or always, if that policy flag is
+    on), "high" otherwise - still visibly urgent, just not the tier PB-04's
+    automatic isolate_host step requires. `detection_model` being entirely
+    absent (direct caller bypassing `handle_trigger()`, or a historical
+    pre-this-task ActionRecord) keeps the old flat-critical reading,
+    unchanged - same fallback contract as before this task."""
     signals = trigger.get("signals") or []
     if trigger.get("honeyfile_triggered") or "honeyfile" in signals:
-        return "critical"
+        detection_model = trigger.get("detection_model")
+        if detection_model is None:
+            return "critical"
+        return "critical" if detection_model.get("containment_eligible") else "high"
     return trigger.get("risk_tier")
 
 
@@ -730,6 +748,9 @@ class ARM:
         trigger_dedupe_store: Optional[TriggerDedupeStore] = None,
         trigger_dedupe_db_path: Optional[Path] = None,
         event_bus: Optional[EventBus] = None,
+        detection_store: Optional[DetectionStore] = None,
+        allow_single_signal_containment: bool = False,
+        honeyfile_correlation_window_seconds: float = DEFAULT_HONEYFILE_CORRELATION_WINDOW_SECONDS,
     ):
         self.controller = controller
         self.store = action_store or InMemoryActionStore()
@@ -745,12 +766,89 @@ class ARM:
         # See backend/events.py's own module docstring for the full
         # design.
         self.event_bus = event_bus
+        # Task "wire-honeyfile-into-fusion" (2026-11-11) - None is a real,
+        # supported mode too (every existing caller/test before this task):
+        # with no detection_store, honey-file triggers fall back to
+        # _pb04_steps()'s/effective_risk_tier()'s own documented
+        # detection_model-absent behavior (unconditional isolate/critical,
+        # unchanged from before this task) rather than failing to construct
+        # ARM at all. `allow_single_signal_containment` is the Final
+        # Detection Architecture doc's own open §10.2 policy question
+        # ("whether single-signal containment is ever permitted") -
+        # defaulted off here for the exact same reason
+        # `final_detection_model()` itself defaults it off: this is the
+        # team/supervisor sign-off switch, not something this task flips.
+        self.detection_store = detection_store
+        self.allow_single_signal_containment = allow_single_signal_containment
+        self.honeyfile_correlation_window_seconds = honeyfile_correlation_window_seconds
+
+    def _honeyfile_detection_model(self, trigger: Dict[str, Any], host: str, trigger_timestamp: str) -> Dict[str, Any]:
+        """Task "wire-honeyfile-into-fusion" (2026-11-11) - the actual
+        wiring gap item 11 named: find the most recent PID-bearing ML
+        detection for this host (via `self.detection_store`, the same
+        read-only `ai-rdr-ml-detections-*` feed the Alerts/Dashboard
+        screens already read - B0.1) and run it plus this honey-file
+        access through `risk_fusion.final_detection_model()`. Never raises
+        - a detection_store failure degrades to "no ML detection available"
+        (same never-raise contract as `DetectionStore.list()` itself),
+        never a crash on the honey-file path.
+
+        Returns the verdict as a plain dict (dataclasses.asdict-shaped
+        subset: `tier`/`containment_eligible`/`note`, plus the nested
+        correlation's own outcome/note) - a plain dict, not the
+        `DetectionModelVerdict` dataclass itself, so it round-trips
+        through `trigger`/the stored ActionRecord/JSON (audit log, API
+        responses) the same way every other trigger field already does."""
+        ml_detection = None
+        if self.detection_store is not None:
+            try:
+                recent = self.detection_store.list(limit=1, host_id=host)
+            except Exception:
+                recent = []
+            if recent:
+                ml_detection = recent[0]
+
+        evidence = HoneyFileEvidence(
+            triggered=True,
+            host_id=host,
+            timestamp=trigger_timestamp,
+            file_path=trigger.get("file_path"),
+        )
+        verdict = final_detection_model(
+            ml_detection,
+            None,  # no threat-intel lookup on this path - honey-file triggers never carried one
+            evidence,
+            allow_single_signal_containment=self.allow_single_signal_containment,
+            correlation_window_seconds=self.honeyfile_correlation_window_seconds,
+        )
+        return {
+            "tier": verdict.tier,
+            "containment_eligible": verdict.containment_eligible,
+            "note": verdict.note,
+            "correlation": {"outcome": verdict.correlation.outcome, "note": verdict.correlation.note},
+        }
 
     def handle_trigger(self, trigger: Dict[str, Any]) -> Dict[str, Any]:
         host = trigger.get("host")
         entity = trigger.get("entity") or host
         if not host or not entity:
             return {"status": "rejected", "reason": "trigger missing required 'host' (and/or 'entity')"}
+
+        # trigger_timestamp is part of the idempotency key on purpose - see
+        # compute_action_id()'s docstring. Computed before honey-file
+        # correlation below (task "wire-honeyfile-into-fusion") since the
+        # correlation itself needs the trigger's own real timestamp, not
+        # "now".
+        trigger_timestamp = trigger.get("trigger_timestamp") or actions.now_iso()
+
+        signals = trigger.get("signals") or []
+        is_honeyfile_for_fusion = bool(trigger.get("honeyfile_triggered") or "honeyfile" in signals)
+        if is_honeyfile_for_fusion and "detection_model" not in trigger:
+            # A shallow copy, not a mutation of the caller's own dict -
+            # every downstream read (select_playbook/effective_risk_tier/
+            # build_steps/the stored ActionRecord) sees the enriched
+            # version; the caller's original trigger payload is untouched.
+            trigger = {**trigger, "detection_model": self._honeyfile_detection_model(trigger, host, trigger_timestamp)}
 
         playbook = select_playbook(trigger)
         if playbook is None:
@@ -760,9 +858,6 @@ class ARM:
                 "reason": "no playbook for this trigger (Low tier is passive-log-only per Table 6.4.1a)",
             }
 
-        # trigger_timestamp is part of the idempotency key on purpose - see
-        # compute_action_id()'s docstring.
-        trigger_timestamp = trigger.get("trigger_timestamp") or actions.now_iso()
         action_id = compute_action_id(playbook.id, entity, host, trigger_timestamp)
 
         existing = self.store.get(action_id)

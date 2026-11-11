@@ -93,18 +93,37 @@ export function detectionTypeLabel(trigger: Trigger): string {
 export function ProcessActivityCell({ action }: { action: ActionRecord }) {
   const processName = action.trigger.ml_detection?.process_name;
   const pid = action.trigger.process_id != null ? ` (PID ${action.trigger.process_id})` : '';
+  // window_start_at (real gap found 2026-11-07, user-reported): the real
+  // auditd/Wazuh timestamp this activity was FIRST observed, distinct
+  // from the Timestamp column's own created_at (when ARM processed the
+  // trigger - can lag by up to IRDP's poll interval). Honestly labeled
+  // "since", never "process started" - auditd carries no true
+  // process-start-time field (see types.ts's own Detection.window_start_at
+  // docstring).
+  const windowStartAt = action.trigger.ml_detection?.window_start_at;
+  const since = windowStartAt ? (
+    <div className="mut" style={{ fontSize: '0.85em' }} title={`First observed at ${windowStartAt}`}>
+      since {new Date(windowStartAt).toLocaleTimeString()}
+    </div>
+  ) : null;
   if (processName) {
     return (
       <>
-        {processName}
-        {pid}
+        <div>
+          {processName}
+          {pid}
+        </div>
+        {since}
       </>
     );
   }
   return (
-    <span className="mut" title="Not captured for this alert">
-      Not captured{pid}
-    </span>
+    <>
+      <span className="mut" title="Not captured for this alert">
+        Not captured{pid}
+      </span>
+      {since}
+    </>
   );
 }
 

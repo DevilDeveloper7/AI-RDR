@@ -34,6 +34,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from backend.host_controller import HostController
+from backend.host_isolation import HostIsolationChecker
 from backend.irdp.event_source import RawEvent, WazuhEventSource
 from backend.irdp.writer import EventWriter
 from backend.m2_client import M2Client, M2Result
@@ -259,3 +260,19 @@ class FakeM2Client(M2Client):
     def score(self, events: Sequence[RawEvent], run_id: str) -> Optional[M2Result]:
         self.calls.append((list(events), run_id))
         return self.result
+
+
+class FakeHostIsolationChecker(HostIsolationChecker):
+    """In-memory `HostIsolationChecker` for host_health.py tests (task
+    host-isolation-detection). Returns whatever per-host `Optional[bool]` it
+    was seeded with (default: `None`, i.e. "can't verify" for every host)
+    and records every `host_id` it was asked about - matches
+    `FakeM2Client`'s own convention."""
+
+    def __init__(self, results: Optional[Dict[str, Optional[bool]]] = None) -> None:
+        self.results = results or {}
+        self.calls: List[str] = []
+
+    def is_isolated(self, host_id: str) -> Optional[bool]:
+        self.calls.append(host_id)
+        return self.results.get(host_id)

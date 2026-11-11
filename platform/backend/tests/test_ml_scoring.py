@@ -626,6 +626,60 @@ def test_score_windows_handles_a_frame_with_no_identity_columns_at_all():
     )
     assert "process_name" not in windows.columns
 
+
+def test_build_live_windows_attaches_earliest_window_start_at():
+    """window_start_at (real gap found 2026-11-07, user-reported: the
+    Alerts dashboard's Timestamp column showed ActionRecord.created_at -
+    ARM processing time - not the real moment this window's activity was
+    first observed). Must be the MINIMUM raw timestamp in the window, not
+    the first row's (same "value, not row order" contract process_name's
+    own test above already locks in)."""
+    events = [
+        RawEvent(
+            kind="fs_event",
+            timestamp="2026-11-07T00:00:05Z",
+            host_id="host-1",
+            process_id=4242,
+            file_path="/data/b.docx",
+            auditd_syscall="write",
+        ),
+        RawEvent(
+            kind="fs_event",
+            timestamp="2026-11-07T00:00:00Z",  # earlier, but NOT first in the list
+            host_id="host-1",
+            process_id=4242,
+            file_path="/data/a.docx",
+            auditd_syscall="write",
+        ),
+    ]
+    windows = build_live_windows(events)
+    assert windows.shape[0] == 1
+    row = windows.row(0, named=True)
+    assert row["window_start_at"] == "2026-11-07T00:00:00Z"
+
+
+def test_score_windows_includes_window_start_at_when_present():
+    events = _burst_events(8, span_sec=10.0)
+    results = score_events(events)
+    assert results[0]["window_start_at"] == events[0].timestamp
+
+
+def test_score_windows_omits_window_start_at_when_absent():
+    """Mirrors test_score_windows_omits_process_name_and_user_id_when_absent
+    exactly: scoring an offline Tier-1 frame with no identity columns at
+    all must never fabricate a window_start_at key."""
+    from pipeline.features.windowing import build_feature_windows
+
+    from backend.ml_scoring import SOURCE_DATASET, WINDOW_SEC, score_windows
+
+    events = _burst_events(8, span_sec=10.0)
+    frame = build_windowing_frame(events)
+    windows = build_feature_windows(
+        frame, window_sec=WINDOW_SEC, source_dataset=SOURCE_DATASET, training_eligible=False
+    )
+    results = score_windows(windows)
+    assert "window_start_at" not in results[0]
+
     results = score_windows(windows)
     assert len(results) == 1
     assert "process_name" not in results[0]

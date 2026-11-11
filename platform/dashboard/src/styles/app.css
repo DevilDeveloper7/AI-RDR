@@ -61,6 +61,15 @@ svg.icon{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.5;s
 .btn.d{color:var(--primary-red-dark);border-color:var(--danger-border)}.btn.d:hover{background:var(--primary-red-light)}
 .btn:disabled{opacity:.5;cursor:default}.btn:disabled:hover{background:var(--surface)}.btn.p:disabled:hover{background:var(--primary-red)}.btn.d:disabled:hover{background:var(--surface)}
 .btn.pill{border-radius:999px;padding:10px 20px;background:var(--surface)}
+
+/* Control Panel tab bar (task-breakdown.md S5.7) - a neutral selected/
+   unselected toggle, deliberately distinct from .btn.p's red "primary
+   action" styling (approve/submit) - a selected tab is not a danger
+   action and shouldn't look like one. */
+.tabbar{display:flex;gap:4px;padding-bottom:12px;flex-wrap:wrap}
+.tabbar .tab{padding:8px 14px;border:1px solid transparent;border-radius:var(--r);background:transparent;color:var(--text-secondary);font-weight:500;cursor:pointer}
+.tabbar .tab:hover{background:var(--surface-secondary)}
+.tabbar .tab.active{background:var(--surface-secondary);color:var(--text-primary);border-color:var(--border)}
 .sm{padding:6px 12px;font-size:var(--fs-xs)}
 .link{border:0;background:none;color:var(--primary-red);font-weight:500;padding:0 6px}.link:hover{text-decoration:underline}
 .acts{display:flex;gap:10px;flex-wrap:wrap;align-items:center}

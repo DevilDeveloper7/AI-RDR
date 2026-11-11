@@ -8,6 +8,9 @@ import { QueryClient, useMutation, useQuery, useQueryClient } from '@tanstack/re
 import { apiClient } from './apiClient';
 import type {
   ActionRecord,
+  AdminAllowList,
+  AdminConfig,
+  AdminUsersResponse,
   AlertExplanation,
   CreateHoneyFileRequest,
   DashboardSummary,
@@ -17,10 +20,13 @@ import type {
   ListActionsResponse,
   ListDetectionsParams,
   ListDetectionsResponse,
+  ListPathPredictParams,
+  ListPathPredictResponse,
   LoginResponse,
   MeResponse,
   HoneyFileEntry,
   HoneyFileListResponse,
+  HostHealthResponse,
   StorageHealth,
   SystemHealth,
   ThreatIntelListResponse,
@@ -32,6 +38,10 @@ export const queryKeys = {
   me: ['me'] as const,
   actions: (params: ListActionsParams = {}) => ['actions', params] as const,
   detections: (params: ListDetectionsParams = {}) => ['detections', params] as const,
+  adminAllowList: ['admin', 'allow-list'] as const,
+  adminConfig: ['admin', 'config'] as const,
+  adminUsers: ['admin', 'users'] as const,
+  pathpredict: (params: ListPathPredictParams = {}) => ['pathpredict', params] as const,
 };
 
 function toQueryString(params: object): string {
@@ -115,6 +125,18 @@ export function useSystemHealth() {
     queryKey: ['system-health'] as const,
     queryFn: () => apiClient.get<SystemHealth>('/api/system/health'),
     refetchInterval: 60_000,
+  });
+}
+
+// GET /api/system/hosts - the Hosts screen (backend/host_health.py). 15s
+// refetch, deliberately shorter than useSystemHealth's 60s above: this is
+// the one panel whose entire point is catching a host going down
+// promptly, not integration-status bookkeeping.
+export function useHostHealth() {
+  return useQuery({
+    queryKey: ['host-health'] as const,
+    queryFn: () => apiClient.get<HostHealthResponse>('/api/system/hosts'),
+    refetchInterval: 15_000,
   });
 }
 
@@ -214,6 +236,41 @@ export function useDetections(params: ListDetectionsParams = {}) {
   return useQuery({
     queryKey: queryKeys.detections(params),
     queryFn: () => apiClient.get<ListDetectionsResponse>(`/api/detections${toQueryString(params)}`),
+  });
+}
+
+// --- System Control Panel (task-breakdown.md S5.7) ---
+// Read-only GETs only - see ControlPanelPage.tsx's own note on why there
+// is no corresponding create/update/delete mutation here.
+
+export function useAdminAllowList() {
+  return useQuery({
+    queryKey: queryKeys.adminAllowList,
+    queryFn: () => apiClient.get<AdminAllowList>('/api/admin/allow-list'),
+  });
+}
+
+export function useAdminConfig() {
+  return useQuery({
+    queryKey: queryKeys.adminConfig,
+    queryFn: () => apiClient.get<AdminConfig>('/api/admin/config'),
+  });
+}
+
+export function useAdminUsers() {
+  return useQuery({
+    queryKey: queryKeys.adminUsers,
+    queryFn: () => apiClient.get<AdminUsersResponse>('/api/admin/users'),
+  });
+}
+
+// --- pathpredict ---
+
+// GET /api/pathpredict (Live Event Stream's "PRED" lane, §5.6).
+export function usePathPredict(params: ListPathPredictParams = {}) {
+  return useQuery({
+    queryKey: queryKeys.pathpredict(params),
+    queryFn: () => apiClient.get<ListPathPredictResponse>(`/api/pathpredict${toQueryString(params)}`),
   });
 }
 

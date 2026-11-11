@@ -200,7 +200,7 @@ def test_ingest_raw_alert_scores_and_writes_every_archival_doc_shape():
     assert len(writer.normalized_events) == 1
     assert len(writer.ml_detections) == 1
     assert writer.ml_detections[0]["host_id"] == "airdr-target"
-    assert writer.ml_detections[0]["model_version"] == "v4"
+    assert writer.ml_detections[0]["model_version"] == "v5"
 
 
 def test_ingest_raw_alert_second_debounced_event_buffers_without_rescoring():

@@ -28,6 +28,27 @@ export interface ActionResult {
   timestamp: string;
 }
 
+// trigger.detection_model (MR !87, "wire-honeyfile-into-fusion") - the
+// Final Detection Architecture doc's additive correlation verdict,
+// present only for a honeyfile_triggered=true trigger (backend/arm.py's
+// ARM._honeyfile_detection_model()). Mirrors
+// backend.risk_fusion.DetectionModelVerdict's own dict-shaped return
+// exactly (tier/containment_eligible/note/correlation), not the doc's
+// proposed 3-tier replacement for the existing 4-tier risk_tier field -
+// both fields coexist on the same trigger, deliberately (see that
+// module's own docstring for why neither replaces the other yet).
+export interface HoneyFileCorrelation {
+  outcome: 'confirmed_same_process' | 'possible_link' | 'no_link';
+  note: string;
+}
+
+export interface DetectionModel {
+  tier: 'normal' | 'suspicious' | 'high_risk';
+  containment_eligible: boolean;
+  note: string;
+  correlation: HoneyFileCorrelation;
+}
+
 export interface Trigger {
   host?: string;
   entity?: string;
@@ -45,6 +66,7 @@ export interface Trigger {
   // ml_detection (task "human-feedback training loop") - the full
   // feature vector, present only for ML-anomaly-sourced triggers.
   ml_detection?: Detection;
+  detection_model?: DetectionModel;
   [key: string]: unknown;
 }
 
@@ -110,6 +132,17 @@ export interface Detection {
   // detail at all).
   process_name?: string;
   user_id?: string;
+  // window_start_at (real gap found 2026-11-07, user-reported): the real
+  // auditd/Wazuh timestamp of this window's EARLIEST observed event - the
+  // honest proxy for "when this activity actually started" on the target,
+  // distinct from ActionRecord.created_at (when ARM processed the
+  // trigger, which can lag the real activity by up to IRDP's poll
+  // interval). Deliberately NOT called "process start time": auditd
+  // carries no such field (see backend/ml_scoring.py's
+  // _first_identity_by_window docstring) - naming it that would be
+  // fabricating a field this pipeline doesn't actually capture. Absent,
+  // not null, under the same conditions as process_name/user_id above.
+  window_start_at?: string;
   // label_override_reason/raw_model_anomaly_score (post-model sanity
   // gate, same incident): present only when score_windows() overrode a
   // "ransomware" verdict to "benign" because the window had zero real
@@ -168,6 +201,31 @@ export interface SystemHealth {
   airdr_flask_service: string; // always "active" - this process answered
   virustotal_api_key_configured: boolean;
   pathpredict_wired: boolean;
+}
+
+// GET /api/system/hosts - the Hosts screen. Real TCP-reachability per
+// known airdr-*/Proxmox host - see backend/host_health.py's module
+// docstring for exactly what port/channel each one is checked on, and
+// its one disclosed blind spot (airdr-detect/pve-node-1 itself going
+// down can't be self-reported - this needs an external watcher).
+// "isolated" (added 2026-11-11, backend/host_isolation.py) - a reachability
+// probe that failed, but the backend positively confirmed (via the Proxmox
+// API, never a guess) that the VM is running AND deliberately firewalled -
+// Track B's pre-detonation lockdown, not an outage. Only ever set when both
+// facts are confirmed; otherwise stays "unreachable" exactly as before.
+export interface HostHealthEntry {
+  id: string;
+  label: string;
+  kind: 'vm' | 'proxmox-node';
+  ip: string;
+  role: string;
+  status: 'reachable' | 'unreachable' | 'isolated' | 'unknown';
+  checked_via: string;
+  latency_ms: number | null;
+}
+
+export interface HostHealthResponse {
+  hosts: HostHealthEntry[];
 }
 
 // GET /api/threat-intel (task B1.2 - Threat Intelligence screen). Real
@@ -250,4 +308,60 @@ export interface AlertExplanation {
   base_value?: number;
   contributions?: ShapContribution[];
   explanation_line?: string;
+}
+
+// System Control Panel (task-breakdown.md S5.7) - GET /api/admin/*.
+// Read-only: see ControlPanelPage.tsx's own note on why there is no
+// create/update/delete here.
+
+export interface AdminAllowList {
+  hosts: string[];
+}
+
+export interface AdminConfig {
+  ml_anomaly_threshold: number;
+  allow_single_signal_containment: boolean;
+  honeyfile_correlation_window_seconds: number;
+}
+
+export interface AdminUser {
+  username: string;
+  role: Role;
+}
+
+export interface AdminUsersResponse {
+  users: AdminUser[];
+}
+
+// GET /api/pathpredict (Live Event Stream's "PRED" lane, §5.6 - the first
+// read exposure for PathPredict's own output). One current-state document
+// per (host_id, process_id) incident, overwritten every poll - see
+// backend/pathpredict.py's PathPredictReader docstring for why there is
+// no `before` cursor here unlike ListDetectionsParams. target shape
+// mirrors build_prediction()'s real {lead, topk, targets} contract
+// exactly (backend/pathpredict.py), not invented.
+export interface PathPredictTarget {
+  path: string;
+  riskPct: number;
+  conf: number;
+  eta: number;
+  state: string;
+}
+
+export interface PathPredictEntry {
+  '@timestamp': string;
+  host_id: string;
+  process_id: number | null;
+  lead: number;
+  topk: number;
+  targets: PathPredictTarget[];
+}
+
+export interface ListPathPredictParams {
+  limit?: number;
+  host_id?: string;
+}
+
+export interface ListPathPredictResponse {
+  predictions: PathPredictEntry[];
 }

@@ -37,6 +37,7 @@ it against.
 from __future__ import annotations
 
 import fnmatch
+import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -754,6 +755,148 @@ class OpenSearchPathPredictWriter(PathPredictWriter):
 
         if resp.status_code >= 400:
             return
+
+
+# ---------------------------------------------------------------------------
+# PathPredictReader - read access for the Live Event Stream's "PRED" lane
+# (task §5.6; PathPredict previously had zero API exposure - this is the
+# first read path onto `ai-rdr-pathpredict-predictions`). Mirrors
+# `backend.detections.DetectionStore`/`InMemoryDetectionStore`/
+# `OpenSearchDetectionStore` exactly - one ABC, one process-local default
+# (also this module's test double, same "InMemory* IS the fake"
+# convention), one real OpenSearch-backed implementation. Kept in this
+# same module, not a separate file: unlike DetectionStore (whose writer,
+# OpenSearchEventWriter, lives in a different module - irdp/writer.py -
+# for an unrelated reason), this reader and `OpenSearchPathPredictWriter`
+# above read/write the exact same index/doc-id scheme and belong together,
+# matching `risk_fusion.py`'s own precedent of keeping ThreatIntelClient
+# and ThreatIntelCache (read+write) in one file.
+#
+# Deliberately no `before` cursor param (unlike DetectionStore.list()):
+# this index holds one current-state document per incident, overwritten
+# every poll, never an append-only log - there is no history to page
+# through, only "what does PathPredict think right now, per incident."
+# ---------------------------------------------------------------------------
+
+
+class PathPredictReader(ABC):
+    """Read-only seam for the current per-incident PathPredict feed.
+
+    **Never-raise contract (load-bearing, not advisory - same wording as
+    `DetectionStore`'s own docstring)**: `list()` must never raise for an
+    ordinary backend failure - connection error, timeout, a non-2xx
+    response, or an unparseable body. It must return `[]` in every one of
+    those cases, identical to "no predictions yet.\""""
+
+    @abstractmethod
+    def list(self, limit: int = 50, host_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Returns up to `limit` current predictions, most recent first (by
+        `@timestamp`). `host_id` is an exact-match filter, same need
+        `DetectionStore.list()`'s own `host_id` param serves."""
+        raise NotImplementedError
+
+
+class InMemoryPathPredictReader(PathPredictReader):
+    """Default reader: a process-local list, guarded by a lock. Same scale
+    judgment call `InMemoryDetectionStore` already makes - fine here too,
+    and this module's own test double for the reader side (no separate
+    Fake* class, matching that exact convention)."""
+
+    def __init__(self) -> None:
+        self._predictions: List[Dict[str, Any]] = []
+        self._lock = threading.Lock()
+
+    def add(self, prediction: Dict[str, Any]) -> None:
+        """Test/local-dev helper - not part of the `PathPredictReader`
+        contract, just how this particular implementation gets seeded."""
+        with self._lock:
+            self._predictions.append(prediction)
+
+    def list(self, limit: int = 50, host_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        with self._lock:
+            candidates = [p for p in self._predictions if "@timestamp" in p]
+            if host_id is not None:
+                candidates = [p for p in candidates if p.get("host_id") == host_id]
+            candidates.sort(key=lambda p: p["@timestamp"], reverse=True)
+            return candidates[:limit]
+
+
+class OpenSearchPathPredictReader(PathPredictReader):
+    """Real implementation, backed by a **separately-provisioned,
+    read-only** credential (`PATHPREDICT_READ_OPENSEARCH_*`, never reusing
+    `PATHPREDICT_OPENSEARCH_*` - the write-capable credential
+    `OpenSearchPathPredictWriter`/`OpenSearchIncidentTrackerStore` already
+    use) against the same `ai-rdr-pathpredict-predictions` index - the same
+    least-privilege credential split `DetectionStore`'s own
+    `ML_DETECTIONS_READ_OPENSEARCH_*` already established for this
+    codebase. No live permission split has been confirmed for this index
+    the way `DetectionStore`'s own docstring confirms one for
+    `ai-rdr-ml-detections-*` - this is a disclosed, proactive judgment
+    call (follow the established pattern rather than wait for an incident
+    to justify it), not a verified-necessary split."""
+
+    def __init__(
+        self,
+        host: str,
+        username: str,
+        password: str,
+        port: int = 9200,
+        index: str = "ai-rdr-pathpredict-predictions",
+        verify_ssl: bool = False,
+        timeout: float = 10.0,
+    ) -> None:
+        self.host = host
+        self.username = username
+        self.password = password
+        self.port = port
+        self.index = index
+        self.verify_ssl = verify_ssl
+        self.timeout = timeout
+        import requests  # lazy import - see every other Real*/OpenSearch* class's own convention
+
+        self._session = requests.Session()
+        self._session.auth = (username, password)
+        self._session.verify = verify_ssl
+
+    def _url(self, path: str) -> str:
+        return f"https://{self.host}:{self.port}/{path}"
+
+    def list(self, limit: int = 50, host_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        import requests  # lazy import - see __init__'s own convention
+
+        if host_id is not None:
+            # host_id.keyword, not bare host_id - same confirmed-live
+            # dynamic-mapping reasoning as DetectionStore.list()'s own
+            # host_id filter (text field, keyword sub-field for exact
+            # matches).
+            query: Dict[str, Any] = {"term": {"host_id.keyword": host_id}}
+        else:
+            query = {"match_all": {}}
+
+        body = {
+            "size": limit,
+            "query": query,
+            "sort": [{"@timestamp": {"order": "desc", "unmapped_type": "date", "missing": "_last"}}],
+        }
+
+        try:
+            resp = self._session.post(
+                self._url(f"{self.index}/_search"),
+                timeout=self.timeout,
+                json=body,
+            )
+        except requests.exceptions.Timeout:
+            return []
+        except requests.exceptions.RequestException:
+            return []
+
+        if resp.status_code >= 400:
+            return []
+
+        try:
+            return [hit["_source"] for hit in resp.json()["hits"]["hits"]]
+        except (ValueError, KeyError, TypeError):
+            return []
 
 
 # ---------------------------------------------------------------------------

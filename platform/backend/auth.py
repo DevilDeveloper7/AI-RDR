@@ -49,7 +49,7 @@ import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import yaml
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -83,10 +83,20 @@ class UserStore(ABC):
     """Read-only seam for looking up a known user by username. No
     `put()`/`create()` here deliberately - see this module's own
     docstring for why dynamic user management is explicitly out of scope
-    for this task."""
+    for this task.
+
+    `list_all()` (task-breakdown.md S5.7, System Control Panel) is still
+    read-only - it does not loosen that decision, it just exposes the
+    same already-loaded data `get()` exposes one record at a time, for
+    the Control Panel's Users & Roles tab. Never return `password_hash`
+    from any caller of this - see `User`'s own field for why."""
 
     @abstractmethod
     def get(self, username: str) -> Optional[User]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def list_all(self) -> List[User]:
         raise NotImplementedError
 
 
@@ -105,6 +115,9 @@ class InMemoryUserStore(UserStore):
 
     def get(self, username: str) -> Optional[User]:
         return self._users.get(username)
+
+    def list_all(self) -> List[User]:
+        return list(self._users.values())
 
 
 class YamlUserStore(UserStore):
@@ -137,6 +150,9 @@ class YamlUserStore(UserStore):
 
     def get(self, username: str) -> Optional[User]:
         return self._users.get(username)
+
+    def list_all(self) -> List[User]:
+        return list(self._users.values())
 
 
 def issue_token(user: User, secret_key: str, expiry_hours: int = DEFAULT_TOKEN_EXPIRY_HOURS) -> str:

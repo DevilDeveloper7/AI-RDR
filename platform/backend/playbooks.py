@@ -182,7 +182,27 @@ def _pb03_steps(trigger: Dict[str, Any]) -> List[PlaybookStep]:
 def _pb04_steps(trigger: Dict[str, Any]) -> List[PlaybookStep]:
     """PB-04 - Honey-File Trigger (any honey-file access; deterministic,
     highest confidence). SDD sequence: "immediate isolation -> open
-    high-priority case" - just those two steps, no ordering concerns."""
+    high-priority case".
+
+    Task "wire-honeyfile-into-fusion" (2026-11-11; task-breakdown.md
+    "Remaining pipeline gaps" item 11, Final Detection Architecture doc):
+    `isolate_host` is no longer unconditional. `arm.py`'s `handle_trigger()`
+    now runs every honey-file trigger through `risk_fusion.
+    final_detection_model()` (honey-file carries no PID of its own, so the
+    strongest it can ever produce alone is a "possible_link", never
+    "confirmed_same_process" - see that function's own docstring) and
+    stamps the verdict onto `trigger["detection_model"]` BEFORE
+    `build_steps()` is called. Only `containment_eligible=True` gets the
+    isolate step; otherwise this still opens a high-priority case (nothing
+    is silently dropped), just without automatic containment.
+
+    `detection_model` being entirely ABSENT (not merely containment_eligible
+    being False) is the explicit backward-compat case: a caller that never
+    threads it through at all (a direct `select_playbook()`/`build_steps()`
+    call bypassing `ARM.handle_trigger()`, or any pre-this-task historical
+    ActionRecord being re-rendered) gets the exact unconditional-isolate
+    behavior this playbook always had - mirrors `effective_risk_tier()`'s
+    own identical fallback, deliberately kept consistent with it."""
     host = trigger["host"]
     # task 4.7 Phase B: the real Wazuh active-response payload
     # (`setup_airdr_arm_active_response.yml`) sets `file_path` when the
@@ -192,15 +212,32 @@ def _pb04_steps(trigger: Dict[str, Any]) -> List[PlaybookStep]:
     # called `decoy_id`).
     file_path = trigger.get("file_path")
     context = {"honeyfile_path": file_path} if file_path else None
-    return [
-        PlaybookStep("isolate_host", lambda c, h=host: actions.isolate_host(c, h)),
+
+    detection_model = trigger.get("detection_model")
+    if detection_model is None:
+        containment_eligible = True  # backward-compat fallback, see docstring
+    else:
+        containment_eligible = bool(detection_model.get("containment_eligible"))
+
+    steps: List[PlaybookStep] = []
+    if containment_eligible:
+        steps.append(PlaybookStep("isolate_host", lambda c, h=host: actions.isolate_host(c, h)))
+
+    priority = "critical" if containment_eligible else "high"
+    message = (
+        "PB-04 Honey-File Trigger - high-priority case opened"
+        if containment_eligible
+        else "PB-04 Honey-File Trigger - case opened, no PID correlation (no automatic containment)"
+    )
+    steps.append(
         PlaybookStep(
             "notify_and_open_case",
-            lambda c, h=host, ctx=context: actions.notify_and_open_case(
-                c, h, "PB-04 Honey-File Trigger - high-priority case opened", priority="critical", context=ctx
+            lambda c, h=host, ctx=context, msg=message, p=priority: actions.notify_and_open_case(
+                c, h, msg, priority=p, context=ctx
             ),
-        ),
-    ]
+        )
+    )
+    return steps
 
 
 PB_01 = Playbook(id="PB-01", name="Ransomware Containment", build_steps=_pb01_steps)

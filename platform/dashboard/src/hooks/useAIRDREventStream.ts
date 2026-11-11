@@ -99,6 +99,12 @@ export function useAIRDREventStream(enabled: boolean): { connected: boolean } {
     // active_alerts_count/critical_alerts_count too (e.g. a new
     // pending_approval, or one just getting approved/denied).
     void queryClient.invalidateQueries({ queryKey: ['dashboard-summary'] });
+    // Live Event Stream (§5.6) - an action_created/action_updated event
+    // can correspond to a new PathPredict prediction on the same
+    // incident (irdp/pipeline.py's run_once() advances both together) -
+    // invalidate it too, same "cheap/simple for a scaffold-level hook"
+    // reasoning as the detections invalidation above.
+    void queryClient.invalidateQueries({ queryKey: ['pathpredict'] });
     void event;
   };
 

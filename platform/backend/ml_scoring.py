@@ -237,6 +237,7 @@ _IDENTITY_SCHEMA = {
     "window_index": pl.Int64,
     "process_name": pl.Utf8,
     "user_id": pl.Utf8,
+    "window_start_at": pl.Utf8,
 }
 
 
@@ -248,11 +249,11 @@ def _first_identity_by_window(events: Sequence[RawEvent], *, window_sec: int) ->
     window_sec)`, `t_seconds` relative to each (host_id, process_id)
     group's own earliest event - see `build_windowing_frame`'s own
     docstring for why relative, not absolute) so a real, human-readable
-    `process_name`/`user_id` can be attached to each window WITHOUT
-    touching windowing.py itself (shared by every offline Tier-1 training
-    source - these two columns are for live dashboard attribution only,
-    never for model training, so they stay entirely out of that shared
-    path and out of the Tier-1 feature_vector_schema).
+    `process_name`/`user_id`/`window_start_at` can be attached to each
+    window WITHOUT touching windowing.py itself (shared by every offline
+    Tier-1 training source - these columns are for live dashboard
+    attribution only, never for model training, so they stay entirely out
+    of that shared path and out of the Tier-1 feature_vector_schema).
 
     Real dashboard gap, found live 2026-10-29: ResponsePage.tsx's "Process"
     field was showing the bare host_id (risk_fusion.py's own `entity`
@@ -262,10 +263,27 @@ def _first_identity_by_window(events: Sequence[RawEvent], *, window_sec: int) ->
     `RawEvent` docstring) past this windowing step at all - confirmed by
     reading `RealWazuhEventSource`'s own field mapping, not assumed.
 
+    `window_start_at` (real gap found 2026-11-07, user-reported: the Alerts
+    dashboard's Timestamp column shows `ActionRecord.created_at` - when ARM
+    processed the trigger - not when the underlying file activity actually
+    happened; for the ML path those can differ by up to IRDP's own poll
+    interval). This is deliberately NOT "process start time": auditd's
+    SYSCALL record carries no process-start-time field at all (that would
+    need a `/proc/<pid>/stat` read at capture time, which this pipeline
+    never does and which no event_source.py field claims to provide) - a
+    field with that name would be fabricated. What genuinely exists is the
+    real auditd/Wazuh event timestamp (`RawEvent.timestamp`) of the
+    EARLIEST raw event in this window - the moment this window's activity
+    was first actually observed on the target, which is the honest, closest
+    available proxy. `RawEvent.timestamp` is already a zero-padded ISO-8601
+    UTC string (see its own docstring), so plain string min() sorts
+    correctly without re-parsing.
+
     Returns one row per (sample_id, process_id, window_index) with the
-    FIRST non-null `process_name`/`user_id` seen among that window's own
-    raw events - same "first observed value" provenance convention
-    `build_feature_windows` already uses for `label`/`label_type`."""
+    FIRST non-null `process_name`/`user_id` and the MINIMUM `timestamp`
+    seen among that window's own raw events - same "first observed value"
+    provenance convention `build_feature_windows` already uses for
+    `label`/`label_type`."""
     if not events:
         return pl.DataFrame(schema=_IDENTITY_SCHEMA)
 
@@ -287,6 +305,7 @@ def _first_identity_by_window(events: Sequence[RawEvent], *, window_sec: int) ->
                 "window_index": int(t_seconds // window_sec),
                 "process_name": e.process_name,
                 "user_id": e.user_id,
+                "window_start_at": e.timestamp,
             }
         )
 
@@ -295,6 +314,7 @@ def _first_identity_by_window(events: Sequence[RawEvent], *, window_sec: int) ->
         [
             pl.col("process_name").drop_nulls().first().alias("process_name"),
             pl.col("user_id").drop_nulls().first().alias("user_id"),
+            pl.col("window_start_at").drop_nulls().min().alias("window_start_at"),
         ]
     )
 
@@ -468,8 +488,10 @@ def score_windows(windows: pl.DataFrame, *, threshold: float = DEFAULT_THRESHOLD
     rf, xgb = _load_models()
     cols = FEATURE_COLUMNS + ["sample_id", "process_id", "window_index"]
     pdf = windows.select(cols).to_pandas()
-    has_identity_cols = {"process_name", "user_id"}.issubset(windows.columns)
-    identity_pdf = windows.select(["process_name", "user_id"]).to_pandas() if has_identity_cols else None
+    has_identity_cols = {"process_name", "user_id", "window_start_at"}.issubset(windows.columns)
+    identity_pdf = (
+        windows.select(["process_name", "user_id", "window_start_at"]).to_pandas() if has_identity_cols else None
+    )
 
     # Task UT-ML-02 / "wire score_windows() to validate its input too" - the
     # real model input-schema validation this live path was missing
@@ -577,6 +599,15 @@ def score_windows(windows: pl.DataFrame, *, threshold: float = DEFAULT_THRESHOLD
                 row_result["process_name"] = identity_row["process_name"]
             if not pd.isna(identity_row["user_id"]):
                 row_result["user_id"] = identity_row["user_id"]
+            # window_start_at (real gap found 2026-11-07, user-reported) -
+            # the real auditd/Wazuh timestamp of this window's EARLIEST
+            # observed event, honest proxy for "when this activity actually
+            # started" since auditd carries no true process-start-time
+            # field (see _first_identity_by_window's own docstring).
+            # Omitted, not present-as-None, under the same conditions as
+            # process_name/user_id above.
+            if not pd.isna(identity_row["window_start_at"]):
+                row_result["window_start_at"] = identity_row["window_start_at"]
 
         # Post-model sanity gate - see score_windows()'s own docstring and
         # _has_file_behavior_signal()'s docstring for the real incident

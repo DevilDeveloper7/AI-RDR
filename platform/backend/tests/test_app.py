@@ -1,6 +1,8 @@
 """Flask endpoint integration tests, using FakeHostController via create_app().
 No live infra: the Flask test client calls in-process."""
 
+import json
+
 import pytest
 
 from backend.app import create_app
@@ -118,9 +120,15 @@ def test_deny_endpoint_accepts_an_explicit_denial_reason(client):
 
 
 def test_undo_endpoint(client):
+    # Was a honey-file (PB-04) trigger - switched to a plain critical/PB-01
+    # trigger (task "wire-honeyfile-into-fusion", 2026-11-11): PB-04 no
+    # longer unconditionally isolates an uncorroborated honey-file access,
+    # so it's no longer a reliable vehicle for "prove undo reverses an
+    # isolate_host action" - PB-01's isolate_host is unaffected by that
+    # change and still unconditional.
     trigger_resp = client.post(
         "/api/arm/trigger",
-        json={"host": "airdr-target", "entity": "app-e4", "signals": ["honeyfile"]},
+        json={"host": "airdr-target", "entity": "app-e4", "risk_tier": "critical"},
     )
     action_id = trigger_resp.get_json()["action_id"]
     client.post(f"/api/actions/{action_id}/approve")
@@ -281,6 +289,135 @@ def test_default_detection_store_built_when_env_vars_present(monkeypatch):
     store = _default_detection_store()
     assert isinstance(store, OpenSearchDetectionStore)
     assert store.host == "airdr-siem.example"
+
+
+def test_list_pathpredict_empty_by_default(client):
+    """No pathpredict_reader= injected and no PATHPREDICT_READ_OPENSEARCH_*
+    env vars - create_app() must fall back to an always-empty
+    InMemoryPathPredictReader (never a 500/503 on this read path)."""
+    resp = client.get("/api/pathpredict")
+    assert resp.status_code == 200
+    assert resp.get_json() == {"predictions": []}
+
+
+def test_list_pathpredict_returns_injected_reader_contents(tmp_path):
+    from backend.app import create_app
+    from backend.pathpredict import InMemoryPathPredictReader
+    from backend.tests.fakes import FakeHostController
+
+    reader = InMemoryPathPredictReader()
+    reader.add(
+        {
+            "@timestamp": "2026-11-11T10:00:00+00:00",
+            "host_id": "airdr-target",
+            "process_id": 1234,
+            "lead": 1,
+            "topk": 3,
+            "targets": [{"path": "/srv/finance/a.docx", "riskPct": 80, "conf": 0.9, "eta": 5, "state": "pending"}],
+        }
+    )
+    reader.add(
+        {
+            "@timestamp": "2026-11-11T10:00:05+00:00",
+            "host_id": "airdr-target",
+            "process_id": 1234,
+            "lead": 2,
+            "topk": 3,
+            "targets": [{"path": "/srv/finance/b.docx", "riskPct": 85, "conf": 0.92, "eta": 3, "state": "pending"}],
+        }
+    )
+
+    app = create_app(
+        controller=FakeHostController(),
+        pathpredict_reader=reader,
+        audit_log_path=tmp_path / "audit.jsonl",
+        allow_list_path=tmp_path / "critical_assets.yml",
+        trigger_dedupe_db_path=tmp_path / "trigger_dedupe.sqlite3",
+    )
+    with app.test_client() as c:
+        resp = c.get("/api/pathpredict", headers=_bearer_header(app))
+        body = resp.get_json()
+
+    assert resp.status_code == 200
+    # Most recent first, same convention /api/detections already uses.
+    assert [p["lead"] for p in body["predictions"]] == [2, 1]
+
+
+def test_list_pathpredict_clamps_limit_to_sane_range(tmp_path):
+    from backend.app import create_app
+    from backend.pathpredict import PathPredictReader
+    from backend.tests.fakes import FakeHostController
+
+    class _RecordingPathPredictReader(PathPredictReader):
+        def __init__(self):
+            self.seen_limit = None
+
+        def list(self, limit=50, host_id=None):
+            self.seen_limit = limit
+            return []
+
+    reader = _RecordingPathPredictReader()
+    app = create_app(
+        controller=FakeHostController(),
+        pathpredict_reader=reader,
+        audit_log_path=tmp_path / "audit.jsonl",
+        allow_list_path=tmp_path / "critical_assets.yml",
+        trigger_dedupe_db_path=tmp_path / "trigger_dedupe.sqlite3",
+    )
+    with app.test_client() as c:
+        headers = _bearer_header(app)
+        c.get("/api/pathpredict?limit=10000000", headers=headers)
+        assert reader.seen_limit == 500  # clamped to the max
+
+        c.get("/api/pathpredict?limit=not-a-number", headers=headers)
+        assert reader.seen_limit == 50  # invalid value -> the default, not a 400
+
+        c.get("/api/pathpredict?limit=10", headers=headers)
+        assert reader.seen_limit == 10
+
+
+def test_list_pathpredict_filters_by_host_id(tmp_path):
+    from backend.app import create_app
+    from backend.pathpredict import InMemoryPathPredictReader
+    from backend.tests.fakes import FakeHostController
+
+    reader = InMemoryPathPredictReader()
+    reader.add({"@timestamp": "2026-11-11T10:00:00+00:00", "host_id": "airdr-target", "lead": 1})
+    reader.add({"@timestamp": "2026-11-11T10:00:05+00:00", "host_id": "airdr-siem", "lead": 2})
+
+    app = create_app(
+        controller=FakeHostController(),
+        pathpredict_reader=reader,
+        audit_log_path=tmp_path / "audit.jsonl",
+        allow_list_path=tmp_path / "critical_assets.yml",
+        trigger_dedupe_db_path=tmp_path / "trigger_dedupe.sqlite3",
+    )
+    with app.test_client() as c:
+        resp = c.get("/api/pathpredict", query_string={"host_id": "airdr-target"}, headers=_bearer_header(app))
+        body = resp.get_json()
+
+    assert [p["lead"] for p in body["predictions"]] == [1]
+
+
+def test_default_pathpredict_reader_none_without_env_vars(monkeypatch):
+    from backend.app import _default_pathpredict_reader
+
+    monkeypatch.delenv("PATHPREDICT_READ_OPENSEARCH_HOST", raising=False)
+    monkeypatch.delenv("PATHPREDICT_READ_OPENSEARCH_USER", raising=False)
+    monkeypatch.delenv("PATHPREDICT_READ_OPENSEARCH_PASSWORD", raising=False)
+    assert _default_pathpredict_reader() is None
+
+
+def test_default_pathpredict_reader_built_when_env_vars_present(monkeypatch):
+    from backend.app import _default_pathpredict_reader
+    from backend.pathpredict import OpenSearchPathPredictReader
+
+    monkeypatch.setenv("PATHPREDICT_READ_OPENSEARCH_HOST", "airdr-siem.example")
+    monkeypatch.setenv("PATHPREDICT_READ_OPENSEARCH_USER", "pathpredict-reader")
+    monkeypatch.setenv("PATHPREDICT_READ_OPENSEARCH_PASSWORD", "secret")
+    reader = _default_pathpredict_reader()
+    assert isinstance(reader, OpenSearchPathPredictReader)
+    assert reader.host == "airdr-siem.example"
 
 
 def test_default_action_store_none_without_env_vars(monkeypatch):
@@ -817,28 +954,34 @@ def test_list_actions_filters_by_risk_tier(client):
     assert body["actions"][0]["action_id"] == medium_id
 
 
-def test_list_actions_shows_critical_for_an_honest_honeyfile_trigger(client):
-    # Real gap found live 2026-10-29: the stored trigger never has a
-    # literal risk_tier for a honeyfile signal, so the dashboard's
-    # SeverityBadge (reads action.trigger.risk_tier directly, no
-    # frontend change made for this fix) used to show a blank "-"
-    # instead of a severity, for what Table 6.4.1a classifies Critical.
+def test_list_actions_shows_high_for_an_uncorroborated_honeyfile_trigger(client):
+    # Real gap found live 2026-10-29 (fixed 2026-11-07): the stored
+    # trigger never has a literal risk_tier for a honeyfile signal, so the
+    # dashboard's SeverityBadge (reads action.trigger.risk_tier directly,
+    # no frontend change made for either fix) used to show a blank "-"
+    # instead of a severity. Task "wire-honeyfile-into-fusion" (2026-11-11)
+    # changed WHICH severity a bare, uncorroborated honey-file trigger
+    # gets: "high", not the old flat "critical" - see
+    # arm.effective_risk_tier()'s own docstring. This app-level ARM
+    # instance has no detection_store wired in, so there is never a
+    # PID-bearing signal to correlate against here - containment_eligible
+    # is always False on this path, by design.
     honeyfile_id = client.post(
         "/api/arm/trigger", json={"host": "airdr-target", "entity": "b04-h2", "signals": ["honeyfile"]}
     ).get_json()["action_id"]
 
     listing = client.get("/api/actions").get_json()["actions"]
     record = next(a for a in listing if a["action_id"] == honeyfile_id)
-    assert record["trigger"]["risk_tier"] == "critical"
+    assert record["trigger"]["risk_tier"] == "high"
 
 
-def test_list_actions_risk_tier_filter_matches_honeyfile_triggers_as_critical(client):
+def test_list_actions_risk_tier_filter_matches_uncorroborated_honeyfile_triggers_as_high(client):
     honeyfile_id = client.post(
         "/api/arm/trigger", json={"host": "airdr-target", "entity": "b04-h3", "signals": ["honeyfile"]}
     ).get_json()["action_id"]
     _triggered_action(client, entity="b04-h4", risk_tier="medium", signals=["ml_anomaly"])
 
-    body = client.get("/api/actions?risk_tier=critical").get_json()
+    body = client.get("/api/actions?risk_tier=high").get_json()
 
     assert {a["action_id"] for a in body["actions"]} == {honeyfile_id}
 
@@ -848,7 +991,7 @@ def test_normalizing_risk_tier_for_display_does_not_mutate_the_stored_record(cli
     # get()) - list_actions() must build a copy for the response, never
     # mutate the stored trigger dict in place, or a later approve()/
     # deny()/undo() lookup by the same action_id would see the faked
-    # "critical" value baked in as if it were real stored data.
+    # "high" value baked in as if it were real stored data.
     honeyfile_id = client.post(
         "/api/arm/trigger", json={"host": "airdr-target", "entity": "b04-h5", "signals": ["honeyfile"]}
     ).get_json()["action_id"]
@@ -860,7 +1003,7 @@ def test_normalizing_risk_tier_for_display_does_not_mutate_the_stored_record(cli
     # Still correctly derived on the SECOND read too - would still pass
     # even with the bug (it's a derived value either way), so the real
     # assertion is against the underlying store directly, below.
-    assert record["trigger"]["risk_tier"] == "critical"
+    assert record["trigger"]["risk_tier"] == "high"
     stored = client.application.config["ARM"].store.get(honeyfile_id)
     assert "risk_tier" not in stored["trigger"]
 
@@ -1049,15 +1192,16 @@ def test_dashboard_summary_critical_count_excludes_a_resolved_critical(client):
     assert client.get("/api/dashboard/summary").get_json()["critical_alerts_count"] == 0
 
 
-def test_dashboard_summary_critical_count_includes_honeyfile_triggers(client):
-    # Real gap found live 2026-10-29: a honey-file trigger never carries a
-    # literal risk_tier (the Wazuh hook doesn't send one), even though
-    # Table 6.4.1a classifies it Critical - see arm.effective_risk_tier()'s
-    # own docstring. Without that fix this KPI would silently stay 0 here.
+def test_dashboard_summary_critical_count_excludes_an_uncorroborated_honeyfile_trigger(client):
+    # Task "wire-honeyfile-into-fusion" (2026-11-11): an uncorroborated
+    # honey-file trigger (no detection_store wired into this app's ARM, so
+    # never a PID-bearing signal to correlate against) is "high", not
+    # "critical" - see arm.effective_risk_tier()'s own docstring. This KPI
+    # must stay 0 for it, same as any other non-critical alert.
     client.post("/api/arm/trigger", json={"host": "airdr-target", "entity": "b04-h1", "signals": ["honeyfile"]})
 
     body = client.get("/api/dashboard/summary").get_json()
-    assert body["critical_alerts_count"] == 1
+    assert body["critical_alerts_count"] == 0
 
 
 def test_dashboard_summary_has_no_honeyfile_or_host_fields(client):
@@ -1115,6 +1259,44 @@ def test_storage_health_requires_auth():
     app.config["TESTING"] = True
     with app.test_client() as c:
         assert c.get("/api/system/storage-health").status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# /api/system/hosts - the Hosts screen's real backend support
+# (backend/host_health.py). No credential gate (unlike storage/system
+# health above), so the default LocalHostHealthReader is always live -
+# these tests only check the route's own plumbing, real TCP-probe
+# correctness is backend/tests/test_host_health.py's job.
+
+
+def test_hosts_route_returns_a_real_injected_readers_result():
+    """Full plumbing check - a real HostHealthReader passed into
+    create_app() must be the one this route actually calls, not silently
+    ignored in favor of the default LocalHostHealthReader."""
+    from backend.host_health import HostHealthReader
+
+    class FakeHostHealthReader(HostHealthReader):
+        def get_host_health(self):
+            return [{"id": "airdr-target", "status": "unreachable"}]
+
+    app = create_app(
+        controller=FakeHostController(),
+        jwt_secret_key=TEST_JWT_SECRET_KEY,
+        host_health_reader=FakeHostHealthReader(),
+    )
+    app.config["TESTING"] = True
+    with app.test_client() as c:
+        headers = _bearer_header(app)
+        body = c.get("/api/system/hosts", headers=headers).get_json()
+
+    assert body == {"hosts": [{"id": "airdr-target", "status": "unreachable"}]}
+
+
+def test_hosts_requires_auth():
+    app = create_app(controller=FakeHostController(), jwt_secret_key=TEST_JWT_SECRET_KEY)
+    app.config["TESTING"] = True
+    with app.test_client() as c:
+        assert c.get("/api/system/hosts").status_code == 401
 
 
 # ---------------------------------------------------------------------------
@@ -1622,3 +1804,93 @@ def test_delete_honeyfile_reports_a_remote_failure_without_removing_the_registry
 
     listing = client.get("/api/honeyfiles").get_json()["honeyfiles"]
     assert any(h["path"] == "/srv/finance/new_decoy.xlsx" for h in listing)
+
+
+# ---------------------------------------------------------------------------
+# System Control Panel - GET /api/admin/* (task-breakdown.md S5.7). Every
+# route is administrator-only and read-only - see app.py's own section
+# docstring for why this doesn't build live CRUD for the allow-list, safety
+# config, or user roster.
+# ---------------------------------------------------------------------------
+
+
+def test_admin_allow_list_requires_administrator_role(client):
+    resp = client.get("/api/admin/allow-list")
+    assert resp.status_code == 403
+
+
+def test_admin_allow_list_returns_the_in_memory_allow_list_not_a_fresh_file_read(client, tmp_path):
+    # ARM loads the allow-list once at construction (same "provisioned,
+    # not live-edited" model this whole feature deliberately respects).
+    # This client's app was already built (fixture-time) against an
+    # empty allow_list_path - writing real content to that same path
+    # AFTER construction and confirming the route still reports the
+    # original empty default proves this route reads ARM's own
+    # in-memory copy, not a fresh file read that would see this write.
+    (tmp_path / "critical_assets.yml").write_text('hosts:\n  - "airdr-siem"\n  - "*-prod"\n')
+
+    resp = client.get("/api/admin/allow-list", headers=_admin_header(client.application))
+    assert resp.status_code == 200
+    assert resp.get_json() == {"hosts": []}
+
+
+def test_admin_allow_list_reflects_a_real_configured_allow_list(tmp_path):
+    (tmp_path / "critical_assets.yml").write_text('hosts:\n  - "airdr-siem"\n  - "*-prod"\n')
+    app = create_app(
+        controller=FakeHostController(),
+        jwt_secret_key=TEST_JWT_SECRET_KEY,
+        audit_log_path=tmp_path / "audit.jsonl",
+        allow_list_path=tmp_path / "critical_assets.yml",
+        trigger_dedupe_db_path=tmp_path / "trigger_dedupe.sqlite3",
+    )
+    with app.test_client() as c:
+        resp = c.get("/api/admin/allow-list", headers=_admin_header(app))
+        assert resp.status_code == 200
+        assert resp.get_json() == {"hosts": ["airdr-siem", "*-prod"]}
+
+
+def test_admin_config_requires_administrator_role(client):
+    resp = client.get("/api/admin/config")
+    assert resp.status_code == 403
+
+
+def test_admin_config_returns_real_safety_constants(client):
+    from backend.risk_fusion import DEFAULT_HONEYFILE_CORRELATION_WINDOW_SECONDS, DEFAULT_THRESHOLD
+
+    resp = client.get("/api/admin/config", headers=_admin_header(client.application))
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["ml_anomaly_threshold"] == DEFAULT_THRESHOLD
+    # This client's app was built with no allow_single_signal_containment
+    # override - ARM's own real default (False) must come through
+    # unchanged, matching the team's 2026-11-11 decision to leave it off.
+    assert body["allow_single_signal_containment"] is False
+    assert body["honeyfile_correlation_window_seconds"] == DEFAULT_HONEYFILE_CORRELATION_WINDOW_SECONDS
+
+
+def test_admin_users_requires_administrator_role(client):
+    resp = client.get("/api/admin/users")
+    assert resp.status_code == 403
+
+
+def test_admin_users_returns_usernames_and_roles_never_password_hash(tmp_path):
+    from backend.auth import InMemoryUserStore, User, hash_password
+
+    user_store = InMemoryUserStore()
+    user_store.add(User(username="alice", password_hash=hash_password("pw1"), role="analyst"))
+    user_store.add(User(username="bob", password_hash=hash_password("pw2"), role="administrator"))
+    app = create_app(
+        controller=FakeHostController(),
+        user_store=user_store,
+        jwt_secret_key=TEST_JWT_SECRET_KEY,
+        audit_log_path=tmp_path / "audit.jsonl",
+        allow_list_path=tmp_path / "critical_assets.yml",
+        trigger_dedupe_db_path=tmp_path / "trigger_dedupe.sqlite3",
+    )
+    with app.test_client() as c:
+        resp = c.get("/api/admin/users", headers=_admin_header(app))
+        assert resp.status_code == 200
+        body = resp.get_json()
+        users = {u["username"]: u["role"] for u in body["users"]}
+        assert users == {"alice": "analyst", "bob": "administrator"}
+        assert "password_hash" not in json.dumps(body)

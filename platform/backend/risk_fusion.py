@@ -31,11 +31,13 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import statistics
 import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -1691,6 +1693,342 @@ class SklearnZeroDaySource(ZeroDaySource):
 
 
 # ---------------------------------------------------------------------------
+# Final Detection Architecture doc's PID-correlation model (added
+# 2026-11-07, user-directed - "AI-RDR_Final_Detection_Architecture.docx",
+# v1.0, 5 Nov 2026, consolidating the Decision Model Recommendation /
+# Decision Policy / M5 Fusion Spec documents).
+#
+# Real, confirmed architecture mismatch this section addresses (verified
+# directly against this module and backend/arm.py, not re-derived from the
+# doc alone): today, honey-file triggers bypass `fuse()` entirely -
+# `backend/arm.py`'s `select_playbook()` special-cases them straight to
+# PB-04 (critical tier, unconditional `isolate_host`) before `risk_tier` is
+# ever consulted, with no process identified at all. The doc's hard rule
+# is the opposite: honey-file carries no PID, so it can only ever
+# corroborate a PID-bearing signal by the coarse proxy of same host/time
+# window (a "possible link"), never confirmed same-process attribution -
+# and containment must never be justified by honey-file alone.
+#
+# Scope of this pass, deliberately conservative (this is a live,
+# production-connected system - ARM's isolate_host/terminate_process
+# actions reach real VMs): this section implements the correlation engine
+# and the doc's 3-tier (Normal/Suspicious/High Risk) + containment-
+# eligibility verdict as NEW, ADDITIVE output - `fuse()`'s existing
+# `risk_tier`/`arm_signals` fields and every existing caller/test keep
+# working byte-for-byte unchanged (same backward-compatibility contract
+# `network_signal_result`/`zero_day_result` already established). Routing
+# `select_playbook()`/`arm.py`'s honey-file bypass through this verdict
+# instead is a deliberate, NOT-done-here follow-up: the doc itself (§10.2)
+# flags the contested tier and whether single-signal containment is ever
+# permitted as open questions needing team + supervisor sign-off before
+# this is final - wiring it into live routing before that sign-off would
+# ship an unapproved safety-logic change. Until that follow-up lands,
+# `detection_model` below is informational/dashboard-facing only.
+#
+# Real, disclosed structural limit found while building this: "confirmed
+# same-process" (the doc's only true-attribution outcome) requires the
+# SAME PID to appear in >=2 INDEPENDENT PID-bearing signals. Today this
+# codebase has exactly ONE live PID-bearing source - `ml_detection`
+# (`process_id` from `backend/ml_scoring.py`'s windowing, ultimately
+# auditd's own `pid=`). Threat-intel matches an IP/hash, never a PID; M1
+# monitoring isn't modeled as an independent PID source separate from the
+# ML path here. So `correlate_honeyfile()` below can only ever return
+# "possible_link" or "no_link" against REAL data today, never
+# "confirmed_same_process" - that outcome is implemented correctly (for a
+# future second independent PID-bearing source) but is, honestly,
+# currently dead code against live traffic. Disclosed, not hidden.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class HoneyFileEvidence:
+    """One honey-file detection's own evidence, shaped for the correlation
+    step below - deliberately carries NO process_id field at all (not an
+    optional one left None): M3's real output (backend/playbooks.py's
+    `_pb04_steps`, backend/irdp/event_source.py's `RawEvent`) has never
+    captured a PID for a honey-file access, and giving this dataclass an
+    optional pid field would invite a future caller to populate it from
+    some unrelated source and have it silently treated as process
+    attribution - exactly the mistake the source doc's §3.6 warns against.
+
+    triggered - True iff a honey-file alert actually fired for this entity.
+                False is the normal "no honey-file activity" case.
+    host_id   - the host the touched decoy lives on (Wazuh agent name/id).
+    timestamp - the real honey-file alert's own timestamp (ISO-8601 UTC -
+                see backend/arm.py's own note that Wazuh's active-response
+                payload sets `trigger_timestamp` from the real alert, not
+                "now").
+    file_path - the touched decoy's path, when known.
+    """
+
+    triggered: bool
+    host_id: Optional[str] = None
+    timestamp: Optional[str] = None
+    file_path: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class HoneyFileCorrelation:
+    """Outcome of `correlate_honeyfile()` below.
+
+    outcome - one of:
+        "confirmed_same_process" - the same PID appears in >=2 independent
+            PID-bearing signals. Structurally unreachable via honey-file
+            alone (it never carries a PID) - kept as a named outcome this
+            function's own contract documents, so a future second
+            PID-bearing source can produce it without a signature change,
+            but `correlate_honeyfile()` never returns it today (see the
+            module-level note above).
+        "possible_link" - honey-file evidence and a PID-bearing signal
+            share a host, within the correlation window - corroborating
+            context only, explicitly NOT process attribution.
+        "no_link" - no honey-file evidence, no PID-bearing signal to
+            correlate against, a different host, or outside the
+            correlation window.
+    note - human-readable explanation, for the dashboard/case-explanation
+           fields the doc's §8 describes ("same host and window only -
+           process NOT confirmed").
+    """
+
+    outcome: str
+    note: str
+
+
+#: Correlation window for the honey-file "possible link" proxy (host +
+#: time, optionally directory per the doc's §3.2 - directory is not
+#: implemented here: this codebase's honey-file registry
+#: (`/tmp/honeyfile_registry.json`, confirmed in backend/aicm.py's own
+#: CAMPAIGN_LINK_FIELDS docstring) has no directory-grouping concept
+#: separate from the file's own full path, so adding one would be a new,
+#: separate design decision, not a free extension of this rule).
+#: DISCLOSED JUDGMENT CALL, same category as DEFAULT_THRESHOLD/
+#: _EXFIL_RECENT_WINDOW_SECONDS above - the doc's own §10.2 explicitly
+#: lists "the time-window length" as needing team calibration, not fixed
+#: here. 120s picked as a starting point: generous enough to catch a
+#: honey-file touch and the ML window that observed the same burst of
+#: activity (ML windows are WINDOW_SEC=30s per backend/ml_scoring.py),
+#: tight enough that two genuinely unrelated events an hour apart aren't
+#: linked.
+DEFAULT_HONEYFILE_CORRELATION_WINDOW_SECONDS = 120.0
+
+
+def _parse_iso_ts(ts: str) -> datetime:
+    """Same fix as backend/ml_scoring.py's own `_parse_ts` (real bug found
+    live, 2026-10-29): `datetime.fromisoformat()` only accepts a
+    colon-separated UTC offset ("+00:00") from Python 3.11 onward, but a
+    zero-padded ISO-8601 string with a bare "Z" needs that colon inserted
+    first. Duplicated here deliberately rather than importing
+    ml_scoring.py's private `_parse_ts` across module boundaries - small,
+    self-contained, and this module already parses no timestamps anywhere
+    else, so one local helper is clearer than a cross-module private
+    import."""
+    ts = ts.replace("Z", "+00:00")
+    ts = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", ts)
+    return datetime.fromisoformat(ts)
+
+
+def correlate_honeyfile(
+    honeyfile_evidence: Optional[HoneyFileEvidence],
+    ml_detection: Optional[Dict[str, Any]],
+    *,
+    window_seconds: float = DEFAULT_HONEYFILE_CORRELATION_WINDOW_SECONDS,
+) -> HoneyFileCorrelation:
+    """The doc's §3.2/§3.6 correlation rule, applied to the one real
+    PID-bearing signal this codebase has today (`ml_detection`). Never
+    raises - a missing/unparseable timestamp degrades to "can't disprove a
+    link" (see below), never a crash, matching every other real function
+    in this module's never-raise discipline.
+    """
+    if honeyfile_evidence is None or not honeyfile_evidence.triggered:
+        return HoneyFileCorrelation("no_link", "no honey-file evidence for this entity")
+
+    ml_host = ml_detection.get("host_id") if ml_detection else None
+    ml_pid = ml_detection.get("process_id") if ml_detection else None
+    if ml_host is None or ml_pid is None:
+        return HoneyFileCorrelation(
+            "no_link",
+            "honey-file triggered but no PID-bearing signal is available to correlate against",
+        )
+
+    if honeyfile_evidence.host_id is not None and honeyfile_evidence.host_id != ml_host:
+        return HoneyFileCorrelation(
+            "no_link",
+            f"honey-file host {honeyfile_evidence.host_id!r} differs from the PID-bearing signal's host {ml_host!r}",
+        )
+
+    hf_ts = honeyfile_evidence.timestamp
+    ml_ts = ml_detection.get("window_start_at") if ml_detection else None
+    if hf_ts and ml_ts:
+        try:
+            delta = abs((_parse_iso_ts(hf_ts) - _parse_iso_ts(ml_ts)).total_seconds())
+        except (ValueError, TypeError):
+            delta = None  # unparseable - can't disprove a link, fall through
+        if delta is not None and delta > window_seconds:
+            return HoneyFileCorrelation(
+                "no_link",
+                f"honey-file and the PID-bearing signal are {delta:.0f}s apart, outside the "
+                f"{window_seconds:.0f}s correlation window",
+            )
+
+    # Same host, within window (or timestamps unavailable to disprove it) -
+    # a possible link. NEVER "confirmed_same_process": honey-file carries
+    # no PID of its own, so the strongest this function can ever say is the
+    # doc's own coarse host/time proxy - never true process attribution.
+    return HoneyFileCorrelation(
+        "possible_link",
+        f"honey-file access on {ml_host} within {window_seconds:.0f}s of PID {ml_pid}'s activity window - "
+        "corroborating context only, process NOT confirmed (honey-file carries no PID)",
+    )
+
+
+@dataclass(frozen=True)
+class DetectionModelVerdict:
+    """The doc's Final Detection Model verdict (§4/§5) - additive output,
+    separate from `fuse()`'s own pre-existing `risk_tier` 4-tier field
+    (see the module-level note above for why both coexist rather than one
+    replacing the other in this pass).
+
+    tier                 - "normal" | "suspicious" | "high_risk" (the
+                            doc's exact 3 levels, §4.3).
+    containment_eligible  - per §5.4: True only when BOTH (a) a process is
+                            reliably identified by a PID-bearing signal
+                            AND (b) policy permits for this case. (b) is
+                            the `allow_single_signal_containment` flag
+                            below for any case that is not a confirmed
+                            same-process corroboration - default False,
+                            matching this project's own already-stated
+                            conservative posture (task-breakdown.md §4.5:
+                            "gate any disruptive action behind approval...
+                            during development/testing").
+    correlation           - the `HoneyFileCorrelation` this verdict was
+                             computed from (always present, even when
+                             honey-file never fired - "no_link" with an
+                             explanatory note, never silently omitted).
+    note                  - one-line plain-language explanation, for the
+                             doc's §8 "decision explanation" dashboard
+                             field.
+    """
+
+    tier: str
+    containment_eligible: bool
+    correlation: HoneyFileCorrelation
+    note: str
+
+
+def final_detection_model(
+    ml_detection: Optional[Dict[str, Any]],
+    threat_intel_result: Optional[ThreatIntelResult],
+    honeyfile_evidence: Optional[HoneyFileEvidence] = None,
+    *,
+    threshold: float = DEFAULT_THRESHOLD,
+    allow_single_signal_containment: bool = False,
+    correlation_window_seconds: float = DEFAULT_HONEYFILE_CORRELATION_WINDOW_SECONDS,
+) -> DetectionModelVerdict:
+    """Implements the doc's §5.2 decision table + §5.3's own "recommended
+    (safer) resolution" for the one contested row, exactly as directed:
+    "honey-file + high ML, same host and time only" stays high-priority
+    Suspicious, not automatic High Risk - because the honey-file link is
+    only ever a possible_link (never confirmed), and this codebase has no
+    second independent PID-bearing source to ever produce
+    confirmed_same_process today (see the module-level note above).
+
+    `allow_single_signal_containment` is the doc's own open §10.2 policy
+    question ("whether single-signal containment is ever permitted"),
+    made an explicit, named, defaulted-OFF parameter here rather than a
+    hardcoded assumption either way - the team/supervisor sign-off this
+    doc calls for is exactly what should flip it, not a code change deep
+    inside this function.
+
+    Decision table (doc §5.2/§7, mapped onto this codebase's real
+    signals):
+
+        no honey-file, no ML signal, no threat-intel match
+            -> normal, not containment-eligible
+
+        honey-file only (no PID-bearing signal at all)
+            -> suspicious, not containment-eligible
+               (no process identified - §5.4's condition (a) fails)
+
+        ML only (ml_score >= threshold, carries a PID; no honey-file,
+        no threat-intel match)
+            -> suspicious; containment-eligible = allow_single_signal_
+               containment (a process IS identified, but by one single,
+               evadable signal - §5.6/§5.7's own reasoning)
+
+        honey-file + ML, possible_link (same host/window, not confirmed)
+            -> suspicious (the doc's §5.3 recommended safer reading, not
+               automatic high_risk); containment-eligible =
+               allow_single_signal_containment (ML's own PID still
+               applies condition (a); the honey-file corroboration does
+               NOT independently justify escalating past that gate)
+
+        threat-intel match, no PID-bearing signal identified
+            -> suspicious ("a lone, context-free IOC is Suspicious +
+               Review" - §5.2), not containment-eligible
+
+        confirmed_same_process (>= 2 independent PID-bearing signals share
+        the same PID - NOT reachable via honey-file alone; see the
+        module-level note on why this never fires against today's real
+        signals)
+            -> high_risk, containment-eligible (through the existing
+               human-approval gate for disruptive playbooks - this
+               function never bypasses that, it only decides tier/
+               eligibility)
+    """
+    correlation = correlate_honeyfile(honeyfile_evidence, ml_detection, window_seconds=correlation_window_seconds)
+
+    ml_score = ml_detection.get("anomaly_score") if ml_detection else None
+    ml_above_threshold = ml_score is not None and ml_score >= threshold
+    ml_has_pid = bool(ml_detection and ml_detection.get("process_id") is not None)
+    ti_matched = bool(threat_intel_result and threat_intel_result.matched)
+    honeyfile_triggered = bool(honeyfile_evidence and honeyfile_evidence.triggered)
+
+    if correlation.outcome == "confirmed_same_process":
+        return DetectionModelVerdict(
+            tier="high_risk",
+            containment_eligible=True,
+            correlation=correlation,
+            note="confirmed same-process corroboration across independent PID-bearing signals",
+        )
+
+    if not honeyfile_triggered and not ml_above_threshold and not ti_matched:
+        return DetectionModelVerdict(
+            tier="normal",
+            containment_eligible=False,
+            correlation=correlation,
+            note="no credible evidence",
+        )
+
+    # Everything else lands in Suspicious per the doc's own table - no
+    # combination of signals this codebase can actually produce today
+    # reaches High Risk (see the module-level note). Containment
+    # eligibility still requires a reliably-identified process (condition
+    # (a)) AND the single-signal policy flag (condition (b)) - honey-file
+    # corroboration, confirmed or merely possible, never substitutes for
+    # either on its own.
+    containment_eligible = (ml_above_threshold and ml_has_pid and allow_single_signal_containment)
+
+    if honeyfile_triggered and correlation.outcome == "possible_link":
+        note = (
+            "honey-file + ML signal, same host/window only (possible link, not confirmed): "
+            + correlation.note
+        )
+    elif honeyfile_triggered:
+        note = "honey-file access with no corroborating PID-bearing signal - no process identified: " + correlation.note
+    elif ml_above_threshold:
+        note = f"single ML signal (anomaly_score={ml_score:.2f}) - evadable, not independently corroborated"
+    else:
+        note = "threat-intel match with no PID-bearing signal identified - context-free IOC"
+
+    return DetectionModelVerdict(
+        tier="suspicious",
+        containment_eligible=containment_eligible,
+        correlation=correlation,
+        note=note,
+    )
+
+
+# ---------------------------------------------------------------------------
 # The fusion rule itself
 # ---------------------------------------------------------------------------
 
@@ -1701,6 +2039,7 @@ def fuse(
     honey_file_triggered: bool = False,
     network_signal_result: Optional[NetworkSignalResult] = None,
     zero_day_result: Optional[ZeroDayResult] = None,
+    honeyfile_evidence: Optional[HoneyFileEvidence] = None,
 ) -> Dict[str, Any]:
     """The core corroboration-table fusion rule (planning/risk-fusion-spec.md
     - designed here, not extracted from the SDD, which gives no formula for
@@ -1792,6 +2131,20 @@ def fuse(
     every output field are byte-for-byte identical to this function's
     pre-task-3.3b behavior - same strict backward-compatible extension
     guarantee as network_signal_result's own.
+
+    `honeyfile_evidence` (Final Detection Architecture doc, added
+    2026-11-07, optional, default None) adds a FIFTH output key,
+    `detection_model` - the doc's own 3-tier (Normal/Suspicious/High Risk)
+    + containment-eligibility verdict, computed by `final_detection_model()`
+    above. Deliberately does NOT touch `risk_tier`/`arm_signals`/anything
+    else this function already returns - see `final_detection_model()`'s
+    own docstring and the module-level note above it for the full
+    reasoning (this is new, additive, dashboard-facing output; routing
+    `select_playbook()` through it instead of today's honey-file bypass is
+    an explicit, not-done-here follow-up). When `honeyfile_evidence` is
+    None (the default), `detection_model` is omitted entirely - same
+    byte-for-byte backward-compatibility guarantee as every other optional
+    signal above.
 
     Returns one dict carrying BOTH output shapes the spec describes, under
     unambiguous, distinctly-named keys so a caller can't confuse them:
@@ -1972,7 +2325,7 @@ def fuse(
         fusion_phrases.append(zero_day_phrase)
     fusion_line = f"{'; '.join(fusion_phrases)} -> risk_tier: {risk_tier}."
 
-    return {
+    result: Dict[str, Any] = {
         # ARM trigger-payload fields
         "risk_tier": risk_tier,
         "host": host_id,
@@ -1984,6 +2337,22 @@ def fuse(
         "dashboard_signals": dashboard_signals,
         "fusion_line": fusion_line,
     }
+
+    # Final Detection Architecture doc (2026-11-07) - additive only, see
+    # fuse()'s own docstring above for the full backward-compatibility
+    # contract. Omitted entirely (not present-as-None) when
+    # honeyfile_evidence is the default None, matching every other
+    # optional-signal convention in this function.
+    if honeyfile_evidence is not None:
+        verdict = final_detection_model(ml_detection, threat_intel_result, honeyfile_evidence)
+        result["detection_model"] = {
+            "tier": verdict.tier,
+            "containment_eligible": verdict.containment_eligible,
+            "correlation_outcome": verdict.correlation.outcome,
+            "note": verdict.note,
+        }
+
+    return result
 
 
 # ---------------------------------------------------------------------------

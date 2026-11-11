@@ -96,6 +96,12 @@ gated and why):
                                         see backend/system_health.py's
                                         module docstring.
                                         [auth required, any role]
+  GET  /api/system/hosts             - real TCP-reachability per known
+                                        airdr-*/Proxmox host - see
+                                        backend/host_health.py's module
+                                        docstring for what's checked and
+                                        its one disclosed blind spot.
+                                        [auth required, any role]
   GET  /api/threat-intel[?limit=&offset=] - task B1.2: real cached
                                         VirusTotal/local-fallback lookups
                                         (backend/risk_fusion.py's
@@ -163,15 +169,26 @@ from .host_controller import HostController, SSHHostController
 from .irdp.writer import EventWriter, OpenSearchEventWriter
 from .live_ingest import LiveWindowBuffer, ingest_raw_alert
 from .m2_client import M2Client, RealM2Client
-from .pathpredict import IncidentTrackerStore, OpenSearchIncidentTrackerStore, OpenSearchPathPredictWriter, PathPredictWriter
+from .pathpredict import (
+    IncidentTrackerStore,
+    InMemoryPathPredictReader,
+    OpenSearchIncidentTrackerStore,
+    OpenSearchPathPredictReader,
+    OpenSearchPathPredictWriter,
+    PathPredictReader,
+    PathPredictWriter,
+)
 from . import shap_explain
 from .risk_fusion import (
+    DEFAULT_THRESHOLD,
     InProcessTriggerSender,
     NullThreatIntelListingReader,
     OpenSearchThreatIntelListingReader,
     ThreatIntelListingReader,
 )
 from .storage_health import NullStorageHealthReader, OpenSearchStorageHealthReader, StorageHealthReader
+from .host_health import HostHealthReader, LocalHostHealthReader
+from .host_isolation import HostIsolationChecker, RealHostIsolationChecker
 from .system_health import LocalSystemHealthReader, NullSystemHealthReader, SystemHealthReader
 
 
@@ -335,6 +352,40 @@ def _default_m2_client() -> Optional[M2Client]:
     return RealM2Client(base_url=base_url)
 
 
+def _default_host_isolation_checker() -> Optional[HostIsolationChecker]:
+    # Hosts panel's isolated-vs-down distinction (2026-11-11 - see
+    # host_isolation.py's module docstring for the real gap this closes).
+    # Needs its own, separately-provisioned Proxmox API token - unlike
+    # ProxmoxHostController (host_controller.py), which is demo/test scope
+    # and never constructed live, this one IS wired in live when
+    # configured. None (isolation check simply skipped, falling back to
+    # host_health.py's pre-existing plain "unreachable" status) unless
+    # every required env var is set - same all-or-nothing gate every other
+    # _default_*() helper above uses.
+    api_host = os.environ.get("PROXMOX_API_HOST")
+    user = os.environ.get("PROXMOX_API_USER")
+    token_name = os.environ.get("PROXMOX_API_TOKEN_NAME")
+    token_value = os.environ.get("PROXMOX_API_TOKEN_VALUE")
+    if not (api_host and user and token_name and token_value):
+        return None
+    vmid_map_raw = os.environ.get("PROXMOX_VMID_MAP", "")
+    vmid_map: Dict[str, int] = {}
+    for pair in vmid_map_raw.split(","):
+        pair = pair.strip()
+        if not pair:
+            continue
+        host_id, _, vmid_str = pair.partition("=")
+        if host_id and vmid_str.strip().isdigit():
+            vmid_map[host_id.strip()] = int(vmid_str.strip())
+    return RealHostIsolationChecker(
+        api_host=api_host,
+        user=user,
+        token_name=token_name,
+        token_value=token_value,
+        vmid_map=vmid_map,
+    )
+
+
 def _default_user_store() -> UserStore:
     # Task B0.5 (dashboard auth) - always a real, non-None store, unlike
     # the optional OpenSearch-backed ones above: auth should always exist
@@ -444,6 +495,29 @@ def _default_detection_store() -> Optional[DetectionStore]:
     )
 
 
+def _default_pathpredict_reader() -> Optional[PathPredictReader]:
+    # Live Event Stream's "PRED" lane (§5.6) - a NEW, separately
+    # provisioned, READ-ONLY credential (PATHPREDICT_READ_OPENSEARCH_*),
+    # never PATHPREDICT_OPENSEARCH_* (the write-capable credential
+    # _default_pathpredict_writer()/_default_incident_tracker_store()
+    # already use) - same least-privilege reasoning
+    # _default_detection_store() just above already follows for its own
+    # read path. None when the 3 required env vars aren't set - see
+    # create_app()'s own InMemoryPathPredictReader() fallback for what
+    # that means in practice (an always-empty feed, not a crash).
+    host = os.environ.get("PATHPREDICT_READ_OPENSEARCH_HOST")
+    username = os.environ.get("PATHPREDICT_READ_OPENSEARCH_USER")
+    password = os.environ.get("PATHPREDICT_READ_OPENSEARCH_PASSWORD")
+    if not (host and username and password):
+        return None
+    return OpenSearchPathPredictReader(
+        host=host,
+        username=username,
+        password=password,
+        port=int(os.environ.get("PATHPREDICT_READ_OPENSEARCH_PORT", "9200")),
+    )
+
+
 def _default_storage_health_reader() -> Optional[StorageHealthReader]:
     # SDD §9.3 storage-monitoring panel - real gap found during the
     # capacity/load test (2026-10-22, planning/capacity-load-test-
@@ -526,11 +600,13 @@ def create_app(
     incident_tracker_store: Optional[IncidentTrackerStore] = None,
     m2_client: Optional[M2Client] = None,
     detection_store: Optional[DetectionStore] = None,
+    pathpredict_reader: Optional[PathPredictReader] = None,
     user_store: Optional[UserStore] = None,
     jwt_secret_key: Optional[str] = None,
     event_bus: Optional[EventBus] = None,
     storage_health_reader: Optional[StorageHealthReader] = None,
     system_health_reader: Optional[SystemHealthReader] = None,
+    host_health_reader: Optional[HostHealthReader] = None,
     threat_intel_listing_reader: Optional[ThreatIntelListingReader] = None,
     honeyfile_registry_path: Optional[Path] = None,
     **arm_kwargs: Any,
@@ -659,6 +735,12 @@ def create_app(
     # nothing useful to do without real infra).
     live_detection_store = detection_store or _default_detection_store() or InMemoryDetectionStore()
 
+    # PathPredict read feed (Live Event Stream's "PRED" lane, §5.6) -
+    # always a real, non-None reader (falls back to an always-empty
+    # InMemoryPathPredictReader, matching live_detection_store's own
+    # "harmless empty-feed degraded mode" convention just above).
+    live_pathpredict_reader = pathpredict_reader or _default_pathpredict_reader() or InMemoryPathPredictReader()
+
     # Storage-health panel (SDD §9.3) - always a real, non-None reader
     # (falls back to NullStorageHealthReader, a clean status="unknown"
     # degraded mode - never a 503, same "harmless empty/unknown read
@@ -669,6 +751,20 @@ def create_app(
     # (falls back to NullSystemHealthReader, every component "unknown" -
     # same harmless degraded-mode convention as every other reader above).
     live_system_health_reader = system_health_reader or _default_system_health_reader() or NullSystemHealthReader()
+
+    # Hosts panel (new - real liveness gap found 2026-11-07: nothing
+    # anywhere checked whether a peer airdr-* host or Proxmox node was
+    # actually reachable). Unlike every other *_reader above, this one
+    # needs no credential at all (see host_health.py's module docstring),
+    # so there's no _default_host_health_reader() gate - LocalHostHealthReader
+    # is always constructible. The isolation-vs-down distinction
+    # (host_isolation.py, 2026-11-11) DOES need its own credential -
+    # _default_host_isolation_checker() returns None (degrading to
+    # host_health.py's pre-existing plain "unreachable" status) unless
+    # that's separately configured.
+    live_host_health_reader = host_health_reader or LocalHostHealthReader(
+        isolation_checker=_default_host_isolation_checker()
+    )
 
     # Threat Intelligence panel (task B1.2) - always a real, non-None
     # reader (falls back to NullThreatIntelListingReader, an honest empty
@@ -890,6 +986,22 @@ def create_app(
         detections = live_detection_store.list(limit=limit, before=before, host_id=host_id)
         return jsonify({"detections": detections})
 
+    @app.get("/api/pathpredict")
+    @require_auth()
+    def list_pathpredict() -> Any:
+        # Live Event Stream's "PRED" lane (§5.6) - PathPredict's first
+        # read-exposed route. No `before` cursor (unlike /api/detections
+        # just above): PathPredictReader.list()'s own docstring explains
+        # why - one current-state document per incident, not a log.
+        try:
+            limit = int(request.args.get("limit", 50))
+        except (TypeError, ValueError):
+            limit = 50
+        limit = max(1, min(limit, 500))
+        host_id = request.args.get("host_id") or None
+        predictions = live_pathpredict_reader.list(limit=limit, host_id=host_id)
+        return jsonify({"predictions": predictions})
+
     @app.get("/api/dashboard/summary")
     @require_auth()
     def dashboard_summary() -> Any:
@@ -963,6 +1075,17 @@ def create_app(
         # see system_health.py's own module docstring for what each
         # component actually checks and why no new credential was needed.
         return jsonify(live_system_health_reader.get_system_health())
+
+    @app.get("/api/system/hosts")
+    @require_auth()
+    def system_hosts() -> Any:
+        # New Hosts screen's real backend support - a TCP-connect
+        # reachability probe per known airdr-*/Proxmox host, never a
+        # fabricated "all up" status. See host_health.py's module
+        # docstring for exactly what's checked, on which port/channel,
+        # and the one disclosed failure mode this can't cover
+        # (airdr-detect/pve-node-1 itself going down).
+        return jsonify({"hosts": live_host_health_reader.get_host_health()})
 
     @app.get("/api/threat-intel")
     @require_auth()
@@ -1120,6 +1243,53 @@ def create_app(
 
         remove_custom_honeyfile(path, registry_path=honeyfile_registry_path)
         return jsonify({"path": path, "deleted": True})
+
+    # ---------------------------------------------------------------------
+    # System Control Panel (task-breakdown.md S5.7). Read-only by design -
+    # see this task's own scoping note: live-editing the allow-list,
+    # safety thresholds, or user roster from the dashboard would reverse
+    # an already-deliberate decision elsewhere in this codebase
+    # (backend/auth.py's UserStore docstring: dynamic user management is
+    # explicitly out of scope; critical_assets.yml/the safety constants
+    # below are the same "provisioned once, changed via a real deploy"
+    # model). Every route here is administrator-only, same role-gating
+    # convention the honeyfile management routes above already use.
+    # ---------------------------------------------------------------------
+
+    @app.get("/api/admin/allow-list")
+    @require_auth(roles={"administrator"})
+    def admin_allow_list() -> Any:
+        # arm.allow_list is the SAME dict ARM.handle_trigger() actually
+        # checks against (ARM.__init__'s own load_allow_list() call) -
+        # this reads the live, in-memory copy, never re-parses
+        # critical_assets.yml a second time and risks drifting from it.
+        return jsonify({"hosts": arm.allow_list.get("hosts", [])})
+
+    @app.get("/api/admin/config")
+    @require_auth(roles={"administrator"})
+    def admin_config() -> Any:
+        # The real, currently-live values of this project's safety-
+        # relevant constants - every one of these is a constructor-time
+        # argument today (never live-editable - see this section's own
+        # note above), so this is read-only by construction, not just by
+        # convention.
+        return jsonify(
+            {
+                "ml_anomaly_threshold": DEFAULT_THRESHOLD,
+                "allow_single_signal_containment": arm.allow_single_signal_containment,
+                "honeyfile_correlation_window_seconds": arm.honeyfile_correlation_window_seconds,
+            }
+        )
+
+    @app.get("/api/admin/users")
+    @require_auth(roles={"administrator"})
+    def admin_users() -> Any:
+        # username + role ONLY - never password_hash, not even here.
+        # live_user_store.list_all() is read-only (backend/auth.py's
+        # UserStore docstring) - this route adds no mutation capability.
+        return jsonify(
+            {"users": [{"username": u.username, "role": u.role} for u in live_user_store.list_all()]}
+        )
 
     @app.get("/api/alerts/<action_id>/explanation")
     @require_auth()

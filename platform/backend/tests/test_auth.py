@@ -61,6 +61,19 @@ def test_in_memory_user_store_returns_added_user():
     assert store.get("bob") is None
 
 
+def test_in_memory_user_store_list_all_starts_empty():
+    assert InMemoryUserStore().list_all() == []
+
+
+def test_in_memory_user_store_list_all_returns_every_added_user():
+    store = InMemoryUserStore()
+    alice = User(username="alice", password_hash=hash_password("pw1"), role="analyst")
+    bob = User(username="bob", password_hash=hash_password("pw2"), role="administrator")
+    store.add(alice)
+    store.add(bob)
+    assert sorted(store.list_all(), key=lambda u: u.username) == [alice, bob]
+
+
 # ---------------------------------------------------------------------------
 # YamlUserStore
 # ---------------------------------------------------------------------------
@@ -69,6 +82,7 @@ def test_in_memory_user_store_returns_added_user():
 def test_yaml_user_store_missing_file_returns_empty(tmp_path):
     store = YamlUserStore(tmp_path / "does_not_exist.yml")
     assert store.get("anyone") is None
+    assert store.list_all() == []
 
 
 def test_yaml_user_store_loads_real_users(tmp_path):
@@ -94,6 +108,7 @@ users:
     assert bob.role == "administrator"
 
     assert store.get("carol") is None
+    assert {u.username for u in store.list_all()} == {"alice", "bob"}
 
 
 def test_yaml_user_store_skips_entries_with_an_invalid_role(tmp_path):
