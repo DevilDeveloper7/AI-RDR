@@ -134,6 +134,19 @@ export function ResponsePage() {
               <dd>
                 <SeverityBadge riskTier={action.trigger.risk_tier} />
               </dd>
+              {/* Real gap found live, 2026-11-15: this screen showed a
+                  severity with no way to find the specific detection/
+                  score behind it on the Live Event Stream screen -
+                  action.trigger.detection_id (same id as
+                  mlDetection.detection_id) is the join key for both
+                  directions. Absent for non-ML-sourced triggers
+                  (honey-file-only), same condition as mlDetection itself. */}
+              {mlDetection?.detection_id && (
+                <>
+                  <dt>Detection</dt>
+                  <dd className="mono">{mlDetection.detection_id}</dd>
+                </>
+              )}
               <dt>Host</dt>
               <dd>{action.host}</dd>
               <dt>Process</dt>

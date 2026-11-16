@@ -8,7 +8,7 @@ see backend/tests/fakes.FakeEventWriter).
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 
 class EventWriter(ABC):
@@ -112,7 +112,7 @@ class OpenSearchEventWriter(EventWriter):
         self.normalized_index_prefix = normalized_index_prefix
         self.ml_detections_index_prefix = ml_detections_index_prefix
         self.timeout = timeout
-        self._buffer: list[tuple[str, Dict[str, Any]]] = []
+        self._buffer: list[tuple[str, Dict[str, Any], Optional[str]]] = []
         # Real perf fix (backend-wide latency audit, 2026-10-15): matters
         # most for this class's event-driven-push use (backend/app.py's
         # `_default_event_writer()` constructs ONE long-lived instance
@@ -135,8 +135,8 @@ class OpenSearchEventWriter(EventWriter):
         today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y.%m.%d")
         return f"{prefix}-{today}"
 
-    def _buffer_doc(self, prefix: str, doc: Dict[str, Any]) -> None:
-        self._buffer.append((self._index_name(prefix), doc))
+    def _buffer_doc(self, prefix: str, doc: Dict[str, Any], doc_id: Optional[str] = None) -> None:
+        self._buffer.append((self._index_name(prefix), doc, doc_id))
 
     def write_raw_wazuh_log(self, doc: Dict[str, Any]) -> None:
         self._buffer_doc(self.raw_wazuh_index_prefix, doc)
@@ -148,7 +148,19 @@ class OpenSearchEventWriter(EventWriter):
         self._buffer_doc(self.normalized_index_prefix, doc)
 
     def write_ml_detection(self, doc: Dict[str, Any]) -> None:
-        self._buffer_doc(self.ml_detections_index_prefix, doc)
+        # Explicit `_id` (task "async M2 enrichment", 2026-11-15) - every
+        # detection pipeline.py writes already carries a `detection_id`
+        # (stamped once, at first-write time). Passing it as OpenSearch's
+        # own document `_id` makes a LATER call to this same method, for the
+        # SAME detection_id (pipeline.py's own M2-enrichment follow-up write,
+        # once M2's async scoring resolves), a genuine upsert - OpenSearch's
+        # `index` bulk action is create-or-REPLACE by design when `_id` is
+        # given, never a duplicate - instead of the auto-generated-id
+        # behavior every other write_* method here still uses, which would
+        # have created a second, duplicate document. A doc missing
+        # detection_id (not a real pipeline.py caller today, but not assumed
+        # impossible) falls back to that same auto-generated-id behavior.
+        self._buffer_doc(self.ml_detections_index_prefix, doc, doc_id=doc.get("detection_id"))
 
     def flush(self) -> None:
         import json
@@ -157,8 +169,11 @@ class OpenSearchEventWriter(EventWriter):
             return
 
         lines = []
-        for index_name, doc in self._buffer:
-            lines.append(json.dumps({"index": {"_index": index_name}}))
+        for index_name, doc, doc_id in self._buffer:
+            action: Dict[str, Any] = {"_index": index_name}
+            if doc_id is not None:
+                action["_id"] = doc_id
+            lines.append(json.dumps({"index": action}))
             lines.append(json.dumps(doc, default=str))
         body = "\n".join(lines) + "\n"
 

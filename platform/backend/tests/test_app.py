@@ -75,13 +75,16 @@ def test_trigger_critical_pending_then_approve(client):
     body = trigger_resp.get_json()
     assert body["status"] == "pending_approval"
     action_id = body["action_id"]
-    assert client.fake_controller.calls == []
+    # Only the fast-contain path's own freeze_process ran so far (task
+    # "automated process containment") - PB-01's OWN steps are still
+    # pending until approve() below.
+    calls_before_approve = len(client.fake_controller.calls)
 
     approve_resp = client.post(f"/api/actions/{action_id}/approve")
     approve_body = approve_resp.get_json()
     assert approve_resp.status_code == 200
     assert approve_body["status"] == "executed"
-    assert client.fake_controller.calls  # actually ran now
+    assert len(client.fake_controller.calls) > calls_before_approve  # PB-01's own steps actually ran now
 
     listing = client.get("/api/actions").get_json()["actions"]
     assert any(a["action_id"] == action_id and a["status"] == "executed" for a in listing)
@@ -160,8 +163,10 @@ def test_list_actions_filter_by_status(client):
 
     pending = client.get("/api/actions?status=pending_approval").get_json()["actions"]
     executed = client.get("/api/actions?status=executed").get_json()["actions"]
-    assert len(pending) == 1
-    assert len(executed) == 1
+    assert len(pending) == 1  # app-e6's own PB-01 record - still gated
+    # app-e5's PB-02 auto-execution, plus app-e6's SEPARATE fast-contain
+    # record (task "automated process containment") - two, not one.
+    assert len(executed) == 2
 
 
 def test_list_detections_empty_by_default(client):

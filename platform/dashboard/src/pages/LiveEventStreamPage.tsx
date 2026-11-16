@@ -13,7 +13,9 @@
 // high-severity lanes don't get a fully unique color each; the stage
 // LABEL text is what's actually unique, tone is a secondary cue here,
 // not the primary one.
+import { useEffect, useMemo, useRef } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import { useSearchParams } from 'react-router-dom';
 
 import { PageHeader } from '../components/PageHeader';
 import { StateMessage } from '../components/StateMessage';
@@ -58,6 +60,17 @@ function useFeedWithFallbackPoll<T>(queryKey: readonly unknown[], path: string) 
 }
 
 export function LiveEventStreamPage() {
+  // AlertsPage.tsx's "Detection ID" column links here with the FULL
+  // (untruncated) detection_id as ?detection=... - matched against
+  // buildEventStreamRows()'s own detectionId field (set only on the ML
+  // row that carries the score and the FUSE row it fused into). Read
+  // once; not kept in sync against later edits, same pattern AlertsPage
+  // itself already uses for its own risk_tier/status deep-link params.
+  const [searchParams] = useSearchParams();
+  const jumpToDetectionId = searchParams.get('detection');
+  const rowRefs = useRef(new Map<string, HTMLTableRowElement>());
+  const hasScrolledToJumpTarget = useRef(false);
+
   const detections = useFeedWithFallbackPoll<ListDetectionsResponse>(
     queryKeys.detections({ limit: FEED_LIMIT }),
     `/api/detections?limit=${FEED_LIMIT}`
@@ -74,10 +87,28 @@ export function LiveEventStreamPage() {
   const isLoading = detections.isLoading || actions.isLoading || predictions.isLoading;
   const isError = detections.isError || actions.isError || predictions.isError;
 
-  const rows =
-    detections.data && actions.data && predictions.data
-      ? buildEventStreamRows(detections.data.detections, actions.data.actions, predictions.data.predictions)
-      : [];
+  const rows = useMemo(
+    () =>
+      detections.data && actions.data && predictions.data
+        ? buildEventStreamRows(detections.data.detections, actions.data.actions, predictions.data.predictions)
+        : [],
+    [detections.data, actions.data, predictions.data]
+  );
+
+  // Jump-to-event: scroll the matching row into view once, the first
+  // time it's actually on the page (data may still be loading on the
+  // first render that has it, so this re-checks on every row change
+  // rather than firing only on mount). Never re-fires on a later poll
+  // refresh - a once-per-navigation jump, not a sticky pin.
+  useEffect(() => {
+    if (!jumpToDetectionId || hasScrolledToJumpTarget.current) return;
+    const target = rows.find((r) => r.detectionId === jumpToDetectionId);
+    if (!target) return;
+    const el = rowRefs.current.get(target.id);
+    if (!el) return;
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    hasScrolledToJumpTarget.current = true;
+  }, [rows, jumpToDetectionId]);
 
   return (
     <section className="screen">
@@ -103,7 +134,14 @@ export function LiveEventStreamPage() {
               </thead>
               <tbody>
                 {rows.map((row) => (
-                  <tr key={row.id}>
+                  <tr
+                    key={row.id}
+                    ref={(el) => {
+                      if (el) rowRefs.current.set(row.id, el);
+                      else rowRefs.current.delete(row.id);
+                    }}
+                    className={row.detectionId === jumpToDetectionId ? 'row-jump' : undefined}
+                  >
                     <td>
                       <Tag tone={STAGE_TONE[row.stage]}>{row.stage}</Tag>
                     </td>

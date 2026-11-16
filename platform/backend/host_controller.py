@@ -87,6 +87,32 @@ class HostController(ABC):
         this action non-reversible."""
 
     @abstractmethod
+    def freeze_process(self, host: str, pid: int) -> bool:
+        """Pause (not kill) the offending process via SIGSTOP, then verify
+        it actually stopped - task "automated process containment"
+        (2026-11-16; planning follow-up to arm-playbooks-spec.md, adding a
+        reversible alternative to terminate_process for the fast,
+        pre-approval containment path - see arm.py's own module docstring
+        for the approval-gate boundary this stays inside of).
+
+        Returns True only when the process is CONFIRMED stopped - False
+        for any other outcome (the process already exited, never stopped,
+        or the stop signal silently had no effect). False is a normal,
+        expected business outcome, never an exception - callers
+        (actions.freeze_process) use it to decide whether to fall back to
+        terminate_process. Only a genuine execution-channel failure (SSH
+        connection error, etc.) should raise, matching every other method
+        on this class.
+
+        Reversible via unfreeze_process() below - unlike terminate_process,
+        this action has a real, working undo."""
+
+    @abstractmethod
+    def unfreeze_process(self, host: str, pid: int) -> None:
+        """Reverse of freeze_process(): resume the paused process via
+        SIGCONT."""
+
+    @abstractmethod
     def block_ip_hash(self, host: str, value: str) -> None:
         """Push a block for an IP or file hash to the firewall/EDR."""
 
@@ -260,6 +286,11 @@ class SSHHostController(HostController):
         )
         return client
 
+    @staticmethod
+    def _is_alive(client) -> bool:
+        transport = client.get_transport()
+        return transport is not None and transport.is_active()
+
     def _exec(self, host: str, command: str, timeout: float = 15.0) -> str:
         import paramiko  # imported lazily so this module stays importable
         # even if paramiko somehow isn't installed in a given environment.
@@ -273,7 +304,26 @@ class SSHHostController(HostController):
 
         with self._lock:
             client = self._connections.get(host)
-            if client is None:
+            # Real bug found live, 2026-11-16: a cached client whose
+            # underlying transport has already died (confirmed cause here -
+            # the remote host was rebooted by a detonation-cycle rollback
+            # moments earlier, but the same connection-reuse gap applies to
+            # any transport that dies between calls) raises a plain
+            # AttributeError ('NoneType' object has no attribute
+            # 'open_session') from deep inside paramiko's own
+            # exec_command() - not one of the `connection_errors` below, so
+            # it propagated uncaught instead of triggering the
+            # reconnect-and-retry path this method already has. Checking
+            # liveness BEFORE the first attempt closes that gap at the
+            # source, rather than widening the except clause to catch
+            # AttributeError (which would also silently swallow unrelated
+            # attribute errors elsewhere in this call chain).
+            if client is None or not self._is_alive(client):
+                if client is not None:
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
                 client = self._connect(host, timeout)
                 self._connections[host] = client
 
@@ -334,6 +384,32 @@ class SSHHostController(HostController):
 
     def terminate_process(self, host: str, pid: int) -> None:
         self._exec(host, f"sudo kill -9 {int(pid)}")
+
+    def freeze_process(self, host: str, pid: int) -> bool:
+        # Any RuntimeError here (_exec's own non-zero-exit signal, see its
+        # docstring) means "no such process" at that point, not a real
+        # infra failure - `kill`/`ps` both exit non-zero for an unknown
+        # PID. Treated as "freeze unsuccessful" (return False), never
+        # raised: a process that's already gone by the time containment
+        # tries to freeze it is a normal race, not an error. A genuine
+        # connection-level failure (dead SSH transport, etc.) still
+        # propagates, since _exec() only retries/raises those, never
+        # converts them to RuntimeError.
+        try:
+            self._exec(host, f"sudo kill -STOP {int(pid)}")
+        except RuntimeError:
+            return False
+        try:
+            stat = self._exec(host, f"ps -o stat= -p {int(pid)}")
+        except RuntimeError:
+            return False  # exited between the STOP and this check
+        # 'T'/'t' = stopped by a job-control or ptrace signal (man ps(1)) -
+        # confirms SIGSTOP actually took effect, not just that the kill
+        # call itself exited 0.
+        return "T" in stat.strip().upper()
+
+    def unfreeze_process(self, host: str, pid: int) -> None:
+        self._exec(host, f"sudo kill -CONT {int(pid)}")
 
     def block_ip_hash(self, host: str, value: str) -> None:
         if _looks_like_ip(value):
@@ -533,6 +609,12 @@ class ProxmoxHostController(HostController):
 
     def terminate_process(self, host: str, pid: int) -> None:
         self._not_implemented("terminate_process")
+
+    def freeze_process(self, host: str, pid: int) -> bool:
+        self._not_implemented("freeze_process")
+
+    def unfreeze_process(self, host: str, pid: int) -> None:
+        self._not_implemented("unfreeze_process")
 
     def block_ip_hash(self, host: str, value: str) -> None:
         self._not_implemented("block_ip_hash")

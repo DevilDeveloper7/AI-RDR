@@ -171,7 +171,7 @@ export function DashboardPage() {
                 <tr>
                   <th>Severity</th>
                   <th>Detection</th>
-                  <th>Time</th>
+                  <th>Timestamp</th>
                   <th>Host</th>
                   <th>Process / activity</th>
                   <th>State</th>
@@ -187,7 +187,7 @@ export function DashboardPage() {
                       {detectionTypeLabel(a.trigger)}
                       <span className="sub">{a.action_id.slice(0, 10)}</span>
                     </td>
-                    <td className="mono">{new Date(a.created_at).toLocaleTimeString()}</td>
+                    <td className="mono">{new Date(a.created_at).toLocaleString()}</td>
                     <td>{a.host}</td>
                     <td>
                       <ProcessActivityCell action={a} />

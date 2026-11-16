@@ -28,6 +28,28 @@ function (and, per the spec, justifying it with real evaluation numbers
 first). Do not "fix" this for testing convenience: the test suite
 (backend/tests/test_arm.py) exercises the gate directly, including
 approve/deny of the resulting pending_approval records.
+
+**Automated process containment (task "automated process containment",
+2026-11-16) is additive, NOT a loosening of the gate above.** For a
+critical/high trigger (PB-01/PB-03) that carries a `process_id`,
+`handle_trigger()` now ALSO fires `_fast_contain_process()` - a narrow,
+immediate, auto-executed attempt to freeze (fall back to terminate if
+freeze fails) just that one process. This does not touch PB-01/PB-03's own
+record at all: that record is created exactly as it always was, still
+`pending_approval`, still covering isolate_host/lock_directory/
+snapshot_target/block_ip_hash/notify_and_open_case, still requiring a human
+`approve()` before any of THOSE steps run. The fast-path result lives in a
+SEPARATE ActionRecord (its own `action_id`, `playbook_id` =
+`_FAST_CONTAIN_PLAYBOOK_ID`, never looked up in `playbooks.PLAYBOOKS` since
+it's never passed to `_execute()`) with `status="executed"` from the
+moment it's created - specifically so the existing `undo()` below (already
+gated on `status == "executed"`) works on it completely unmodified as the
+"release the frozen process" action, with zero changes to the approve/
+deny/undo state machine. Gated behind the SAME `allow_listed` check the
+main record uses (an allow-listed critical asset gets neither an
+auto-executed PB-02 NOR an auto-fired freeze/kill - the protection is
+uniform), and shares the main record's already-passed rate-limit/dedup
+admission for this trigger rather than consuming a second token.
 """
 
 from __future__ import annotations
@@ -56,6 +78,32 @@ DEFAULT_AUDIT_LOG_PATH = Path(__file__).resolve().parent / "audit_log.jsonl"
 # not something callers can override via ARM(...) kwargs - see module
 # docstring.
 _AUTO_EXECUTE_PLAYBOOK_ID = "PB-02"
+
+# Sentinel playbook id/name for a "low" tier trigger (select_playbook()
+# returns None for it - see that function's own docstring). Never looked
+# up in playbooks.PLAYBOOKS: handle_trigger()'s is_log_only flag forces
+# auto_execute False whenever this id is used, so _execute() never runs
+# for it. Exists only so compute_action_id() still gets a stable id for
+# its idempotency key, and so the dashboard has something to display.
+_LOG_ONLY_PLAYBOOK_ID = "LOG-ONLY"
+_LOG_ONLY_PLAYBOOK_NAME = "Passive Monitoring (Log Only)"
+
+# Task "automated process containment" (2026-11-16) - see module docstring's
+# own section on this. Never looked up in playbooks.PLAYBOOKS (the fast-path
+# record this id is stamped on is never passed to _execute() - its results
+# are built directly in _fast_contain_process()), same convention
+# _LOG_ONLY_PLAYBOOK_ID above already establishes for a sentinel id that
+# exists only for compute_action_id()'s idempotency key and dashboard
+# display.
+_FAST_CONTAIN_PLAYBOOK_ID = "PB-FAST-CONTAIN"
+_FAST_CONTAIN_PLAYBOOK_NAME = "Automated Process Containment (Freeze/Kill)"
+
+# Which playbooks get the fast-contain treatment - critical (PB-01) and high
+# (PB-03) only, per the module docstring. Deliberately excludes PB-04
+# (honey-file): that path's own severity/containment-eligibility is already
+# a separate, more nuanced decision (effective_risk_tier()/
+# final_detection_model()) that this task does not touch.
+_FAST_CONTAIN_PLAYBOOK_IDS = frozenset({"PB-01", "PB-03"})
 
 # Denial-reason vocabulary (task "human-feedback training loop", 2026-10-15;
 # planning/human-feedback-training-loop-spec.md). ONLY "false_positive" is a
@@ -284,11 +332,34 @@ class OpenSearchActionStore(ActionStore):
             return
 
     def all(self) -> List[Dict[str, Any]]:
+        # Real bug found live, 2026-11-16: this query had no `sort` at all.
+        # OpenSearch returns an UNSORTED match_all in shard/internal order,
+        # not insertion or chronological order - harmless while the real
+        # document count stayed under this method's own `size: 10000` cap,
+        # but once this project's own low-severity surfacing pushed the
+        # true count past that (confirmed live: 13,002 real documents, this
+        # call silently returning only 10,000 of them) which 10,000 came
+        # back became arbitrary - genuinely recent records could be
+        # entirely absent from the result while much older ones were
+        # included, with /api/actions' own already-correct Python-side
+        # "sort by created_at desc" (app.py's list_actions()) then merely
+        # re-sorting that already-wrong subset. A real, pending high-
+        # severity alert sat invisible on the live dashboard because of
+        # this - confirmed by re-querying with an explicit sort added.
+        # `created_at` is a plain ISO-8601 string (actions.now_iso()'s own
+        # format sorts correctly lexicographically, same assumption the
+        # since/until string-range filters in app.py's list_actions()
+        # already rely on) - confirmed sortable live, no mapping change
+        # needed.
         try:
             resp = self._session.post(
                 self._url(f"{self.index}/_search"),
                 timeout=self.timeout,
-                json={"size": 10000, "query": {"match_all": {}}},
+                json={
+                    "size": 10000,
+                    "query": {"match_all": {}},
+                    "sort": [{"created_at": {"order": "desc", "unmapped_type": "date", "missing": "_last"}}],
+                },
             )
         except requests.exceptions.Timeout:
             return []
@@ -850,15 +921,29 @@ class ARM:
             # version; the caller's original trigger payload is untouched.
             trigger = {**trigger, "detection_model": self._honeyfile_detection_model(trigger, host, trigger_timestamp)}
 
+        # Real gap found live (2026-11-15): a "low" tier trigger (no
+        # playbook) used to return here immediately, before ever reaching
+        # the dedup/rate-limit checks or the ActionStore - so it was
+        # invisible on the dashboard no matter what called this function
+        # with whatever risk_tier. Low tier still gets no playbook and is
+        # never auto-executed (Table 6.4.1a's own stated action for it is
+        # "increase monitoring; log; enrich case" - passive, not a
+        # remediation), but it now produces a real, visible, "logged"-
+        # status ActionRecord, routed through the exact same dedup/rate-
+        # limiting every other tier already gets below - see
+        # send_trigger_if_needed()'s own updated docstring (risk_fusion.py)
+        # for why this couldn't just be done by widening
+        # ARM_NOTIFIABLE_TIERS instead. effective_playbook_id/_name are a
+        # stable sentinel (never looked up in playbooks.PLAYBOOKS, since
+        # is_log_only forces auto_execute False below - _execute() is
+        # never called for this id) used only for compute_action_id()'s
+        # own idempotency key and for display.
         playbook = select_playbook(trigger)
-        if playbook is None:
-            self.audit.write({"event": "trigger_logged_only", "trigger": trigger})
-            return {
-                "status": "logged_only",
-                "reason": "no playbook for this trigger (Low tier is passive-log-only per Table 6.4.1a)",
-            }
+        is_log_only = playbook is None
+        effective_playbook_id = playbook.id if playbook is not None else _LOG_ONLY_PLAYBOOK_ID
+        effective_playbook_name = playbook.name if playbook is not None else _LOG_ONLY_PLAYBOOK_NAME
 
-        action_id = compute_action_id(playbook.id, entity, host, trigger_timestamp)
+        action_id = compute_action_id(effective_playbook_id, entity, host, trigger_timestamp)
 
         existing = self.store.get(action_id)
         if existing is not None:
@@ -894,7 +979,7 @@ class ARM:
         is_honeyfile = bool(trigger.get("honeyfile_triggered") or "honeyfile" in signals)
         is_push_sourced = trigger.get("source") == "event_driven_push"
         if not is_honeyfile and not is_push_sourced:
-            recent_action_id = self.trigger_dedupe.find_recent_push_trigger(entity, playbook.id)
+            recent_action_id = self.trigger_dedupe.find_recent_push_trigger(entity, effective_playbook_id)
             if recent_action_id is not None:
                 recent_record = self.store.get(recent_action_id)
                 self.audit.write(
@@ -902,7 +987,7 @@ class ARM:
                         "event": "trigger_deduped_cross_path",
                         "action_id": recent_action_id,
                         "entity": entity,
-                        "playbook_id": playbook.id,
+                        "playbook_id": effective_playbook_id,
                     }
                 )
                 return {
@@ -913,7 +998,7 @@ class ARM:
 
         if not self.rate_limiter.allow(entity):
             self.audit.write(
-                {"event": "trigger_rate_limited", "entity": entity, "playbook_id": playbook.id}
+                {"event": "trigger_rate_limited", "entity": entity, "playbook_id": effective_playbook_id}
             )
             return {"status": "rate_limited", "reason": f"rate limit exceeded for entity {entity!r}"}
 
@@ -924,19 +1009,19 @@ class ARM:
 
         record: Dict[str, Any] = {
             "action_id": action_id,
-            "playbook_id": playbook.id,
-            "playbook_name": playbook.name,
+            "playbook_id": effective_playbook_id,
+            "playbook_name": effective_playbook_name,
             "entity": entity,
             "host": host,
             "trigger": trigger,
             "trigger_timestamp": trigger_timestamp,
             "created_at": actions.now_iso(),
-            "status": "pending_approval",
+            "status": "logged" if is_log_only else "pending_approval",
             "results": [],
             "allow_listed": allow_listed,
         }
 
-        auto_execute = (playbook.id == _AUTO_EXECUTE_PLAYBOOK_ID) and not allow_listed
+        auto_execute = (not is_log_only) and (effective_playbook_id == _AUTO_EXECUTE_PLAYBOOK_ID) and not allow_listed
 
         self.store.put(record)
         # Task B0.3 - one "action_created" event here, covering BOTH the
@@ -952,9 +1037,9 @@ class ARM:
             self.event_bus.publish({"type": "action_created", "action_id": action_id})
         self.audit.write(
             {
-                "event": "playbook_selected",
+                "event": "trigger_logged_only" if is_log_only else "playbook_selected",
                 "action_id": action_id,
-                "playbook_id": playbook.id,
+                "playbook_id": effective_playbook_id,
                 "auto_execute": auto_execute,
                 "allow_listed": allow_listed,
             }
@@ -964,18 +1049,85 @@ class ARM:
             # Recorded AFTER store.put() - only a genuinely NEW action
             # (one that passed every dedup/rate-limit check above) should
             # ever be findable by a later cross-path lookup.
-            self.trigger_dedupe.record_push_trigger(entity, playbook.id, action_id)
+            self.trigger_dedupe.record_push_trigger(entity, effective_playbook_id, action_id)
+
+        # Task "automated process containment" (2026-11-16) - see module
+        # docstring's own section on this. Independent of auto_execute
+        # below (PB-01/PB-03 never auto_execute - that's the whole point
+        # of this being a SEPARATE record, not a loosening of that gate).
+        # Gated on the SAME allow_listed check the main record's own
+        # auto_execute decision uses just above, so a critical asset gets
+        # no automatic action of any kind, fast-path included.
+        pid = trigger.get("process_id")
+        if effective_playbook_id in _FAST_CONTAIN_PLAYBOOK_IDS and pid is not None and not allow_listed:
+            self._fast_contain_process(trigger, host, entity, trigger_timestamp, int(pid))
 
         if auto_execute:
             self._execute(record)
             return {
                 "status": "executed",
                 "action_id": action_id,
-                "playbook_id": playbook.id,
+                "playbook_id": effective_playbook_id,
                 "results": record["results"],
             }
 
-        return {"status": "pending_approval", "action_id": action_id, "playbook_id": playbook.id}
+        return {"status": record["status"], "action_id": action_id, "playbook_id": effective_playbook_id}
+
+    def _fast_contain_process(
+        self, trigger: Dict[str, Any], host: str, entity: str, trigger_timestamp: str, pid: int
+    ) -> None:
+        """The automated freeze-or-kill fast path (module docstring's own
+        section on this task) - a SEPARATE ActionRecord from PB-01/PB-03's
+        own pending_approval one. Keyed by its own compute_action_id() call
+        (same (entity, host, trigger_timestamp) triple as the main record,
+        different playbook_id) so a redelivered trigger naturally dedupes
+        here too, exactly like the main record's own dedup just above in
+        handle_trigger() - checked explicitly rather than relying on that
+        earlier check, since this is a different action_id namespace.
+
+        Tries freeze_process() first; only escalates to terminate_process()
+        if freeze did not report status="success" (verified-stopped) -
+        never both unconditionally. status="executed" from the moment this
+        record is created (never "pending_approval") - this is what lets
+        the existing undo() (gated on status=="executed") work on it
+        unmodified as the "release" action once a human reviews the case.
+        """
+        action_id = compute_action_id(_FAST_CONTAIN_PLAYBOOK_ID, entity, host, trigger_timestamp)
+        if self.store.get(action_id) is not None:
+            return  # already handled this exact trigger - redelivery, not a new incident
+
+        freeze_result = actions.freeze_process(self.controller, host, pid)
+        results = [freeze_result]
+        if freeze_result["status"] != "success":
+            results.append(actions.terminate_process(self.controller, host, pid))
+
+        record: Dict[str, Any] = {
+            "action_id": action_id,
+            "playbook_id": _FAST_CONTAIN_PLAYBOOK_ID,
+            "playbook_name": _FAST_CONTAIN_PLAYBOOK_NAME,
+            "entity": entity,
+            "host": host,
+            "trigger": trigger,
+            "trigger_timestamp": trigger_timestamp,
+            "created_at": actions.now_iso(),
+            "executed_at": actions.now_iso(),
+            "status": "executed",
+            "results": results,
+            "allow_listed": False,
+        }
+        self.store.put(record)
+        if self.event_bus is not None:
+            self.event_bus.publish({"type": "action_created", "action_id": action_id})
+        self.audit.write(
+            {
+                "event": "fast_containment_executed",
+                "action_id": action_id,
+                "results": results,
+                "playbook_id": _FAST_CONTAIN_PLAYBOOK_ID,
+                "entity": entity,
+                "host": host,
+            }
+        )
 
     def _execute(self, record: Dict[str, Any]) -> None:
         playbook = playbooks.PLAYBOOKS[record["playbook_id"]]

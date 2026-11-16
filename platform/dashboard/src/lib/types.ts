@@ -55,6 +55,11 @@ export interface Trigger {
   risk_tier?: 'low' | 'medium' | 'high' | 'critical';
   signals?: string[];
   process_id?: number | null;
+  // detection_id (real gap found live, 2026-11-15) - same id as
+  // ml_detection.detection_id below and the live event stream's own
+  // Detection.detection_id; see that field's own comment. Present for
+  // ML-anomaly-sourced triggers, same condition as ml_detection itself.
+  detection_id?: string;
   indicator?: string;
   honeyfile_triggered?: boolean;
   // The touched decoy's real path, for honeyfile_triggered=true triggers
@@ -107,6 +112,14 @@ export interface ListActionsResponse {
 
 export interface Detection {
   '@timestamp'?: string;
+  // detection_id (real gap found live, 2026-11-15): stamped onto every
+  // detection at write time (backend/irdp/pipeline.py), so the live
+  // event stream and the Alerts/Response screens can show the same id
+  // and let an operator join a displayed severity back to the exact
+  // detection/score that produced it. Absent, not null, matching
+  // process_name/user_id's own convention just below - older documents
+  // written before this field existed won't have it.
+  detection_id?: string;
   model_version: string;
   feature_window_seconds: number;
   encryption_rate: number | null;
@@ -222,6 +235,12 @@ export interface HostHealthEntry {
   status: 'reachable' | 'unreachable' | 'isolated' | 'unknown';
   checked_via: string;
   latency_ms: number | null;
+  // Independent of `status` above - ARM's own isolate_host action
+  // deliberately keeps SSH open (the "quarantine bridge"), so an
+  // ARM-isolated host still reports status "reachable". Set to the
+  // action_id of the still-in-effect isolate_host action when one
+  // exists, null otherwise - the join key for a "release" control.
+  arm_isolation_action_id: string | null;
 }
 
 export interface HostHealthResponse {

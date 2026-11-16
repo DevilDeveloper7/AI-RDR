@@ -65,11 +65,48 @@ import socket
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from .host_isolation import HostIsolationChecker, NullHostIsolationChecker
 
 log = logging.getLogger(__name__)
+
+
+def _find_active_arm_isolation(actions: List[Dict[str, Any]], host_id: str) -> Optional[str]:
+    """Real gap found live, 2026-11-16: ARM's own `isolate_host` action
+    (backend/host_controller.py's "quarantine bridge" - deliberately keeps
+    the SSH control channel open, only drops everything else) never makes
+    this reader's own TCP:22 probe fail, so an ARM-isolated host has
+    reported plain `"reachable"` on this screen, with ZERO indication
+    anywhere that ARM has it locked down - a completely different signal
+    from the Proxmox-policy-based `"isolated"` status above (which only
+    ever fires when the TCP probe DOES fail).
+
+    Returns the `action_id` of the most recent action against this host
+    that is still ACTUALLY in effect: `status == "executed"` (not yet
+    `undone`/re-approved away) AND its `results` contain a successful
+    `isolate_host` step. Mirrors `arm.py`'s own `undo()` gating exactly
+    (`record["status"] != "executed"` is its own rejection condition) -
+    so a release click built on this id is guaranteed to succeed, never a
+    stale/already-undone reference. Deliberately does NOT attempt to
+    detect the Track B hypervisor-firewall lockdown (`host_isolation.py`'s
+    own, separate mechanism) - a disclosed, deliberate scope boundary:
+    that lockdown has no ARM action_id to release via `undo()` at all, and
+    stays a manual/Ansible-driven release, not a dashboard button (real
+    blast-radius decision, not an oversight)."""
+    candidates = [
+        a
+        for a in actions
+        if a.get("host") == host_id
+        and a.get("status") == "executed"
+        and any(
+            r.get("action") == "isolate_host" and r.get("status") == "success"
+            for r in (a.get("results") or [])
+        )
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda a: a.get("created_at", ""))["action_id"]
 
 
 @dataclass(frozen=True)
@@ -142,10 +179,10 @@ class HostHealthReader(ABC):
     @abstractmethod
     def get_host_health(self) -> List[Dict[str, Any]]:
         """One dict per known host: id/label/kind/ip/role/status/
-        checked_via/latency_ms. Must never raise - an unreachable host
-        degrades to status="unreachable", never silently dropped from the
-        list (a missing row would read as "nothing to report" instead of
-        the real "this host is down")."""
+        checked_via/latency_ms/arm_isolation_action_id. Must never raise -
+        an unreachable host degrades to status="unreachable", never
+        silently dropped from the list (a missing row would read as
+        "nothing to report" instead of the real "this host is down")."""
 
 
 class NullHostHealthReader(HostHealthReader):
@@ -168,6 +205,7 @@ class NullHostHealthReader(HostHealthReader):
                 "status": "unknown",
                 "checked_via": t.checked_via,
                 "latency_ms": None,
+                "arm_isolation_action_id": None,
             }
             for t in self.targets
         ]
@@ -196,12 +234,34 @@ class LocalHostHealthReader(HostHealthReader):
         targets: Optional[List[HostTarget]] = None,
         timeout: float = 2.0,
         isolation_checker: Optional[HostIsolationChecker] = None,
+        action_lister: Optional[Callable[[], List[Dict[str, Any]]]] = None,
     ) -> None:
         self.targets = targets if targets is not None else DEFAULT_HOST_TARGETS
         self.timeout = timeout
         self.isolation_checker = isolation_checker or NullHostIsolationChecker()
+        # ARM-isolation detection (see _find_active_arm_isolation's own
+        # docstring) - optional, same all-or-nothing convention every other
+        # real dependency in this codebase uses: omitted (every caller
+        # before this task), arm_isolation_action_id is always None, zero
+        # behavior change. Callable, not a stored list, so each
+        # get_host_health() call sees the CURRENT action set, not whatever
+        # was live when this reader was constructed (this reader is
+        # long-lived, constructed once at app startup - see app.py).
+        self.action_lister = action_lister
 
     def get_host_health(self) -> List[Dict[str, Any]]:
+        # Fetched once per call, not once per host - avoids an N-host-times
+        # redundant fetch of the same action list. Never raises: any
+        # failure from the lister (OpenSearch down, etc.) degrades to "no
+        # ARM-isolation opinion for anyone this call", not a broken Hosts
+        # screen - matches this whole module's own never-raise discipline.
+        actions: List[Dict[str, Any]] = []
+        if self.action_lister is not None:
+            try:
+                actions = self.action_lister()
+            except Exception:  # noqa: BLE001
+                actions = []
+
         results: List[Dict[str, Any]] = []
         for t in self.targets:
             if t.id == "airdr-detect":
@@ -228,6 +288,14 @@ class LocalHostHealthReader(HostHealthReader):
                         t.ip,
                         t.port,
                     )
+            # Independent of the status computed above, by design - an
+            # ARM-isolated host keeps answering this TCP probe fine (see
+            # _find_active_arm_isolation's own docstring), so this check
+            # always runs for every VM regardless of whether `status` is
+            # "reachable", "unreachable", or "isolated".
+            arm_isolation_action_id = (
+                _find_active_arm_isolation(actions, t.id) if t.kind == "vm" else None
+            )
             results.append(
                 {
                     "id": t.id,
@@ -238,6 +306,7 @@ class LocalHostHealthReader(HostHealthReader):
                     "status": status,
                     "checked_via": t.checked_via,
                     "latency_ms": round(latency, 1) if latency is not None else None,
+                    "arm_isolation_action_id": arm_isolation_action_id,
                 }
             )
         return results

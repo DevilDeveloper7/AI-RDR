@@ -2167,6 +2167,7 @@ def fuse(
 
     host_id = ml_detection.get("host_id") if ml_detection else None
     process_id = ml_detection.get("process_id") if ml_detection else None
+    detection_id = ml_detection.get("detection_id") if ml_detection else None
     ml_score = ml_detection.get("anomaly_score") if ml_detection else None
     ml_above_threshold = ml_score is not None and ml_score >= threshold
 
@@ -2331,6 +2332,22 @@ def fuse(
         "host": host_id,
         "entity": entity,
         "process_id": process_id,
+        # Real gap found live (2026-11-15): the dashboard's live event
+        # stream (raw ai-rdr-ml-detections-*, one row per scored window)
+        # and its alerts list (ARM ActionRecords, one row per trigger
+        # actually sent) had no shared field to join a displayed alert's
+        # severity back to the specific detection/score that produced it -
+        # an operator seeing "critical" on one screen had no way to find
+        # the matching score on the other. detection_id is stamped onto
+        # every detection at write time (process_batch(), pipeline.py) and
+        # flows through unchanged here (ml_detection is the SAME dict
+        # object `send_trigger_if_needed()`'s caller later attaches
+        # verbatim under this trigger's own "ml_detection" key), so the
+        # dashboard can join on it from either direction. None when
+        # ml_detection itself is None (e.g. a honey-file-only trigger with
+        # no ML detection behind it at all), same convention as
+        # host_id/process_id above.
+        "detection_id": detection_id,
         "indicator": indicator,
         "arm_signals": arm_signals,
         # dashboard/explainability fields
@@ -2388,6 +2405,19 @@ def _arm_payload(fused: Dict[str, Any]) -> Dict[str, Any]:
     }
     if fused.get("process_id") is not None:
         payload["process_id"] = fused["process_id"]
+    # detection_id (real gap found live, 2026-11-15): fuse()'s own
+    # "ARM trigger-payload fields" group already includes this (see its
+    # own docstring there), but THIS whitelist is what both real
+    # TriggerSenders (HttpTriggerSender's actual HTTP POST body and
+    # InProcessTriggerSender's direct call) actually send - a field fuse()
+    # returns but this function doesn't copy here never reaches ARM at
+    # all. Confirmed live: a real GonnaCry trigger's stored ActionRecord
+    # had ml_detection.detection_id populated correctly (that part travels
+    # as a sub-object, unaffected by this whitelist) but trigger.detection_id
+    # itself was None - exactly this gap, not a hypothetical. Same
+    # conditional-on-presence convention as process_id/indicator above.
+    if fused.get("detection_id") is not None:
+        payload["detection_id"] = fused["detection_id"]
     if fused.get("indicator"):
         payload["indicator"] = fused["indicator"]
     if fused.get("ml_detection") is not None:
@@ -2493,13 +2523,32 @@ class InProcessTriggerSender(TriggerSender):
 
 
 def send_trigger_if_needed(fused: Dict[str, Any], sender: TriggerSender) -> Optional[Dict[str, Any]]:
-    """Calls `sender.send()` only for `risk_tier` in `ARM_NOTIFIABLE_TIERS`
-    ({"medium", "high", "critical"}) - matches `select_playbook()`'s own
-    "Low tier has no playbook" design (arm.py: `select_playbook()` returns
-    `None` for `risk_tier == "low"`, and `handle_trigger()` treats that as
-    `logged_only`, never calling any playbook). Returns `None` (and never
-    calls `sender`) for `low`, so a low-tier fused result never reaches ARM
-    at all - not even to be told to ignore it."""
-    if fused["risk_tier"] not in ARM_NOTIFIABLE_TIERS:
+    """Calls `sender.send()` for `risk_tier` in `ARM_NOTIFIABLE_TIERS`
+    ({"medium", "high", "critical"}) OR `"low"` - `fuse()`'s tier lattice
+    has no other value, so this covers every possible `risk_tier`.
+
+    Real gap found live (2026-11-15): "low" used to be excluded here
+    entirely, so a low-tier fused result never reached ARM at all - not
+    even to be told to ignore it, and never created a visible dashboard
+    record. That silently violated this project's own design (Table
+    6.4.1a's stated Low-tier action is "increase monitoring; log; enrich
+    case" - passive, but not nothing) and, worse, meant every single alert
+    an operator ever saw was medium-or-above by construction - "medium"
+    was the de facto floor, which looked and felt like a safe baseline
+    rather than the already-elevated signal it's supposed to be.
+
+    `ARM_NOTIFIABLE_TIERS` itself is deliberately left untouched here
+    (rather than just adding "low" to it) because `backend/irdp/
+    pipeline.py`'s PathPredict wiring reads that SAME constant for an
+    unrelated gate (whether to run PathPredict's own SSH list_directory()
+    prediction for this group) - widening it would have silently started
+    running PathPredict for every low-tier detection too, a real side
+    effect this task never asked for. `handle_trigger()` (arm.py) now
+    creates a real, "logged"-status ActionRecord for "low" - still no
+    playbook, still never auto-executed - routed through the exact same
+    dedup/rate-limiting every other tier already gets, so this can't
+    flood the dashboard any worse than medium-tier noise already does
+    per entity."""
+    if fused["risk_tier"] not in ARM_NOTIFIABLE_TIERS and fused["risk_tier"] != "low":
         return None
     return sender.send(fused)

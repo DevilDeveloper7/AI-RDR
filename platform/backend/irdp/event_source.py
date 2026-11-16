@@ -14,6 +14,7 @@ inotify watch.
 
 from __future__ import annotations
 
+import ipaddress
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import List, Optional
@@ -51,6 +52,41 @@ _X86_64_SYSCALL_NUM_TO_NAME = {
     "87": "unlink",
     "263": "unlinkat",
 }
+
+
+def _valid_ip_or_none(value: Optional[str]) -> Optional[str]:
+    """Real incident found live on airdr-detect (2026-11-14, ~16h detection
+    outage - irdp-poll.timer's checkpoint stuck at 01:54:44Z since the first
+    failure at 01:56:00Z): Wazuh's own decoder emits the literal sentinel
+    string "?" for `data.srcip`/`data.dstip` on alerts with no real network
+    context, which flowed straight through to RawEvent.src_ip/dest_ip and
+    then to ai-rdr-raw-wazuh-logs-*'s `src_ip` field (OpenSearch type `ip`) -
+    `mapper_parsing_exception: '?' is not an IP string literal`. Because
+    `OpenSearchEventWriter.flush()` deliberately raises on ANY bulk-item
+    failure (writer.py's own documented "never silently hide a partial
+    write failure" contract) and that raise happens before
+    `run_once()` advances the checkpoint, ONE poisoned document blocked the
+    checkpoint forever - every 10s retry re-read and re-scored the exact
+    same 1500-event batch (and never wrote any of it), compounding into 658
+    failed runs/hour.
+
+    Fixed at the single point every consumer of RawEvent.src_ip/dest_ip
+    shares (this constructor), not in normalize.py alone - `pipeline.py`'s
+    own threat-intel IP lookup (`ips = {raw.src_ip for raw in group ...}`)
+    reads the same field and would otherwise still look up the literal
+    string "?". Returns None for anything that isn't a real parseable IP -
+    same "visible gap, never a guess" convention as `_inotify_label_for`
+    above - rather than relaxing writer.py's intentional raise-on-partial-
+    failure policy, which exists to surface exactly this class of real data
+    bug instead of swallowing it.
+    """
+    if not value:
+        return None
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    return value
 
 
 @dataclass(frozen=True)
@@ -283,8 +319,8 @@ class RealWazuhEventSource(WazuhEventSource):
             rule_id=rule_id,
             mitre_technique=mitre_technique,
             process_name=process_name,
-            src_ip=data.get("srcip"),
-            dest_ip=data.get("dstip"),
+            src_ip=_valid_ip_or_none(data.get("srcip")),
+            dest_ip=_valid_ip_or_none(data.get("dstip")),
             raw_message=src.get("full_log"),
             event_id=hit.get("_id"),
             file_path=file_path if has_fs_detail else None,

@@ -81,6 +81,11 @@ svg.icon{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.5;s
 .tw td{padding:15px 22px;border-bottom:1px solid var(--hair);vertical-align:middle}
 .tw tr:last-child td{border-bottom:0}
 .tw tbody tr.row{cursor:pointer;transition:background .1s}.tw tbody tr.row:hover,.tw tbody tr.row:focus-visible{background:var(--row-hover)}
+/* Live Event Stream's jump-to-event target (AlertsPage.tsx's Detection
+   ID column links here with ?detection=...) - deliberately the warning
+   token, not danger/row-hover, so it reads as "you are here" rather
+   than restating the row's own severity. */
+.tw tbody tr.row-jump{background:color-mix(in srgb, var(--warning) 14%, var(--surface))}
 .tw tr.sel{background:var(--primary-red-light)!important}
 .tw td .sub{display:block;color:var(--text-secondary);font-family:var(--mono);font-size:var(--fs-xs);margin-top:1px}
 

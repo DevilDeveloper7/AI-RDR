@@ -91,6 +91,24 @@ def test_all_returns_every_hit_source(store):
     ]
 
 
+def test_all_requests_a_sort_by_created_at_desc(store):
+    # Real bug found live, 2026-11-16: this query had no `sort` at all, so
+    # once the real document count exceeded this method's own `size: 10000`
+    # cap (confirmed live: 13,002 real documents), which 10,000 came back
+    # was arbitrary - genuinely recent records (including a real, pending
+    # high-severity alert) could be entirely absent from the result while
+    # much older ones were included. Asserts the actual request body, not
+    # just the returned shape - that's exactly the gap that let the
+    # original bug ship unnoticed.
+    search_result = {"hits": {"hits": []}}
+    with patch("requests.Session.post", return_value=_fake_response(200, search_result)) as mock_post:
+        store.all()
+    _, kwargs = mock_post.call_args
+    assert kwargs["json"]["sort"] == [
+        {"created_at": {"order": "desc", "unmapped_type": "date", "missing": "_last"}}
+    ]
+
+
 def test_put_never_raises_on_http_error(store):
     # Never-raise fix, 2026-10-15 - this used to raise via a bare
     # raise_for_status() call (see ActionStore's own docstring for the

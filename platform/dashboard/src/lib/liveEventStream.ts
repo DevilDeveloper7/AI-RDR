@@ -18,6 +18,13 @@ export interface EventStreamRow {
   host: string;
   timestamp: string;
   description: string;
+  // Join key back to AlertsPage.tsx's own "Detection ID" column (same
+  // value, same id) - only set on the ML row that actually carries the
+  // score and the FUSE row it was fused into, since those are the only
+  // two stages a detection_id round-trips through. Lets a click on that
+  // column jump straight to the matching row here instead of just the
+  // page.
+  detectionId?: string;
 }
 
 // COLLECT vs RESP step-name split, confirmed directly against the real
@@ -27,7 +34,20 @@ export interface EventStreamRow {
 // playbooks today) - do not add it here without re-confirming it's
 // actually wired into a playbook.
 const COLLECT_STEPS = new Set(['snapshot_target', 'quarantine_file', 'lock_directory']);
-const RESP_STEPS = new Set(['isolate_host', 'terminate_process', 'block_ip_hash', 'update_policy', 'notify_and_open_case']);
+// freeze_process (task "automated process containment", 2026-11-16) added
+// here, not to COLLECT_STEPS - it's a containment/response action on the
+// offending process, same category as terminate_process, not evidence
+// collection. Appears on the fast-path PB-FAST-CONTAIN record's own RESP
+// row (backend/arm.py's _fast_contain_process()) alongside the ordinary
+// PB-01/PB-03 one for the same incident.
+const RESP_STEPS = new Set([
+  'isolate_host',
+  'terminate_process',
+  'freeze_process',
+  'block_ip_hash',
+  'update_policy',
+  'notify_and_open_case',
+]);
 
 const STEP_LABELS: Record<string, string> = {
   snapshot_target: 'Snapshot target',
@@ -35,6 +55,7 @@ const STEP_LABELS: Record<string, string> = {
   lock_directory: 'Lock directory',
   isolate_host: 'Isolate host',
   terminate_process: 'Terminate process',
+  freeze_process: 'Freeze process',
   block_ip_hash: 'Block IP/hash',
   update_policy: 'Update policy',
   notify_and_open_case: 'Notify & open case',
@@ -66,12 +87,23 @@ export function buildEventStreamRows(
     const ts = d['@timestamp'];
     if (!ts) continue; // no absolute time to sort by - see Detection.window_index's own docstring
     const host = d.host_id;
+    // detection_id (real gap found live, 2026-11-15): appended to the
+    // description, not just the row's own synthetic `id` above - an
+    // operator reading this feed needs to SEE a value they can match
+    // against the FUSE row's own "detection ..." suffix below (and
+    // against the Response screen's "Detection" field), not dig into
+    // devtools for it. Truncated the same way action_id already is
+    // elsewhere in this dashboard (AlertsPage.tsx/ResponsePage.tsx -
+    // `.slice(0, 10)`). Absent for a detection written before this field
+    // existed (Detection.detection_id's own docstring).
+    const detectionRef = d.detection_id ? ` [detection ${d.detection_id.slice(0, 10)}]` : '';
     rows.push({
       id: `ml-${host}-${d.process_id ?? 'none'}-${d.window_index}-${ts}`,
       stage: 'ML',
       host,
       timestamp: ts,
-      description: `Scoring window: ${d.predicted_label} (score ${fmtScore(d.anomaly_score)})`,
+      description: `Scoring window: ${d.predicted_label} (score ${fmtScore(d.anomaly_score)})${detectionRef}`,
+      detectionId: d.detection_id,
     });
     // M2's own parallel opinion (task m2-integration) - a second,
     // clearly-labeled row, never merged into the row above: it's a
@@ -128,12 +160,20 @@ export function buildEventStreamRows(
         description: `Correlation: ${t.detection_model.correlation.outcome} -> tier ${t.detection_model.tier}`,
       });
     } else if (t.risk_tier) {
+      // detection_id suffix matches the ML row's own "[detection ...]"
+      // tag above (same id, same truncation) - lets an operator trace
+      // this severity back to the exact scoring window that produced it.
+      // Absent for a trigger with no ml_detection at all (shouldn't
+      // happen on this non-honeyfile branch, but never assumed).
+      const fuseDetectionId = t.ml_detection?.detection_id ?? t.detection_id;
+      const detectionRef = fuseDetectionId ? ` [detection ${fuseDetectionId.slice(0, 10)}]` : '';
       rows.push({
         id: `fuse-${a.action_id}`,
         stage: 'FUSE',
         host,
         timestamp: triggerTs,
-        description: `Fused risk tier: ${t.risk_tier}`,
+        description: `Fused risk tier: ${t.risk_tier}${detectionRef}`,
+        detectionId: fuseDetectionId,
       });
     }
 

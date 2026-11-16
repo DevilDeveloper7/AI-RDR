@@ -55,6 +55,14 @@ class FakeHostController(HostController):
         self._snapshot_counter = 0
         self._backup_counter = 0
         self.fail_on: set = set()  # action names to raise on, for failure-path tests
+        # Task "automated process containment" (2026-11-16): whether
+        # freeze_process() reports a verified stop. True by default (the
+        # common case) - a test simulating an unsuccessful freeze (process
+        # already gone, didn't stop, etc.) sets this to False rather than
+        # using fail_on, since "freeze unsuccessful" is a normal False
+        # return, never an exception (see HostController.freeze_process()'s
+        # own docstring).
+        self.freeze_succeeds: bool = True
         # PathPredict test fixture (task 3.4): (host, path) -> entry names,
         # seeded by tests before calling list_directory(). Unseeded lookups
         # return [] rather than raising, matching a real empty directory.
@@ -71,6 +79,13 @@ class FakeHostController(HostController):
 
     def terminate_process(self, host, pid):
         self._record("terminate_process", host, pid)
+
+    def freeze_process(self, host, pid):
+        self._record("freeze_process", host, pid)
+        return self.freeze_succeeds
+
+    def unfreeze_process(self, host, pid):
+        self._record("unfreeze_process", host, pid)
 
     def block_ip_hash(self, host, value):
         self._record("block_ip_hash", host, value)
@@ -174,6 +189,20 @@ class FakeEventWriter(EventWriter):
         self.normalized_events.append(doc)
 
     def write_ml_detection(self, doc: Dict[str, Any]) -> None:
+        # Mirrors OpenSearchEventWriter's real `_id`-based upsert (task
+        # "async M2 enrichment", 2026-11-15): a second call for a
+        # detection_id already recorded here REPLACES that entry in place
+        # (pipeline.py's own M2-enrichment follow-up write for the SAME
+        # detection, once M2's async scoring resolves) rather than appending
+        # a duplicate - a doc missing detection_id (not a real caller today)
+        # always appends, matching the real writer's auto-generated-id
+        # fallback.
+        detection_id = doc.get("detection_id")
+        if detection_id is not None:
+            for i, existing in enumerate(self.ml_detections):
+                if existing.get("detection_id") == detection_id:
+                    self.ml_detections[i] = doc
+                    return
         self.ml_detections.append(doc)
 
 

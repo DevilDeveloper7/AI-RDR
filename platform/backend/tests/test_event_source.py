@@ -209,3 +209,51 @@ def test_syscheck_alert_never_sets_honey_file_rule_id():
     )
     assert raw.rule_id == "550"
     assert raw.honey_file_triggered is False
+
+
+# ---------------------------------------------------------------------------
+# src_ip/dest_ip sanitization - real incident found live on airdr-detect
+# (2026-11-14): Wazuh's own decoder emits the literal sentinel string "?" for
+# `data.srcip`/`data.dstip` on alerts with no real network context. Before
+# this fix that string flowed straight through to
+# ai-rdr-raw-wazuh-logs-*'s `src_ip` field (OpenSearch type `ip`), which
+# rejected it with mapper_parsing_exception - and because
+# OpenSearchEventWriter.flush() raises on ANY bulk-item failure, BEFORE
+# run_once() advances the checkpoint, this single poisoned document blocked
+# the checkpoint forever: every 10s retry re-read and re-scored the exact
+# same batch, never writing any of it, for ~16 hours straight (658 failed
+# runs in just the last hour of that outage) until fixed.
+# ---------------------------------------------------------------------------
+
+
+def _hit_with_ips(src_ip: str | None, dst_ip: str | None) -> dict:
+    hit = _hit(rule_id="5501", syscall="", file_name="", key="")
+    hit["_source"]["data"] = {"srcip": src_ip, "dstip": dst_ip}
+    return hit
+
+
+def test_sentinel_question_mark_src_ip_is_sanitized_to_none():
+    """The exact real-world value that caused the 2026-11-14 outage."""
+    raw = RealWazuhEventSource._hit_to_raw_event(_hit_with_ips(src_ip="?", dst_ip=None))
+    assert raw.src_ip is None
+
+
+def test_sentinel_question_mark_dest_ip_is_sanitized_to_none():
+    raw = RealWazuhEventSource._hit_to_raw_event(_hit_with_ips(src_ip=None, dst_ip="?"))
+    assert raw.dest_ip is None
+
+
+def test_valid_ipv4_src_ip_passes_through_unchanged():
+    raw = RealWazuhEventSource._hit_to_raw_event(_hit_with_ips(src_ip="10.20.0.64", dst_ip=None))
+    assert raw.src_ip == "10.20.0.64"
+
+
+def test_valid_ipv6_dest_ip_passes_through_unchanged():
+    raw = RealWazuhEventSource._hit_to_raw_event(_hit_with_ips(src_ip=None, dst_ip="::1"))
+    assert raw.dest_ip == "::1"
+
+
+def test_empty_string_and_missing_ip_fields_are_both_none():
+    raw = RealWazuhEventSource._hit_to_raw_event(_hit_with_ips(src_ip="", dst_ip=None))
+    assert raw.src_ip is None
+    assert raw.dest_ip is None

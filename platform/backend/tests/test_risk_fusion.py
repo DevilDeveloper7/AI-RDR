@@ -142,6 +142,28 @@ def test_fusion_line_reflects_no_signals():
     assert "no threat-intel match" in fused["fusion_line"]
 
 
+def test_detection_id_passes_through_from_ml_detection():
+    """Real gap found live (2026-11-15): the dashboard's live event
+    stream (raw detections, with their score) and its alerts list
+    (ARM ActionRecords, with their severity) had no shared field an
+    operator could join on - no way to find which specific detection a
+    given alert's severity actually came from. detection_id is stamped
+    onto the detection dict by pipeline.py (process_batch()) and must
+    flow through fuse() unchanged onto the flat ARM-payload shape, the
+    same way host_id/process_id already do."""
+    detection = _ml(anomaly_score=DEFAULT_THRESHOLD + 0.1)
+    detection["detection_id"] = "abc123"
+    fused = fuse(detection, NO_MATCH)
+    assert fused["detection_id"] == "abc123"
+
+
+def test_detection_id_is_none_when_ml_detection_is_none():
+    """Same None-on-absence convention as host_id/process_id above (e.g.
+    a honey-file-only trigger with no ML detection behind it at all)."""
+    fused = fuse(None, MATCH, honey_file_triggered=True)
+    assert fused["detection_id"] is None
+
+
 # ---------------------------------------------------------------------------
 # _arm_payload()'s ml_detection pass-through (task "human-feedback training
 # loop", 2026-10-15) - fuse() itself never sets this key (it's attached by
@@ -171,6 +193,41 @@ def test_arm_payload_omits_ml_detection_when_absent():
     payload = _arm_payload(fused)
 
     assert "ml_detection" not in payload
+
+
+# _arm_payload()'s detection_id pass-through (real gap found live,
+# 2026-11-15): fuse() itself DOES set this key (unlike ml_detection above -
+# see fuse()'s own "ARM trigger-payload fields" docstring), but a field
+# fuse() returns is NOT automatically forwarded by this whitelist function -
+# confirmed live, exactly this way: a real GonnaCry trigger's stored
+# ActionRecord had ml_detection.detection_id populated (travels as part of
+# the sub-object above) but the flat trigger.detection_id was None, because
+# _arm_payload() didn't know to copy it. This is why that gap needs its own
+# explicit test, not just "fuse() returns the right value" (test_risk_
+# fusion.py's own test_detection_id_passes_through_from_ml_detection) -
+# fuse() returning it correctly is necessary but not sufficient; it still
+# has to survive this whitelist to ever reach ARM.
+
+
+def test_arm_payload_forwards_detection_id_when_present():
+    detection = _ml(anomaly_score=DEFAULT_THRESHOLD + 0.1)
+    detection["detection_id"] = "abc123"
+    fused = fuse(detection, MATCH)
+
+    payload = _arm_payload(fused)
+
+    assert payload["detection_id"] == "abc123"
+
+
+def test_arm_payload_omits_detection_id_when_absent():
+    """Same omit-rather-than-null convention as indicator/ml_detection
+    above - a honey-file-only trigger with no ml_detection at all."""
+    fused = fuse(None, MATCH, honey_file_triggered=True)
+    assert fused["detection_id"] is None
+
+    payload = _arm_payload(fused)
+
+    assert "detection_id" not in payload
 
 
 def test_fusion_line_reflects_corroborated_match():
@@ -225,12 +282,19 @@ def test_low_routes_to_no_playbook_via_real_select_playbook():
 # ---------------------------------------------------------------------------
 
 
-def test_low_never_triggers_sender():
+def test_low_now_also_triggers_sender():
+    """Real gap found live, 2026-11-15: "low" used to be excluded from
+    ARM_NOTIFIABLE_TIERS entirely, so it never reached the sender at all -
+    not even to be logged. Every alert an operator ever saw was therefore
+    medium-or-above by construction, making "medium" look like a safe
+    floor. "low" now reaches the sender too (arm.py's handle_trigger()
+    creates a real, "logged"-status ActionRecord for it, never a playbook
+    execution - see that function's own updated behavior)."""
     sender = FakeTriggerSender()
     fused = fuse(_ml(anomaly_score=0.05), NO_MATCH)
     result = send_trigger_if_needed(fused, sender)
-    assert result is None
-    assert sender.sent == []
+    assert result is not None
+    assert sender.sent == [fused]
 
 
 def test_medium_high_critical_all_trigger_sender():
@@ -290,14 +354,19 @@ def test_in_process_trigger_sender_calls_handle_trigger_with_exact_arm_payload()
 
 
 def test_in_process_trigger_sender_honors_send_trigger_if_needed_gating():
+    """"low" now reaches the ARM sender too (see
+    test_low_now_also_triggers_sender's own docstring) - what used to be
+    gated out entirely here now reaches arm.handle_trigger() exactly like
+    every other tier."""
     arm = _FakeArm()
     sender = InProcessTriggerSender(arm)
 
     low = fuse(_ml(anomaly_score=0.05), NO_MATCH)
-    assert send_trigger_if_needed(low, sender) is None
-    assert arm.calls == []
+    result = send_trigger_if_needed(low, sender)
+    assert result is not None
+    assert len(arm.calls) == 1
 
     critical = fuse(_ml(anomaly_score=DEFAULT_THRESHOLD + 0.2), MATCH)
     result = send_trigger_if_needed(critical, sender)
     assert result is not None
-    assert len(arm.calls) == 1
+    assert len(arm.calls) == 2

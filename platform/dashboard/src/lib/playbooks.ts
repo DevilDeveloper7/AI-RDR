@@ -28,6 +28,13 @@ export const PLAYBOOK_DESCRIPTIONS: Record<string, string> = {
   // touching a honey file is deterministic, highest-confidence evidence.
   'PB-04':
     'Immediately isolates the host and opens a high-priority case for an analyst - touching a honey file is treated as confirmed malicious activity.',
+  // backend/arm.py's _fast_contain_process() (task "automated process
+  // containment", 2026-11-16) - a SEPARATE record from the main PB-01/
+  // PB-03 one for the same incident, never looked up in
+  // backend/playbooks.py's PLAYBOOKS dict (it builds its own 1-2-step
+  // result list directly, not via a Playbook.build_steps() sequence).
+  'PB-FAST-CONTAIN':
+    'Automatically froze the offending process (or terminated it if freezing failed) before any human review - separate from, and faster than, the full containment playbook above, which still requires approval.',
 };
 
 export function playbookDescription(playbookId: string | undefined): string | undefined {
@@ -41,6 +48,7 @@ export function playbookDescription(playbookId: string | undefined): string | un
 export const ACTION_STEP_LABELS: Record<string, string> = {
   isolate_host: 'Host isolated',
   terminate_process: 'Process terminated',
+  freeze_process: 'Process frozen',
   lock_directory: 'Directory locked',
   snapshot_target: 'Snapshot created',
   block_ip_hash: 'IP/hash blocked',

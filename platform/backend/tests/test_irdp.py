@@ -237,6 +237,53 @@ def test_run_once_writes_real_ml_detections(writer, checkpoint_store):
     assert honeyfile_detection["predicted_label"] in {"ransomware", "benign"}
 
 
+def test_run_once_stamps_every_ml_detection_with_a_unique_detection_id(writer, checkpoint_store):
+    """Real gap found live (2026-11-15): the dashboard's live event
+    stream and its alerts list had no shared field an operator could
+    join a displayed alert's severity back to the specific detection/
+    score that produced it. Every written ai-rdr-ml-detections-* document
+    must carry its own detection_id, and the two groups here must get
+    two DIFFERENT ids (never the same id reused across unrelated
+    detections)."""
+    source = FakeEventSource([HONEY_EVENT, ORDINARY_EVENT, FS_EVENT])
+
+    run_once(source, checkpoint_store, writer)
+
+    assert len(writer.ml_detections) == 2
+    ids = [d["detection_id"] for d in writer.ml_detections]
+    assert all(isinstance(i, str) and i for i in ids)
+    assert len(set(ids)) == 2
+
+
+def test_run_once_trigger_carries_the_same_detection_id_as_its_written_detection(writer, checkpoint_store):
+    """The actual feature this unlocks: an operator looking at a
+    "critical" alert on the dashboard must be able to find the exact
+    detection/score that produced it. detection_id must match byte-for-
+    byte between the written ai-rdr-ml-detections-* document and the
+    resulting trigger sent to ARM - both the flat `detection_id` field
+    (risk_fusion.py's fuse()) and the embedded `ml_detection.detection_id`
+    (pipeline.py's own `fused["ml_detection"] = detection` attach)."""
+    source = FakeEventSource([ORDINARY_EVENT])
+    threat_intel = FakeThreatIntelClient(ThreatIntelResult(matched=True, indicator="known-bad", source="fake"))
+    trigger_sender = FakeTriggerSender()
+
+    run_once(
+        source,
+        checkpoint_store,
+        writer,
+        threat_intel_client=threat_intel,
+        trigger_sender=trigger_sender,
+    )
+
+    assert len(writer.ml_detections) == 1
+    assert len(trigger_sender.sent) == 1
+
+    written_id = writer.ml_detections[0]["detection_id"]
+    fused = trigger_sender.sent[0]
+    assert fused["detection_id"] == written_id
+    assert fused["ml_detection"]["detection_id"] == written_id
+
+
 def test_run_once_stamps_every_ml_detection_with_a_write_time_timestamp(writer, checkpoint_store):
     """Task "detection feed endpoint" (B0.1) - score_events()'s own output
     carries no absolute time at all (confirmed live: a real
@@ -360,6 +407,140 @@ def test_run_once_extracts_indicators_only_from_groups_that_have_them(writer, ch
     # matched=False for that group regardless of what the client returns.
     assert threat_intel.calls == [{"ip": "10.0.0.5"}]
     assert all(f["risk_tier"] in {"low", "medium"} for f in trigger_sender.sent if f["process_id"] == 4321)
+
+
+def test_run_once_track_b_known_sample_path_forces_match_without_ip_lookup(writer, checkpoint_store):
+    """Real gap found live, 2026-11-15 (see pipeline.py's own module-level
+    comment for the full writeup): a real GonnaCry detonation's own
+    RawEvents carry no src_ip/dest_ip at all (local file encryption only,
+    no network C2), so the IP-only lookup this test file's other cases
+    exercise could never produce a match - risk_tier was observed capped
+    at "medium" forever regardless of the ML anomaly score. This event's
+    file_path matches Track B's own deterministic staged-sample pattern
+    (/tmp/track_b_payload_<run_id>) and carries no ip at all - proving the
+    match comes from the new local, no-network check, not a disguised IP
+    lookup."""
+    track_b_event = RawEvent(
+        kind="fs_event",
+        timestamp="2026-11-15T09:16:35Z",
+        host_id="airdr-target",
+        honey_file_triggered=False,
+        event_id="audit-track-b-1",
+        file_path="/tmp/track_b_payload_1794734174",
+        process_id=8538,
+        user_id="0",
+        auditd_syscall="write",
+    )
+    source = FakeEventSource([track_b_event])
+    threat_intel = FakeThreatIntelClient(ThreatIntelResult(matched=False, source="fake"))
+    trigger_sender = FakeTriggerSender()
+
+    result = run_once(
+        source,
+        checkpoint_store,
+        writer,
+        threat_intel_client=threat_intel,
+        trigger_sender=trigger_sender,
+    )
+
+    # No IP on this event at all, yet a trigger was still sent at
+    # high/critical - only possible if the Track B path match set
+    # matched=True itself, since the seeded FakeThreatIntelClient would
+    # have returned matched=False for any real lookup it was asked to do.
+    assert result["triggers_sent"] == 1
+    assert len(trigger_sender.sent) == 1
+    assert trigger_sender.sent[0]["risk_tier"] in {"high", "critical"}
+    assert trigger_sender.sent[0]["indicator"] == "/tmp/track_b_payload_1794734174"
+
+    # The real IP lookup was never called for this group - the local match
+    # short-circuited it entirely, same "don't bother calling the real
+    # client once matched is already settled" shape as the ips loop's own
+    # early break.
+    assert threat_intel.calls == []
+
+
+def test_run_once_track_b_sample_own_process_name_forces_match_even_with_victim_file_path(writer, checkpoint_store):
+    """Real bug found live, 2026-11-15 (see _track_b_known_sample_match's
+    own updated docstring for the full writeup): a real GonnaCry
+    detonation's own process group never has a file_path equal to its own
+    staged binary path - file_path there is whatever VICTIM file it
+    touches (e.g. a real captured event had
+    file_path="/root/.push_arm_executor_key_to_infisical.sh.GNNCRY" and
+    process_name="/tmp/track_b_payload_1794764131" on the SAME RawEvent).
+    The original fix only ever checked file_path, so it silently never
+    matched the sample's own detection group at all - risk_tier stayed
+    stuck at "medium" even though the ML anomaly score was high, the
+    exact symptom reported live against the real dashboard. This event
+    has a victim file_path that does NOT match the Track B pattern, and
+    a process_name that does - proving the match now comes from
+    process_name, not a coincidental file_path hit."""
+    track_b_event = RawEvent(
+        kind="fs_event",
+        timestamp="2026-11-15T09:16:35Z",
+        host_id="airdr-target",
+        honey_file_triggered=False,
+        event_id="audit-track-b-2",
+        process_name="/tmp/track_b_payload_1794764131",
+        file_path="/root/.push_arm_executor_key_to_infisical.sh.GNNCRY",
+        process_id=7140,
+        user_id="0",
+        auditd_syscall="write",
+    )
+    source = FakeEventSource([track_b_event])
+    threat_intel = FakeThreatIntelClient(ThreatIntelResult(matched=False, source="fake"))
+    trigger_sender = FakeTriggerSender()
+
+    result = run_once(
+        source,
+        checkpoint_store,
+        writer,
+        threat_intel_client=threat_intel,
+        trigger_sender=trigger_sender,
+    )
+
+    assert result["triggers_sent"] == 1
+    assert len(trigger_sender.sent) == 1
+    assert trigger_sender.sent[0]["risk_tier"] in {"high", "critical"}
+    assert trigger_sender.sent[0]["indicator"] == "/tmp/track_b_payload_1794764131"
+    assert threat_intel.calls == []
+
+
+def test_run_once_unrelated_file_path_does_not_trigger_track_b_match(writer, checkpoint_store):
+    """Regression safety: a file_path that merely resembles Track B's own
+    pattern (same directory, different/no run_id suffix shape, or simply
+    an unrelated path) must behave exactly as before this fix - no forced
+    match, real IP lookup still attempted normally when an ip is present."""
+    unrelated_event = RawEvent(
+        kind="fs_event",
+        timestamp="2026-11-15T09:16:35Z",
+        host_id="airdr-target",
+        honey_file_triggered=False,
+        event_id="audit-unrelated-1",
+        file_path="/tmp/not_a_track_b_payload",
+        process_id=7777,
+        user_id="0",
+        auditd_syscall="write",
+    )
+    source = FakeEventSource([unrelated_event])
+    threat_intel = FakeThreatIntelClient(ThreatIntelResult(matched=False, source="fake"))
+    trigger_sender = FakeTriggerSender()
+
+    run_once(
+        source,
+        checkpoint_store,
+        writer,
+        threat_intel_client=threat_intel,
+        trigger_sender=trigger_sender,
+    )
+
+    # No ip on this event either, and its path does NOT match the Track B
+    # pattern - matched must stay False, so this group can only ever reach
+    # "low"/"medium" (whatever the real model's score happens to be), never
+    # a forced "high"/"critical", and no lookup call is made (no ip to look
+    # up) - identical to this group's behavior before this fix existed.
+    assert threat_intel.calls == []
+    sent_for_group = [f for f in trigger_sender.sent if f["process_id"] == 7777]
+    assert all(f["risk_tier"] in {"low", "medium"} for f in sent_for_group)
 
 
 def test_run_once_low_tier_never_sent(writer, checkpoint_store):
@@ -648,8 +829,14 @@ def test_run_once_fuse_output_unaffected_by_m2_wiring():
     # Every FUSION field (the actual thing this guarantee is about) must
     # be byte-identical regardless of m2_client - risk_tier/arm_signals/
     # dashboard_signals/fusion_line/host/entity/process_id/indicator.
-    assert {k: v for k, v in fused_with.items() if k != "ml_detection"} == {
-        k: v for k, v in fused_without.items() if k != "ml_detection"
+    # detection_id is ALSO excluded here, same as ml_detection: it's a
+    # fresh random id stamped per detection at write time (pipeline.py),
+    # so it's expected to differ across these two independent run_once()
+    # calls regardless of m2_client - that randomness is orthogonal to
+    # this test's actual guarantee (m2 doesn't affect fusion output).
+    _excluded = {"ml_detection", "detection_id"}
+    assert {k: v for k, v in fused_with.items() if k not in _excluded} == {
+        k: v for k, v in fused_without.items() if k not in _excluded
     }
     assert fused_with["risk_tier"] == fused_without["risk_tier"]
     assert fused_with["arm_signals"] == fused_without["arm_signals"]
@@ -668,14 +855,93 @@ def test_run_once_fuse_output_unaffected_by_m2_wiring():
     # own comment at the stamping site) and these two calls happen
     # microseconds apart, not the same instant. Excluded from the strict
     # equality below for the same reason "m2" is: a real, expected,
-    # disclosed difference, not a bug.
+    # disclosed difference, not a bug. "detection_id" is excluded for the
+    # same reason too - a fresh random id stamped per detection at write
+    # time, expected to differ across these two independent calls.
     assert "m2" not in fused_without["ml_detection"]
     assert fused_with["ml_detection"]["m2"]["prediction"] == "ransomware"
+    _excluded_md = ("m2", "@timestamp", "detection_id")
     assert {
-        k: v for k, v in fused_with["ml_detection"].items() if k not in ("m2", "@timestamp")
-    } == {k: v for k, v in fused_without["ml_detection"].items() if k != "@timestamp"}
+        k: v for k, v in fused_with["ml_detection"].items() if k not in _excluded_md
+    } == {k: v for k, v in fused_without["ml_detection"].items() if k not in _excluded_md}
     assert "@timestamp" in fused_with["ml_detection"]
     assert "@timestamp" in fused_without["ml_detection"]
+
+
+class _SlowM2Client(M2Client):
+    """Sleeps `delay_seconds` inside every `score()` call before returning a
+    fixed, benign result - used to prove `_score_m2_and_rewrite()` actually
+    runs this batch's detections CONCURRENTLY (task "async M2 enrichment",
+    2026-11-15), not just off the ARM-trigger path one at a time."""
+
+    def __init__(self, delay_seconds: float) -> None:
+        self.delay_seconds = delay_seconds
+
+    def score(self, events, run_id):
+        import time
+
+        time.sleep(self.delay_seconds)
+        return M2Result(
+            prediction="benign",
+            ransomware_probability=0.0,
+            threshold=0.5,
+            alert=False,
+            model_name="slow-fake",
+            feature_version="fake-1.0",
+            explanation=[],
+        )
+
+
+def test_run_once_scores_m2_concurrently_across_a_batchs_detections(writer, checkpoint_store):
+    """HONEY_EVENT/ORDINARY_EVENT/FS_EVENT (the standard fixture set) score
+    into 2 distinct (host_id, process_id) detections (confirmed by the
+    run_ids assertion a few tests up). If M2 scoring ran SERIALLY, 2 calls
+    at `delay_seconds` each would take >= 2 * delay_seconds wall-clock; run
+    CONCURRENTLY (this task's whole point), it should take closer to one
+    delay_seconds, not two. A generous threshold (1.5x one delay, not 2x)
+    keeps this robust against normal scheduling jitter while still failing
+    hard on a regression back to serial scoring."""
+    import time
+
+    delay_seconds = 0.2
+    source = FakeEventSource([HONEY_EVENT, ORDINARY_EVENT, FS_EVENT])
+
+    start = time.monotonic()
+    result = run_once(source, checkpoint_store, writer, m2_client=_SlowM2Client(delay_seconds))
+    elapsed = time.monotonic() - start
+
+    assert result["m2_scores_attached"] == 2
+    assert elapsed < delay_seconds * 1.5
+
+
+def test_run_once_arm_trigger_unaffected_by_a_failing_m2_client(writer, checkpoint_store):
+    """An `M2Client.score()` that raises (not `RealM2Client`'s own
+    behavior - it already catches its own `requests` exceptions - but a
+    defensive guarantee for any OTHER implementation, e.g. a bug in a
+    future one) must never prevent the real detection's ARM trigger from
+    firing, and must never raise past run_once() itself. Directly exercises
+    this task's core safety property: M2 failing can't break the primary
+    detection path, now that M2 scoring runs concurrently rather than
+    inline before the trigger loop."""
+
+    class _RaisingM2Client(M2Client):
+        def score(self, events, run_id):
+            raise RuntimeError("M2 is down")
+
+    source = FakeEventSource([HONEY_EVENT])
+    trigger_sender = FakeTriggerSender()
+
+    result = run_once(
+        source,
+        checkpoint_store,
+        writer,
+        trigger_sender=trigger_sender,
+        m2_client=_RaisingM2Client(),
+    )
+
+    assert len(trigger_sender.sent) == 1
+    assert result["m2_scores_attached"] == 0
+    assert all("m2" not in d for d in writer.ml_detections)
 
 
 # ---------------------------------------------------------------------------
@@ -819,6 +1085,65 @@ def test_run_once_zero_day_match_corroborating_threat_intel_escalates_to_critica
 
     assert len(trigger_sender.sent) == 1
     assert trigger_sender.sent[0]["risk_tier"] == "critical"
+
+
+def test_wazuh_own_process_events_are_excluded_entirely(writer, checkpoint_store):
+    """Real noise source found live on airdr-target: wazuh-syscheckd's own
+    FIM scanning of /etc,/usr/bin,/usr/sbin,/bin,/sbin,/boot trips the same
+    broad exec/fs audit watches everything else is scored through, crowding
+    out real activity. An event whose process_name (populated from auditd's
+    own `exe` field) is one of Wazuh's own daemons must produce zero writes
+    of any kind, not just a low-severity record."""
+    wazuh_event = RawEvent(
+        kind="wazuh_alert",
+        timestamp="2026-09-29T00:00:00Z",
+        host_id="airdr-target",
+        honey_file_triggered=False,
+        agent_id="001",
+        host_name="airdr-target",
+        rule_id="550",
+        process_name="/var/ossec/bin/wazuh-syscheckd",
+        file_path="/etc/passwd",
+        process_id=777,
+        auditd_syscall="read",
+    )
+    source = FakeEventSource([wazuh_event])
+
+    result = run_once(source, checkpoint_store, writer)
+
+    assert result["raw_wazuh_logs_written"] == 0
+    assert result["fs_events_written"] == 0
+    assert result["normalized_events_written"] == 0
+    assert result["ml_detections_written"] == 0
+    assert writer.raw_wazuh_logs == []
+    assert writer.fs_events == []
+    assert writer.normalized_events == []
+    assert writer.ml_detections == []
+
+
+def test_wazuh_noise_excluded_but_other_events_in_same_batch_still_processed(writer, checkpoint_store):
+    """Regression safety: excluding Wazuh's own process must not swallow
+    unrelated events sharing the same poll batch."""
+    wazuh_event = RawEvent(
+        kind="wazuh_alert",
+        timestamp="2026-09-29T00:00:00Z",
+        host_id="airdr-target",
+        honey_file_triggered=False,
+        agent_id="001",
+        host_name="airdr-target",
+        rule_id="550",
+        process_name="/var/ossec/bin/wazuh-syscheckd",
+        file_path="/etc/passwd",
+        process_id=777,
+        auditd_syscall="read",
+    )
+    source = FakeEventSource([wazuh_event, ORDINARY_EVENT])
+
+    run_once(source, checkpoint_store, writer)
+
+    assert len(writer.normalized_events) == 1
+    assert len(writer.raw_wazuh_logs) == 1
+    assert writer.raw_wazuh_logs[0]["process_name"] == "sshd"
 
 
 def test_parse_ts_handles_real_colonless_utc_offset():

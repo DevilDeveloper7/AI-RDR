@@ -162,3 +162,153 @@ def test_isolation_checker_never_consulted_when_probe_already_succeeds():
     siem_row = next(r for r in results if r["id"] == "airdr-siem")
     assert siem_row["status"] == "reachable"
     assert checker.calls == []
+
+
+# --- ARM-isolation detection (2026-11-16) -----------------------------------
+# Deliberately a completely separate dependency/code path from the Proxmox
+# isolation_checker tests above - no Proxmox awareness at all, see
+# _find_active_arm_isolation's own docstring for why ARM's own isolate_host
+# never makes the TCP probe above fail in the first place.
+
+
+def _socket_always_connects():
+    class _FakeSocket:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    return patch("socket.create_connection", return_value=_FakeSocket())
+
+
+def test_arm_isolation_action_id_is_none_without_an_action_lister():
+    # No action_lister passed (every caller before this task) -> zero
+    # behavior change.
+    with _socket_always_connects():
+        results = LocalHostHealthReader().get_host_health()
+    target_row = next(r for r in results if r["id"] == "airdr-target")
+    assert target_row["arm_isolation_action_id"] is None
+
+
+def test_arm_isolation_action_id_set_for_an_active_executed_isolate_host():
+    actions = [
+        {
+            "action_id": "abc123",
+            "host": "airdr-target",
+            "status": "executed",
+            "created_at": "2026-11-16T10:00:00+00:00",
+            "results": [{"action": "isolate_host", "status": "success"}],
+        }
+    ]
+    with _socket_always_connects():
+        results = LocalHostHealthReader(action_lister=lambda: actions).get_host_health()
+    target_row = next(r for r in results if r["id"] == "airdr-target")
+    # Reachable (ARM's own isolate_host keeps SSH open) AND flagged - the
+    # whole point of this field being independent of `status`.
+    assert target_row["status"] == "reachable"
+    assert target_row["arm_isolation_action_id"] == "abc123"
+
+
+def test_arm_isolation_action_id_none_once_undone():
+    actions = [
+        {
+            "action_id": "abc123",
+            "host": "airdr-target",
+            "status": "undone",
+            "created_at": "2026-11-16T10:00:00+00:00",
+            "results": [{"action": "isolate_host", "status": "success"}],
+        }
+    ]
+    with _socket_always_connects():
+        results = LocalHostHealthReader(action_lister=lambda: actions).get_host_health()
+    target_row = next(r for r in results if r["id"] == "airdr-target")
+    assert target_row["arm_isolation_action_id"] is None
+
+
+def test_arm_isolation_action_id_none_when_isolate_host_step_itself_failed():
+    actions = [
+        {
+            "action_id": "abc123",
+            "host": "airdr-target",
+            "status": "executed",
+            "created_at": "2026-11-16T10:00:00+00:00",
+            "results": [{"action": "isolate_host", "status": "failed"}],
+        }
+    ]
+    with _socket_always_connects():
+        results = LocalHostHealthReader(action_lister=lambda: actions).get_host_health()
+    target_row = next(r for r in results if r["id"] == "airdr-target")
+    assert target_row["arm_isolation_action_id"] is None
+
+
+def test_arm_isolation_action_id_picks_the_most_recent_candidate():
+    actions = [
+        {
+            "action_id": "older",
+            "host": "airdr-target",
+            "status": "executed",
+            "created_at": "2026-11-16T09:00:00+00:00",
+            "results": [{"action": "isolate_host", "status": "success"}],
+        },
+        {
+            "action_id": "newer",
+            "host": "airdr-target",
+            "status": "executed",
+            "created_at": "2026-11-16T11:00:00+00:00",
+            "results": [{"action": "isolate_host", "status": "success"}],
+        },
+    ]
+    with _socket_always_connects():
+        results = LocalHostHealthReader(action_lister=lambda: actions).get_host_health()
+    target_row = next(r for r in results if r["id"] == "airdr-target")
+    assert target_row["arm_isolation_action_id"] == "newer"
+
+
+def test_arm_isolation_action_id_scoped_to_the_right_host():
+    actions = [
+        {
+            "action_id": "abc123",
+            "host": "airdr-siem",
+            "status": "executed",
+            "created_at": "2026-11-16T10:00:00+00:00",
+            "results": [{"action": "isolate_host", "status": "success"}],
+        }
+    ]
+    with _socket_always_connects():
+        results = LocalHostHealthReader(action_lister=lambda: actions).get_host_health()
+    target_row = next(r for r in results if r["id"] == "airdr-target")
+    siem_row = next(r for r in results if r["id"] == "airdr-siem")
+    assert target_row["arm_isolation_action_id"] is None
+    assert siem_row["arm_isolation_action_id"] == "abc123"
+
+
+def test_arm_isolation_never_checked_for_proxmox_node_targets():
+    # isolate_host is a VM-guest concept - a Proxmox node has no entity of
+    # its own ARM could have isolated.
+    actions = [
+        {
+            "action_id": "abc123",
+            "host": "pve-node-1",
+            "status": "executed",
+            "created_at": "2026-11-16T10:00:00+00:00",
+            "results": [{"action": "isolate_host", "status": "success"}],
+        }
+    ]
+    with _socket_always_connects():
+        results = LocalHostHealthReader(action_lister=lambda: actions).get_host_health()
+    node_row = next(r for r in results if r["id"] == "pve-node-1")
+    assert node_row["arm_isolation_action_id"] is None
+
+
+def test_arm_isolation_action_lister_failure_degrades_cleanly():
+    # Never-raise discipline: the lister itself blowing up must not break
+    # the whole Hosts screen.
+    def _boom():
+        raise RuntimeError("OpenSearch is down")
+
+    with _socket_always_connects():
+        results = LocalHostHealthReader(action_lister=_boom).get_host_health()
+    target_row = next(r for r in results if r["id"] == "airdr-target")
+    assert target_row["arm_isolation_action_id"] is None
+    assert target_row["status"] == "reachable"

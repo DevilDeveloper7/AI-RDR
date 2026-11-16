@@ -59,12 +59,30 @@ class _FakeStream:
         return self._data
 
 
+class _FakeTransport:
+    """Stand-in for `paramiko.Transport` - only the one method
+    `SSHHostController._is_alive()` actually calls."""
+
+    def __init__(self, active: bool = True):
+        self._active = active
+
+    def is_active(self):
+        return self._active
+
+
 class FakeSSHClient:
     """Stand-in for `paramiko.SSHClient`.
 
     `default_output` is an (stdout: str, exit_status: int, stderr: str)
     tuple used for every `exec_command()` call unless `exec_side_effects`
     has a queued override (an `Exception` instance to raise, consumed once).
+
+    `get_transport()` returns a live `_FakeTransport` by default (so every
+    test that doesn't care about liveness behaves exactly as if this check
+    didn't exist) - a test that DOES care sets `.transport` directly
+    (`None`, or a `_FakeTransport(active=False)`) after the client is
+    created, matching this file's existing "mutate the client after
+    creation" convention for `exec_side_effects`/`default_output`.
     """
 
     def __init__(self):
@@ -73,6 +91,7 @@ class FakeSSHClient:
         self.closed = False
         self.default_output = ("", 0, "")
         self.exec_side_effects: list[Exception] = []
+        self.transport = _FakeTransport(active=True)
 
     def set_missing_host_key_policy(self, policy):
         pass
@@ -87,6 +106,9 @@ class FakeSSHClient:
                 timeout=timeout,
             )
         )
+
+    def get_transport(self):
+        return self.transport
 
     def exec_command(self, command, timeout=None):
         self.exec_calls.append(command)
@@ -379,6 +401,53 @@ def test_reconnect_on_other_connection_level_exceptions(controller, fake_ssh, ex
 
     assert result == ""
     assert len(fake_ssh.clients) == 2
+
+
+def test_reconnects_proactively_when_cached_transport_is_none(controller, fake_ssh):
+    # Real bug found live, 2026-11-16 (the exact scenario: airdr-target was
+    # rebooted by a detonation-cycle rollback between two calls, and the
+    # next SSHHostController call reused the now-dead cached client).
+    # paramiko's real exec_command() raises a plain AttributeError
+    # ('NoneType' object has no attribute 'open_session') when the
+    # transport is gone - NOT one of `connection_errors`, so it would
+    # propagate uncaught if this check didn't exist. Proactive, so the
+    # dead client's exec_command() is never even attempted.
+    controller._exec("airdr-target", "first")
+    first_client = fake_ssh.clients[0]
+    first_client.transport = None
+
+    result = controller._exec("airdr-target", "second")
+
+    assert result == ""
+    assert first_client.exec_calls == ["first"]  # "second" never attempted on the dead client
+    assert first_client.closed is True
+    assert len(fake_ssh.clients) == 2
+    assert fake_ssh.clients[1].exec_calls == ["second"]
+
+
+def test_reconnects_proactively_when_cached_transport_is_inactive(controller, fake_ssh):
+    controller._exec("airdr-target", "first")
+    first_client = fake_ssh.clients[0]
+    first_client.transport = _FakeTransport(active=False)
+
+    result = controller._exec("airdr-target", "second")
+
+    assert result == ""
+    assert first_client.exec_calls == ["first"]
+    assert len(fake_ssh.clients) == 2
+    assert fake_ssh.clients[1].exec_calls == ["second"]
+
+
+def test_does_not_reconnect_when_cached_transport_is_alive(controller, fake_ssh):
+    # Negative case for the liveness check itself - a healthy cached
+    # connection must still be reused exactly as before this fix
+    # (test_connection_reused_across_calls's own guarantee, re-asserted
+    # here specifically against the new code path that could regress it).
+    controller._exec("airdr-target", "first")
+    controller._exec("airdr-target", "second")
+
+    assert len(fake_ssh.clients) == 1
+    assert fake_ssh.clients[0].exec_calls == ["first", "second"]
 
 
 def test_two_different_hosts_get_independent_connections(controller, fake_ssh):

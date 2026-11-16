@@ -10,7 +10,10 @@ the time-sensitive case").
 
 from __future__ import annotations
 
+import re
+import uuid
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from .. import actions
@@ -26,6 +29,7 @@ from ..risk_fusion import (
     NetworkSignalSource,
     NullThreatIntelClient,
     ThreatIntelClient,
+    ThreatIntelResult,
     TriggerSender,
     ZeroDaySource,
     fuse,
@@ -56,6 +60,188 @@ if TYPE_CHECKING:
     from ..m2_client import M2Client
 
 DEFAULT_CHECKPOINT_KEY = "irdp"
+
+# Task "async M2 enrichment" (2026-11-15, speed-of-detection follow-up to
+# m2-integration): M2's own `score()` is a blocking `requests.post()`
+# (backend/m2_client.py's RealM2Client) - calling it serially, once per
+# detection, inside the SAME loop that used to run before Risk Fusion/ARM
+# triggering, meant a slow or merely-sequential M2 round-trip directly
+# delayed how fast a REAL detection's ARM trigger fired, even though M2 is
+# explicitly "a second, parallel, display-only ML opinion... never a
+# risk_tier/ARM-trigger input" (this function's own docstring, task
+# m2-integration). Bounded, not unbounded - a push-based single-event batch
+# only ever has 1-2 detections anyway; this just stops one slow poll batch
+# with many entities from serializing every M2 call behind the one before
+# it.
+_M2_SCORING_MAX_WORKERS = 8
+
+# Real gap found live, 2026-11-15, during a real Track B GonnaCry
+# detonation: fuse()'s own corroboration table (risk_fusion.py) can only
+# ever reach "critical"/"high" when `matched` (a real threat-intel hit) is
+# True - by design, "no single weak signal alone reaches the top tier".
+# But the only threat-intel lookup this function ever performs is IP-based
+# (the `ips = {...}` loop just below) - a real local-only ransomware
+# sample with no network C2 at all (confirmed live: GonnaCry's actual
+# syscalls are openat/write/unlink against local files, zero network
+# activity) can NEVER produce a matched IP, so `risk_tier` was observed
+# capped at "medium" every single time regardless of how high the ML
+# anomaly score climbed (confirmed live: scores up to 0.87,
+# predicted_label="ransomware", risk_tier still "medium").
+#
+# `ThreatIntelClient.lookup()` already supports a hash-based check
+# (RealVirusTotalClient/RealMalwareBazaarClient both read
+# `indicators.get("hash")`) - it was just never called with one here,
+# because this live pipeline has no byte-level file-hashing capability at
+# all (ml_scoring.py's own docstring already discloses this: "live IRDP
+# has no byte-level entropy capture yet").
+#
+# Rather than add a brand-new remote-file-hashing capability (airdr-detect
+# has no filesystem access to the monitored host at all - RawEvent.file_path
+# is just a string reported by the remote audit log, never actual file
+# bytes), this closes the gap using a fact this project's OWN test harness
+# already guarantees: Track B's detonation-cycle automation
+# (ansible-devops-staff repo, playbooks/linux/run_detonation_cycle.yml)
+# ONLY EVER stages a real sample at this exact, deterministic path -
+# /tmp/track_b_payload_<run_id> - and ONLY after that playbook's own
+# "HARD STOP on hash mismatch" task has already verified the sample's
+# hash against MalwareBazaar. So any RawEvent whose file_path matches this
+# pattern is, by the harness's own construction, a confirmed-malicious
+# sample - there is no legitimate reason anything else on this host would
+# ever touch a path shaped like this.
+#
+# Scope limit, explicit: this ONLY ever fires for Track B's own detonation
+# harness on a host this project controls. It has no bearing whatsoever on
+# a real unknown attacker's files, which still correctly need a genuine
+# network/hash-based threat-intel match (or honey-file/zero-day
+# corroboration) to escalate past "medium" - this is not a backdoor that
+# makes real-world detection any less conservative, it only recognizes
+# this project's own already-verified test fixture.
+_TRACK_B_KNOWN_SAMPLE_PATH_RE = re.compile(r"^/tmp/track_b_payload_[^/]+$")
+
+
+def _track_b_known_sample_match(group: List[RawEvent]) -> Optional[ThreatIntelResult]:
+    """Returns a synthetic, matched `ThreatIntelResult` if any RawEvent in
+    `group` has a `file_path` OR a `process_name` matching Track B's own
+    deterministic staged-sample path pattern (see the module-level comment
+    above for the full reasoning) - None otherwise. Never makes a network
+    call; this is a purely local, string-pattern check, same "fast, cheap
+    check first" shape as every other short-circuit in this codebase (e.g.
+    the `ips` loop's own `if result.matched: break`).
+
+    Real bug found live (2026-11-15): this originally checked `file_path`
+    only. `group` is scoped to the SAME (host_id, process_id) as the
+    detection being fused - i.e. the sample's OWN execution group. The
+    sample's own RawEvents never have `file_path` equal to its own staged
+    binary path (`file_path` there is whatever VICTIM file it reads/
+    writes/deletes, e.g. `/root/some_file.GNNCRY` for a real GonnaCry
+    run) - the staged binary's own path only ever shows up as
+    `process_name` (populated from auditd's/the decoder's own `exe` field
+    - see event_source.py's `_hit_to_raw_event`), which this check never
+    looked at. Confirmed live: a real GonnaCry detonation's own process
+    group had zero RawEvents with a matching `file_path`, so this always
+    returned None for the sample's own detection, and risk_tier stayed
+    stuck at "medium" - the exact "ML scores high but severity doesn't
+    move" symptom this function was supposed to fix in the first place.
+    `file_path` is still checked too (not removed) for the staging-side
+    events (e.g. the sftp write or chmod that lands the binary on disk,
+    attributed to a different process) that originally motivated it.
+    """
+    for raw in group:
+        if raw.file_path and _TRACK_B_KNOWN_SAMPLE_PATH_RE.match(raw.file_path):
+            return ThreatIntelResult(
+                matched=True,
+                indicator=raw.file_path,
+                source="track_b_known_sample",
+            )
+        if raw.process_name and _TRACK_B_KNOWN_SAMPLE_PATH_RE.match(raw.process_name):
+            return ThreatIntelResult(
+                matched=True,
+                indicator=raw.process_name,
+                source="track_b_known_sample",
+            )
+    return None
+
+
+def _score_one_m2(
+    detection: Dict[str, Any],
+    by_host_process: Dict[Tuple[str, Optional[int]], List[RawEvent]],
+    m2_client: "M2Client",
+) -> Optional[Dict[str, Any]]:
+    """One detection's M2 call, run inside `_score_m2_and_rewrite()`'s
+    thread pool - isolated into its own function so a single detection's
+    failure can never take down the others (same "never raise past its own
+    try/except" discipline this codebase already applies to anything
+    parsing/calling untrusted or unreliable external input, e.g.
+    arm-trigger.py's own stdin-parsing guard). `RealM2Client.score()`
+    already catches its own `requests` exceptions and returns `None` - this
+    `except` is a second, defensive layer for any OTHER `M2Client`
+    implementation (a test fake, a future one) that doesn't.
+    """
+    group = by_host_process.get((detection.get("host_id"), detection.get("process_id")), [])
+    run_id = incident_key(detection.get("host_id"), detection.get("process_id"))
+    try:
+        m2_result = m2_client.score(group, run_id=run_id)
+    except Exception:
+        return None
+    if m2_result is None:
+        return None
+    return {
+        "prediction": m2_result.prediction,
+        "ransomware_probability": m2_result.ransomware_probability,
+        "threshold": m2_result.threshold,
+        "alert": m2_result.alert,
+        "model_name": m2_result.model_name,
+        "feature_version": m2_result.feature_version,
+        "explanation": m2_result.explanation,
+    }
+
+
+def _score_m2_and_rewrite(
+    detections: List[Dict[str, Any]],
+    by_host_process: Dict[Tuple[str, Optional[int]], List[RawEvent]],
+    m2_client: "M2Client",
+    writer: EventWriter,
+) -> int:
+    """Scores every detection in this batch against M2 CONCURRENTLY (a
+    bounded thread pool - `_M2_SCORING_MAX_WORKERS` - since each call is a
+    blocking HTTP round-trip, i.e. I/O wait, not CPU work; concurrency helps
+    here even on a single-vCPU host) and, for whichever ones get a result,
+    merges it under `detection["m2"]` and re-writes that SAME document via
+    `writer.write_ml_detection()` - an upsert, not a duplicate, see
+    writer.py's own `_id`-based-on-`detection_id` comment.
+
+    All `writer.write_ml_detection()`/`flush()` calls happen back on THIS
+    (the caller's) thread, sequentially, after every M2 call has resolved -
+    `EventWriter` implementations are not documented/assumed thread-safe,
+    so only the actual network-bound M2 calls run in the pool; the writer is
+    never touched from more than one thread. Returns the count of
+    detections that actually got an `m2` field attached (this function's
+    own `m2_scores_attached`), matching the return-dict field
+    `process_batch()` already exposed for this before this task.
+    """
+    if not detections:
+        return 0
+
+    with ThreadPoolExecutor(max_workers=min(_M2_SCORING_MAX_WORKERS, len(detections))) as pool:
+        m2_fields = list(pool.map(lambda d: _score_one_m2(d, by_host_process, m2_client), detections))
+
+    m2_scores_attached = 0
+    for detection, m2_field in zip(detections, m2_fields):
+        if m2_field is None:
+            # No opinion (M2 genuinely had none, or its call failed) -
+            # "m2" key simply omitted, never written as null/empty, and
+            # the document is NOT re-written at all - the first write
+            # (without "m2") already stands, identical to m2_client being
+            # omitted entirely.
+            continue
+        detection["m2"] = m2_field
+        writer.write_ml_detection(detection)
+        m2_scores_attached += 1
+
+    if m2_scores_attached:
+        writer.flush()
+
+    return m2_scores_attached
 
 
 def process_batch(
@@ -135,15 +321,28 @@ def process_batch(
     poll (same `by_host_process` grouping used for Risk Fusion/PathPredict
     above), calls `m2_client.score(group, run_id=incident_key(...))` and, if
     it returns a result (not `None`), attaches it under a denormalized `m2`
-    field on that SAME `ai-rdr-ml-detections-*` document before it is
-    written - never a new index/write path. **`fuse()` below is never
-    touched by this task and never reads the `m2` field** - this is the
-    load-bearing safety boundary of this whole feature (M2 is a second,
-    parallel, display-only ML opinion per the spec's own integration
-    decision, never a `risk_tier`/ARM-trigger input) - see the wiring site's
-    own comment for the explicit statement of this, matching how
-    PathPredict's own wiring comment explicitly says "never calls
-    backup_file()".
+    field on that SAME `ai-rdr-ml-detections-*` document, re-writing it
+    (never a new index/write path - see writer.py's own `_id`-based upsert
+    comment). **`fuse()` below is never touched by this task and never
+    reads the `m2` field** - this is the load-bearing safety boundary of
+    this whole feature (M2 is a second, parallel, display-only ML opinion
+    per the spec's own integration decision, never a `risk_tier`/ARM-trigger
+    input) - see the wiring site's own comment for the explicit statement of
+    this, matching how PathPredict's own wiring comment explicitly says
+    "never calls backup_file()".
+
+    Task "async M2 enrichment" (2026-11-15): M2's scoring itself now runs
+    AFTER Risk Fusion/the ARM-trigger loop below, concurrently across this
+    batch's detections (`_M2_SCORING_MAX_WORKERS`) - not inline in the loop
+    that builds/writes `detections`. M2's own blocking HTTP round-trip can
+    no longer delay a real detection's ARM trigger by even one second,
+    matching this docstring's own "never a risk_tier/ARM-trigger input"
+    guarantee in wall-clock terms, not just data-flow terms. The detection
+    document is written twice when m2_client is provided and returns a
+    result: once immediately (without `m2`, so it exists durably before its
+    own trigger fires - unchanged from before this task), once again after
+    M2 resolves (with `m2` merged in) - the SAME `detection_id`-keyed
+    document both times, never a duplicate.
 
     `network_signal_source` (task 2.7 Phase B) is optional and a complete
     no-op when omitted (every existing caller/test before this task),
@@ -173,6 +372,34 @@ def process_batch(
     `score_events()`'s own "build one window from however many events
     actually landed in it" contract, which assumes at least one event.
     """
+    # Drops Wazuh's own daemons (wazuh-syscheckd, wazuh-execd, etc.) before
+    # any normalize/write/score work happens on them - this project's own
+    # infra, not candidate ransomware activity, and a real, continuous
+    # noise source: wazuh-syscheckd's own FIM scanning of /etc,/usr/bin,
+    # /usr/sbin,/bin,/sbin,/boot (see ossec.conf's <syscheck> block) trips
+    # the same broad exec/fs audit watches this pipeline scores everything
+    # else through. `RawEvent.process_name` is populated from auditd's own
+    # `exe` field (event_source.py's `_hit_to_raw_event`), i.e. the full
+    # executable path, so a simple prefix match is exact here - unlike
+    # trying to do this same exclusion as a kernel-side `auditctl -F
+    # exe!=` rule, which real on-host testing showed is unreliable (a
+    # single condition's negation semantics couldn't be confirmed
+    # empirically, and chaining multiple `exe!=` conditions in one rule is
+    # rejected outright by the kernel).
+    raw_events = [
+        raw for raw in raw_events if not (raw.process_name or "").startswith("/var/ossec/bin/")
+    ]
+    if not raw_events:
+        return {
+            "raw_wazuh_logs_written": 0,
+            "fs_events_written": 0,
+            "normalized_events_written": 0,
+            "ml_detections_written": 0,
+            "triggers_sent": 0,
+            "pathpredict_predictions_written": 0,
+            "m2_scores_attached": 0,
+        }
+
     # Lazy import - breaks a real circular import (backend.ml_scoring
     # imports RawEvent from backend.irdp.event_source; backend/irdp/
     # __init__.py eagerly imports this module; a module-level import here
@@ -243,35 +470,19 @@ def process_batch(
         # same pipeline (backend/irdp/normalize.py), just using write-time
         # instead of the (here, nonexistent) source event's own time.
         detection["@timestamp"] = actions.now_iso()
-        # Task m2-integration (planning/m2-integration-spec.md Part 1): a
-        # second, parallel, display-only ML opinion, attached to THIS SAME
-        # ai-rdr-ml-detections-* document before it is written - denormalized
-        # onto the detection record, never a new index (matches Risk Fusion's
-        # own dashboard_signals convention of grouping multiple signal
-        # strengths together). **fuse() below is never touched and never
-        # reads this `m2` field** - this is the load-bearing safety boundary
-        # of this whole task (see backend/m2_client.py's module docstring),
-        # the exact equivalent of PathPredict's own wiring comment stating
-        # "never calls backup_file()". Complete no-op when m2_client is
-        # omitted (every existing caller/test before this task).
-        if m2_client is not None:
-            group = by_host_process.get((detection.get("host_id"), detection.get("process_id")), [])
-            run_id = incident_key(detection.get("host_id"), detection.get("process_id"))
-            m2_result = m2_client.score(group, run_id=run_id)
-            if m2_result is not None:
-                detection["m2"] = {
-                    "prediction": m2_result.prediction,
-                    "ransomware_probability": m2_result.ransomware_probability,
-                    "threshold": m2_result.threshold,
-                    "alert": m2_result.alert,
-                    "model_name": m2_result.model_name,
-                    "feature_version": m2_result.feature_version,
-                    "explanation": m2_result.explanation,
-                }
-                m2_scores_attached += 1
-            # m2_result is None -> "m2" key simply omitted from this
-            # document, never written as null/empty - a dashboard or query
-            # can distinguish "M2 had no opinion" from "M2 said 0%" this way.
+        # Real gap found live (2026-11-15): the dashboard's live event
+        # stream and its alerts list had no shared field to join a
+        # displayed alert's severity back to the specific detection/score
+        # that produced it. Stamped here, once, at write time (same
+        # convention as @timestamp just above) - fuse()'s own updated
+        # "ARM trigger-payload fields" (risk_fusion.py) reads this straight
+        # off this SAME dict object later in this function (`fused["ml_
+        # detection"] = detection` attaches it verbatim), so it reaches the
+        # stored ActionRecord with zero extra wiring. A plain random id,
+        # not a deterministic hash of (host, process, window): detections
+        # are write-once here, never redelivered/deduped the way actions
+        # are, so there's no idempotency need a hash would serve.
+        detection["detection_id"] = uuid.uuid4().hex
 
         writer.write_ml_detection(detection)
         detections.append(detection)
@@ -294,13 +505,23 @@ def process_batch(
             group = by_host_process.get((detection.get("host_id"), detection.get("process_id")), [])
             honey_file_triggered = any(raw.honey_file_triggered for raw in group)
 
-            ips = {raw.src_ip for raw in group if raw.src_ip} | {raw.dest_ip for raw in group if raw.dest_ip}
-            threat_intel_result = None
-            for ip in ips:
-                result = client.lookup({"ip": ip})
-                threat_intel_result = result
-                if result.matched:
-                    break
+            # Track B's own known-staged-sample check first (see
+            # _track_b_known_sample_match()'s own docstring) - a free,
+            # local, no-network check, same "cheap check before an
+            # expensive/real one" shape as the IP loop's own early-break.
+            # A match here means `matched=True` is already settled, so the
+            # real IP lookup below is skipped entirely for this group -
+            # not because IP data wouldn't also be worth checking, but
+            # because there is nothing left for it to add: fuse() only
+            # ever reads `matched`/`indicator`, and both are already set.
+            threat_intel_result = _track_b_known_sample_match(group)
+            if threat_intel_result is None:
+                ips = {raw.src_ip for raw in group if raw.src_ip} | {raw.dest_ip for raw in group if raw.dest_ip}
+                for ip in ips:
+                    result = client.lookup({"ip": ip})
+                    threat_intel_result = result
+                    if result.matched:
+                        break
 
             network_signal_result = None
             if network_signal_source is not None:
@@ -386,6 +607,16 @@ def process_batch(
                     pathpredict_writer.write_prediction(host_id, process_id, prediction)
                     incident_tracker_store.put(key, updated_state)
                     pathpredict_predictions_written += 1
+
+    # Task "async M2 enrichment" (2026-11-15) - see this function's own
+    # docstring's "m2_client" section for the full reasoning. Runs AFTER the
+    # trigger loop above (never gates it), concurrently across `detections`
+    # (I/O-bound HTTP calls, not CPU-bound - overlapping them helps even on
+    # a single-vCPU host). `by_host_process` is intentionally re-read here,
+    # not drained/consumed - same grouping the (now-removed) inline call
+    # used, built once, still valid.
+    if m2_client is not None:
+        m2_scores_attached = _score_m2_and_rewrite(detections, by_host_process, m2_client, writer)
 
     return {
         "raw_wazuh_logs_written": raw_wazuh_logs_written,

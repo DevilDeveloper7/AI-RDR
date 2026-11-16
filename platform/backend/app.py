@@ -147,6 +147,23 @@ import queue
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import urllib3
+
+# irdp/event_source.py's own HTTPS client intentionally runs with
+# verify_ssl=False (airdr-siem's cert is self-signed, confirmed accepted
+# risk for this lab). Found live, 2026-11-16: urllib3 re-raises
+# InsecureRequestWarning on every single such request with no built-in
+# dedup across threads - confirmed via journalctl as a continuous stream
+# of warnings correlated 1:1 with /api/ingest/raw-alert and IRDP's own
+# poll loop, on a process already running 241 threads (Flask's own
+# threaded=True). Each warning costs real CPU (stack introspection +
+# formatting under the GIL) - this process was found pinned at ~77% CPU
+# with a 2-core VM's load average sitting at ~14-15 during otherwise
+# ordinary operation. Suppressing the warning changes nothing about the
+# actual (already-accepted) TLS behavior - it only stops re-raising a
+# warning for a risk that's already been decided on.
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
 from flask import Flask, Response, current_app, g, jsonify, request
 from functools import wraps
 
@@ -763,7 +780,15 @@ def create_app(
     # host_health.py's pre-existing plain "unreachable" status) unless
     # that's separately configured.
     live_host_health_reader = host_health_reader or LocalHostHealthReader(
-        isolation_checker=_default_host_isolation_checker()
+        isolation_checker=_default_host_isolation_checker(),
+        # ARM-isolation detection (2026-11-16) - deliberately the already-
+        # constructed `arm` instance's own `list_actions()`, not a new
+        # OpenSearch credential: this needs zero awareness of where/how
+        # ARM's own action store is actually backed (OpenSearch vs
+        # in-memory), unlike `isolation_checker` above, which talks to the
+        # Proxmox API directly - a different, explicitly out-of-scope
+        # trust boundary for this application layer.
+        action_lister=arm.list_actions,
     )
 
     # Threat Intelligence panel (task B1.2) - always a real, non-None

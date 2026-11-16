@@ -191,6 +191,7 @@ export function AlertsPage() {
                   <tr>
                     <th>Severity</th>
                     <th>Alert ID</th>
+                    <th>Detection ID</th>
                     <th>Detection type</th>
                     <th>Host</th>
                     <th>Process / activity</th>
@@ -206,6 +207,44 @@ export function AlertsPage() {
                         <SeverityBadge riskTier={a.trigger.risk_tier} />
                       </td>
                       <td className="mono">{a.action_id.slice(0, 10)}</td>
+                      {/* Real gap found live, 2026-11-15: this table had
+                          no way to match an alert's severity back to the
+                          specific detection/score on the Live Event
+                          Stream page - detection_id is the join key for
+                          both (see ResponsePage.tsx's own "Detection"
+                          field and liveEventStream.ts's own "[detection
+                          ...]" row suffix). Read from ml_detection
+                          directly, not the flat trigger.detection_id -
+                          both carry the same value, but this is the one
+                          that was already correct even before a separate
+                          real bug (_arm_payload() dropping the flat
+                          field) got fixed. Absent for a honey-file-only
+                          trigger with no ml_detection at all, same
+                          condition as everywhere else this field is
+                          shown. Clicking jumps straight to that exact
+                          scoring-window row on the Live Event Stream
+                          page (liveEventStream.ts's own matching
+                          detectionId) rather than just the page -
+                          navigates with the FULL id, never the truncated
+                          display text, so the match on the other end is
+                          exact. stopPropagation so it doesn't also fire
+                          the row's own navigate-to-response-page click. */}
+                      <td className="mono">
+                        {a.trigger.ml_detection?.detection_id ? (
+                          <button
+                            type="button"
+                            className="link"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              navigate(`/event-stream?detection=${a.trigger.ml_detection!.detection_id}`);
+                            }}
+                          >
+                            {a.trigger.ml_detection.detection_id.slice(0, 10)}
+                          </button>
+                        ) : (
+                          <span className="mut">—</span>
+                        )}
+                      </td>
                       <td>{detectionTypeLabel(a.trigger)}</td>
                       <td>{a.host}</td>
                       <td>

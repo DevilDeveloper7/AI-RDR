@@ -80,6 +80,39 @@ def terminate_process(controller: HostController, host: str, pid: int) -> Dict[s
     )
 
 
+def freeze_process(controller: HostController, host: str, pid: int) -> Dict[str, Any]:
+    """Pauses (does not kill) the offending process via SIGSTOP - task
+    "automated process containment" (2026-11-16). Unlike terminate_process,
+    this IS reversible (see _reverse_freeze_process/REVERSAL_HANDLERS
+    below): `status="success"` only when HostController.freeze_process()
+    itself confirms the process actually stopped; `status="failed"`
+    (detail.freeze_verified=False) otherwise - the fast-path caller
+    (arm.py's _fast_contain_process()) reads that to decide whether to
+    escalate to terminate_process. A controller-level exception (distinct
+    from a verified-False outcome) is still caught and reported as
+    `status="failed"`, same discipline as every other action here."""
+    target = {"host": host, "pid": pid}
+    try:
+        verified = controller.freeze_process(host, pid)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "action": "freeze_process",
+            "target": target,
+            "status": "failed",
+            "timestamp": now_iso(),
+            "reversible": True,
+            "detail": {"error": str(exc), "freeze_verified": False},
+        }
+    return {
+        "action": "freeze_process",
+        "target": target,
+        "status": "success" if verified else "failed",
+        "timestamp": now_iso(),
+        "reversible": True,
+        "detail": {"freeze_verified": verified},
+    }
+
+
 def block_ip_hash(controller: HostController, host: str, value: str) -> Dict[str, Any]:
     return _run(
         "block_ip_hash", {"host": host, "value": value}, True, controller.block_ip_hash, host, value
@@ -220,6 +253,10 @@ def _reverse_update_policy(controller: HostController, result: Dict[str, Any]) -
     controller.remove_policy(result["target"]["host"], result["target"]["rule"])
 
 
+def _reverse_freeze_process(controller: HostController, result: Dict[str, Any]) -> None:
+    controller.unfreeze_process(result["target"]["host"], result["target"]["pid"])
+
+
 REVERSAL_HANDLERS: Dict[str, Callable[[HostController, Dict[str, Any]], None]] = {
     "isolate_host": _reverse_isolate_host,
     "block_ip_hash": _reverse_block_ip_hash,
@@ -227,6 +264,7 @@ REVERSAL_HANDLERS: Dict[str, Callable[[HostController, Dict[str, Any]], None]] =
     "lock_directory": _reverse_lock_directory,
     "snapshot_target": _reverse_snapshot_target,
     "update_policy": _reverse_update_policy,
+    "freeze_process": _reverse_freeze_process,
 }
 
 # terminate_process: SDD marks it explicitly non-reversible - no handler, and
