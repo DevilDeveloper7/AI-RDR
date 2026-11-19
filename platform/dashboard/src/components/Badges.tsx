@@ -17,6 +17,20 @@ import { Icon } from '../lib/icons';
 
 type Tone = 'crit' | 'high' | 'med' | 'ok' | 'info' | 'gr';
 
+// See ProcessActivityCell's own "since" comment (2026-11-18 gap) for why
+// this exists: time-only formatting is fine same-day, actively misleading
+// once `isoTimestamp` lands on an earlier calendar date than now (a
+// backlog-catchup scenario).
+function formatSince(isoTimestamp: string): string {
+  const then = new Date(isoTimestamp);
+  const now = new Date();
+  const sameDay =
+    then.getFullYear() === now.getFullYear() &&
+    then.getMonth() === now.getMonth() &&
+    then.getDate() === now.getDate();
+  return sameDay ? then.toLocaleTimeString() : `${then.toLocaleDateString()} ${then.toLocaleTimeString()}`;
+}
+
 export function Tag({ tone, icon, children }: { tone: Tone; icon?: string; children: React.ReactNode }) {
   return (
     <span className={`tag ${tone}`}>
@@ -39,11 +53,19 @@ export function SeverityBadge({ riskTier }: { riskTier?: Trigger['risk_tier'] })
   );
 }
 
+// 'logged' added 2026-11-19 (real gap found live): a low-risk trigger
+// gets status: "logged" from backend/arm.py (no playbook, passive
+// monitoring only) - this map didn't have an entry for it, so
+// STATUS_LABELS[status]/STATUS_TONE[status]/STATUS_ICON[status] all
+// silently evaluated to `undefined` for every such record, rendering as
+// a blank badge here and literal "undefined" text in the Live Event
+// Stream's own equivalent map (lib/liveEventStream.ts).
 const STATUS_LABELS: Record<ActionStatus, string> = {
   pending_approval: 'Pending approval',
   executed: 'Executed',
   denied: 'Denied',
   undone: 'Reverted',
+  logged: 'Logged (monitoring only)',
 };
 
 const STATUS_TONE: Record<ActionStatus, Tone> = {
@@ -51,6 +73,7 @@ const STATUS_TONE: Record<ActionStatus, Tone> = {
   executed: 'ok',
   denied: 'gr',
   undone: 'gr',
+  logged: 'info',
 };
 
 const STATUS_ICON: Record<ActionStatus, string> = {
@@ -58,6 +81,7 @@ const STATUS_ICON: Record<ActionStatus, string> = {
   executed: 'check',
   denied: 'xc',
   undone: 'minus',
+  logged: 'file',
 };
 
 export function StatusBadge({ status }: { status: ActionStatus }) {
@@ -100,10 +124,23 @@ export function ProcessActivityCell({ action }: { action: ActionRecord }) {
   // "since", never "process started" - auditd carries no true
   // process-start-time field (see types.ts's own Detection.window_start_at
   // docstring).
+  //
+  // Second real gap found live 2026-11-18 (user-reported): this used to
+  // render time-only (toLocaleTimeString()), which was a safe
+  // simplification when the only expected lag was IRDP's own poll
+  // interval (same calendar day) - but a backlog-catchup scenario (a
+  // detection pipeline that was down for a while, now processing days-old
+  // queued events) can put `windowStartAt` on an earlier calendar date
+  // than "now" entirely. Dropping the date then renders a row that looks
+  // IMPOSSIBLE ("since 3:43 PM" sitting next to a Timestamp column
+  // several hours EARLIER the same displayed day, because the real event
+  // was actually 2 days before) rather than just stale. Only show the
+  // date when it's not today - the common case (real-time processing)
+  // stays exactly as concise as before.
   const windowStartAt = action.trigger.ml_detection?.window_start_at;
   const since = windowStartAt ? (
     <div className="mut" style={{ fontSize: '0.85em' }} title={`First observed at ${windowStartAt}`}>
-      since {new Date(windowStartAt).toLocaleTimeString()}
+      since {formatSince(windowStartAt)}
     </div>
   ) : null;
   if (processName) {

@@ -1,0 +1,50 @@
+# Extra, on top of backend/requirements.txt (same convention
+# ml_pipeline/requirements.txt already follows for aggregator/worker) -
+# this package reuses backend.ml_scoring/backend.risk_fusion directly, so
+# it needs that same heavier ML dependency chain, plus the libraries
+# genuinely new to this package.
+#
+# Pinned to a specific upstream commit, not a PyPI release range: every
+# released faust-streaming version through 0.15.4 (PyPI's current
+# latest) ships a real, confirmed bug in Table._del_old_keys()
+# (faust/tables/base.py) - a key-lookup type mismatch
+# ((partition, range_end) int/float pair vs (partition, window_range)
+# tuple) that means on_window_close NEVER fires, for any window, ever.
+# The library's own shipped source even self-documents this with an
+# "XXX bug: this lookup can never hit" comment (added by an automated
+# mypy cleanup, faust-streaming PR #758, which deliberately left
+# behavior unchanged and only silenced the type error). Confirmed live
+# here: events flowed correctly all the way through ingest/group_by/
+# the table's own changelog, but detections stayed at offset 0 forever
+# - no window ever closed, no error ever logged.
+#
+# The actual fix exists as faust-streaming PR #760
+# (github.com/faust-streaming/faust, branch
+# faust-latent-bug-fixes) but is still open/unmerged as of
+# 2026-11-18, not in any release. Pinning to that branch's exact commit
+# (immutable, unlike pinning to the branch name itself) as a stopgap -
+# verified directly against that commit's own faust/tables/base.py
+# that the fixed lookup (self._partition_timestamp_keys.get((partition,
+# window_range[1]))) is actually present. Switch back to a normal PyPI
+# version range once PR #760 merges and ships in a release.
+faust-streaming @ git+https://github.com/faust-streaming/faust.git@587a44de96b9a68d98bf5b95d11dae056063adee
+aiohttp>=3.9,<4.0
+# aiokafka (faust-streaming's own Kafka driver) negotiates whatever
+# compression codec the broker/producer actually used per-message and
+# raises at consume time if the matching codec library isn't installed -
+# confirmed live: the container crash-looped on every single message
+# with "aiokafka.errors.UnsupportedCodecError: Libraries for lz4
+# compression codec not found" the moment real messages started
+# flowing through Kafka (lz4 is the codec Falcosidekick's own Kafka
+# producer uses by default).
+#
+# NOT the `lz4` PyPI package (a prior version of this fix added it and
+# it did nothing): aiokafka 0.14.0's codec layer (aiokafka/codec.py)
+# never touches `lz4` at all - it checks for the Rust-backed `cramjam`
+# package exclusively (`_assert_has_codec` -> `codecs.has_lz4()` ->
+# `_has_cramjam`, confirmed against aiokafka's own source + PyPI
+# metadata: aiokafka's own `lz4` extra depends on `cramjam>=2.8.0`, not
+# on a package named `lz4`). This is why `import lz4.frame` succeeding
+# standalone never fixed the real crash - aiokafka was never looking
+# for that package in the first place.
+cramjam>=2.8.0

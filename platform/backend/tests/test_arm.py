@@ -6,6 +6,7 @@ Proxmox access.
 
 from backend.arm import ARM, TokenBucket, effective_risk_tier
 from backend.detections import InMemoryDetectionStore
+from backend.tests.fakes import FakeEventWriter
 
 
 def test_effective_risk_tier_treats_honeyfile_triggered_flag_as_critical():
@@ -101,6 +102,76 @@ def test_low_tier_is_logged_only_no_playbook(arm, controller):
     assert stored[0]["status"] == "logged"
     assert stored[0]["trigger"]["risk_tier"] == "low"
     assert stored[0]["playbook_id"] == "LOG-ONLY"
+
+
+def test_handle_trigger_writes_ml_detection_to_the_event_writer(tmp_path, controller):
+    """Real gap found live 2026-11-19: GET /api/detections and the Live
+    Event Stream's own "ML" rows (anomaly score, model prediction) are fed
+    exclusively by backend/irdp/pipeline.py's own direct
+    writer.write_ml_detection() call - IRDP's poll path, which the
+    Falco/Kafka/Faust redesign stopped (Track 5). Every other trigger
+    source (the Faust bridge included) only ever reached handle_trigger(),
+    which never wrote to that feed - a real, scored detection still
+    reached the action list fine, but vanished from the score feed
+    entirely. Centralized here instead of duplicated into every trigger
+    source."""
+    writer = FakeEventWriter()
+    arm = ARM(
+        controller=controller,
+        audit_log_path=tmp_path / "audit_log.jsonl",
+        allow_list_path=tmp_path / "critical_assets.yml",
+        trigger_dedupe_db_path=tmp_path / "trigger_dedupe.sqlite3",
+        event_writer=writer,
+    )
+    trigger = {
+        "host": "airdr-target",
+        "entity": "airdr-target:123",
+        "risk_tier": "low",
+        "ml_detection": {"anomaly_score": 0.03, "model_version": "v5", "process_id": 123},
+    }
+    result = arm.handle_trigger(trigger)
+
+    assert result["status"] == "logged"
+    assert len(writer.ml_detections) == 1
+    written = writer.ml_detections[0]
+    assert written["anomaly_score"] == 0.03
+    # Stamped here (mirrors pipeline.py's own "stamped here, once, at
+    # write time" convention) - not left for the caller to supply.
+    assert written["detection_id"]
+    assert written["@timestamp"]
+
+    # The SAME detection_id reaches the stored ActionRecord, so the
+    # dashboard's Live Event Stream can cross-link its FUSE/RESP rows back
+    # to this ML row.
+    stored = arm.store.get(result["action_id"])
+    assert stored["trigger"]["ml_detection"]["detection_id"] == written["detection_id"]
+
+
+def test_handle_trigger_without_event_writer_still_works(arm, controller):
+    """event_writer=None (every pre-existing ARM() call/test, and the
+    shared `arm` fixture itself) must stay a real, fully-supported mode -
+    the new write is additive, never required for ordinary trigger
+    handling to keep working."""
+    trigger = {"host": "airdr-target", "entity": "e6", "risk_tier": "low", "ml_detection": {"anomaly_score": 0.1}}
+    result = arm.handle_trigger(trigger)
+    assert result["status"] == "logged"
+
+
+def test_handle_trigger_skips_event_writer_when_trigger_has_no_ml_detection(tmp_path, controller):
+    """A honey-file-only trigger with no ml_detection key is a real,
+    expected case (not every trigger has a score to publish) - must be
+    skipped silently, never a null/empty write."""
+    writer = FakeEventWriter()
+    arm = ARM(
+        controller=controller,
+        audit_log_path=tmp_path / "audit_log.jsonl",
+        allow_list_path=tmp_path / "critical_assets.yml",
+        trigger_dedupe_db_path=tmp_path / "trigger_dedupe.sqlite3",
+        event_writer=writer,
+    )
+    trigger = {"host": "airdr-target", "entity": "e7", "honeyfile_triggered": True}
+    arm.handle_trigger(trigger)
+    assert writer.ml_detections == []
 
 
 def test_allow_listed_host_forces_approval_even_for_pb02(tmp_path, controller):

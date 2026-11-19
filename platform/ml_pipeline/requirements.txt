@@ -1,0 +1,5 @@
+# Extra, on top of backend/requirements.txt (see Dockerfile - both get
+# installed into the same image for both aggregator and worker; see
+# aggregator/app.py's own docstring for why they share one image despite
+# the aggregator never running the heavier ML code at runtime).
+redis>=5.0,<6.0

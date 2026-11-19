@@ -1160,3 +1160,22 @@ def test_parse_ts_handles_real_colonless_utc_offset():
     # already-colon'd and "Z" forms must keep working too
     assert _parse_ts("2026-09-29T11:25:39+00:00").hour == 11
     assert _parse_ts("2026-09-29T11:25:39Z").hour == 11
+
+
+def test_parse_ts_handles_real_falco_nanosecond_fraction():
+    """Regression test for a real bug: real Falco timestamps carry
+    nanosecond-precision fractional seconds (9 digits, e.g.
+    ".972354375"), which datetime.fromisoformat() on Python 3.10 only
+    accepts at exactly 0, 3, or 6 fractional digits. Every real
+    Falco-sourced detection window crashed score_window() with "Invalid
+    isoformat string" until fixed live 2026-11-18 - found only once real
+    ambient Falco traffic flowed through the Kafka/Faust pipeline for the
+    first time (every synthetic test before that used simple millisecond
+    timestamps)."""
+    from backend.irdp.normalize import _parse_ts
+
+    parsed = _parse_ts("2026-11-18T20:11:22.120174363+00:00")
+    assert parsed.year == 2026
+    assert parsed.microsecond == 120174
+    # the "Z"-suffixed nanosecond form Falco actually emits
+    assert _parse_ts("2026-11-18T20:11:20.972354375Z").microsecond == 972354

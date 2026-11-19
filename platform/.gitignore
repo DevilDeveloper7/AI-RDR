@@ -19,3 +19,9 @@ backend/custom_honeyfiles.json
 # broad `git add -A`/`git add .` could have staged gigabytes of binary data
 # into the repo with nothing stopping it.
 data/
+
+# ml_pipeline/docker-compose.yml reads real OpenSearch/M2/SSH credentials
+# from a local .env file next to it (same "never commit real credentials"
+# convention as every other env-var-driven credential in backend/app.py).
+.env
+ml_pipeline/.env

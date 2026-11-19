@@ -684,3 +684,21 @@ def test_score_windows_omits_window_start_at_when_absent():
     assert len(results) == 1
     assert "process_name" not in results[0]
     assert "user_id" not in results[0]
+
+
+def test_parse_ts_handles_real_falco_nanosecond_fraction():
+    """Regression test for a real bug, mirrors
+    backend/tests/test_irdp.py's identical test for normalize.py's own
+    copy of this function: real Falco timestamps carry
+    nanosecond-precision fractional seconds (9 digits), which
+    datetime.fromisoformat() on Python 3.10 only accepts at exactly 0, 3,
+    or 6 fractional digits. Every real Falco-sourced detection window
+    crashed score_window() with "Invalid isoformat string" until fixed
+    live 2026-11-18 - found only once real ambient Falco traffic flowed
+    through the Kafka/Faust pipeline for the first time."""
+    from backend.ml_scoring import _parse_ts
+
+    parsed = _parse_ts("2026-11-18T20:11:22.120174363+00:00")
+    assert parsed.year == 2026
+    assert parsed.microsecond == 120174
+    assert _parse_ts("2026-11-18T20:11:20.972354375Z").microsecond == 972354

@@ -1,0 +1,131 @@
+# Runs on airdr-ml (10.20.0.66, provisioned via infra/opentofu-homelab
+# MR !10, bootstrapped via ansible-devops-staff MR !123). See
+# ml_pipeline/__init__.py for the architecture this implements.
+#
+# Horizontal scaling: `deploy.replicas` below is a Swarm-only field and is
+# IGNORED by plain `docker compose up` - scale ml-worker with:
+#   docker compose up -d --scale ml-worker=3
+# (kept as documentation of the intended steady-state replica count, not
+# as a working scaling mechanism under plain Compose).
+#
+# Required env vars (set via a .env file next to this compose file - never
+# commit real credentials into this repo, same convention every other
+# env-var-driven credential in backend/app.py already follows):
+#   IRDP_OPENSEARCH_HOST / _USER / _PASSWORD   - required; worker refuses
+#                                                  to start without this
+#                                                  (nowhere to write scored
+#                                                  detections otherwise).
+#   ARM_TRIGGER_URL                             - airdr-detect's base URL,
+#                                                  e.g. http://10.20.0.63:5000
+#                                                  (defaults to this if unset).
+#   PATHPREDICT_OPENSEARCH_HOST / _USER / _PASSWORD  - optional; PathPredict
+#                                                  forecasting no-ops without it.
+#   M2_BASE_URL                                 - optional; M2 enrichment
+#                                                  no-ops without it.
+#   VIRUSTOTAL_API_KEY / THREAT_INTEL_OPENSEARCH_HOST / _USER / _PASSWORD -
+#                                                  optional but NOT display-
+#                                                  only like M2/PathPredict -
+#                                                  fuse() reads this and it
+#                                                  can change risk_tier.
+#                                                  No-ops to NullThreatIntel
+#                                                  Client without it (same
+#                                                  degraded-mode convention),
+#                                                  but don't treat it as
+#                                                  optional-to-skip the way
+#                                                  M2/PathPredict genuinely are.
+#   AIRDR_SSH_USER / AIRDR_SSH_KEY_PATH          - optional; defaults match
+#                                                  backend.app's own
+#                                                  _default_controller().
+#   KAFKA_BOOTSTRAP                              - the airdr-kafka broker's
+#                                                  address (not a secret -
+#                                                  defaults to the real
+#                                                  deployed broker below).
+#                                                  Consumed by faust-app.
+services:
+  redis:
+    image: redis:7-alpine
+    # AOF persistence - in-flight scoring-jobs/scoring-results survive a
+    # restart, same reasoning the plan's own "Reused utilities" section
+    # already gave for choosing Redis Streams over an in-memory-only queue.
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    restart: unless-stopped
+
+  aggregator:
+    build:
+      context: ..
+      dockerfile: ml_pipeline/Dockerfile
+    command: ["python", "-m", "ml_pipeline.aggregator.app"]
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      PORT: "8100"
+      AGG_IDLE_CLOSE_SECONDS: "${AGG_IDLE_CLOSE_SECONDS:-20}"
+      AGG_MAX_EVENTS: "${AGG_MAX_EVENTS:-500}"
+      AGG_MAX_WINDOW_SECONDS: "${AGG_MAX_WINDOW_SECONDS:-600}"
+      AGG_DEBOUNCE_SECONDS: "${AGG_DEBOUNCE_SECONDS:-1}"
+    ports:
+      - "8100:8100"
+    depends_on:
+      - redis
+    restart: unless-stopped
+
+  ml-worker:
+    build:
+      context: ..
+      dockerfile: ml_pipeline/Dockerfile
+    command: ["python", "-m", "ml_pipeline.worker.worker"]
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      WORKER_CONSUMER_GROUP: ml-workers
+      ARM_TRIGGER_URL: "${ARM_TRIGGER_URL:-http://10.20.0.63:5000}"
+      ARM_TRIGGER_VERIFY_SSL: "${ARM_TRIGGER_VERIFY_SSL:-false}"
+      IRDP_OPENSEARCH_HOST: "${IRDP_OPENSEARCH_HOST:?set in .env}"
+      IRDP_OPENSEARCH_USER: "${IRDP_OPENSEARCH_USER:?set in .env}"
+      IRDP_OPENSEARCH_PASSWORD: "${IRDP_OPENSEARCH_PASSWORD:?set in .env}"
+      IRDP_OPENSEARCH_PORT: "${IRDP_OPENSEARCH_PORT:-9200}"
+      PATHPREDICT_OPENSEARCH_HOST: "${PATHPREDICT_OPENSEARCH_HOST:-}"
+      PATHPREDICT_OPENSEARCH_USER: "${PATHPREDICT_OPENSEARCH_USER:-}"
+      PATHPREDICT_OPENSEARCH_PASSWORD: "${PATHPREDICT_OPENSEARCH_PASSWORD:-}"
+      M2_BASE_URL: "${M2_BASE_URL:-}"
+      VIRUSTOTAL_API_KEY: "${VIRUSTOTAL_API_KEY:-}"
+      THREAT_INTEL_OPENSEARCH_HOST: "${THREAT_INTEL_OPENSEARCH_HOST:-}"
+      THREAT_INTEL_OPENSEARCH_USER: "${THREAT_INTEL_OPENSEARCH_USER:-}"
+      THREAT_INTEL_OPENSEARCH_PASSWORD: "${THREAT_INTEL_OPENSEARCH_PASSWORD:-}"
+      THREAT_INTEL_OPENSEARCH_PORT: "${THREAT_INTEL_OPENSEARCH_PORT:-9200}"
+      AIRDR_SSH_USER: "${AIRDR_SSH_USER:-ansible-user}"
+      AIRDR_SSH_KEY_PATH: "${AIRDR_SSH_KEY_PATH:-~/.ssh/id_ed25519}"
+    depends_on:
+      - redis
+    restart: unless-stopped
+
+  faust-app:
+    build:
+      context: ..
+      dockerfile: ml_pipeline/Dockerfile
+    # Faust's own CLI entry point, via `App.main()` (ml_pipeline/faust_app/
+    # app.py's own `if __name__ == "__main__"` block) - same as running
+    # `faust -A ml_pipeline.faust_app.app worker`.
+    command: ["python", "-m", "ml_pipeline.faust_app.app", "worker", "-l", "info"]
+    environment:
+      KAFKA_BOOTSTRAP: "${KAFKA_BOOTSTRAP:-10.20.0.67:9092}"
+      ARM_TRIGGER_URL: "${ARM_TRIGGER_URL:-http://10.20.0.63:5000}"
+      VIRUSTOTAL_API_KEY: "${VIRUSTOTAL_API_KEY:-}"
+      THREAT_INTEL_OPENSEARCH_HOST: "${THREAT_INTEL_OPENSEARCH_HOST:-}"
+      THREAT_INTEL_OPENSEARCH_USER: "${THREAT_INTEL_OPENSEARCH_USER:-}"
+      THREAT_INTEL_OPENSEARCH_PASSWORD: "${THREAT_INTEL_OPENSEARCH_PASSWORD:-}"
+      THREAT_INTEL_OPENSEARCH_PORT: "${THREAT_INTEL_OPENSEARCH_PORT:-9200}"
+    volumes:
+      # entity_windows' RocksDB state (app.py's own `datadir=` setting) -
+      # survives a container recreate instead of living in the image's
+      # own throwaway layer.
+      - faust-data:/app/faust-data
+    # Generous grace period before SIGKILL on stop/recreate - plan doc's
+    # own clean-shutdown note: flushing is volume-based, not time-based,
+    # so a routine redeploy shouldn't risk losing in-flight window state.
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+volumes:
+  redis-data:
+  faust-data:

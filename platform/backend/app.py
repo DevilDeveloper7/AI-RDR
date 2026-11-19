@@ -686,11 +686,20 @@ def create_app(
     # creation time - this exact instance is what the new
     # GET /api/events/stream route (below) subscribes clients to.
     live_event_bus = event_bus or EventBus()
+    # Moved up from its own original spot below (the "Event-driven ML
+    # ingest" block's own comment still describes why this writer exists
+    # and is built once per process) so it can be passed into ARM's own
+    # constructor here - real gap found live 2026-11-19: ARM.handle_trigger()
+    # needed this exact writer to keep GET /api/detections populated for
+    # every trigger source, not just IRDP's own poll path (now stopped).
+    # See ARM.__init__'s own event_writer docstring for the full story.
+    live_event_writer = event_writer or _default_event_writer()
     arm = arm_instance or ARM(
         controller=controller or _default_controller(),
         action_store=action_store,
         response_audit_writer=response_audit_writer,
         event_bus=live_event_bus,
+        event_writer=live_event_writer,
         **arm_kwargs,
     )
     app.config["ARM"] = arm
@@ -720,7 +729,9 @@ def create_app(
     # one) - a fused result built from this path triggers the identical
     # ARM instance the ordinary /api/arm/trigger route and IRDP's own poll
     # path (when wired with an HttpTriggerSender pointed at this host) use.
-    live_event_writer = event_writer or _default_event_writer()
+    # (live_event_writer itself now built earlier, above, so it can be
+    # passed into ARM's own constructor too - see that assignment's
+    # comment.)
     live_window_buffer = live_window_buffer or LiveWindowBuffer()
     live_trigger_sender = InProcessTriggerSender(arm)
 

@@ -65,11 +65,18 @@ function stepLabel(action: string): string {
   return STEP_LABELS[action] ?? action;
 }
 
+// 'logged' added 2026-11-19 (real gap found live): a low-risk trigger
+// gets status: "logged" from backend/arm.py (no playbook, passive
+// monitoring only) - this map didn't have an entry for it, so
+// STATUS_LABELS[status] evaluated to `undefined`, rendering as the
+// literal string "undefined" in this row's description (mirrors the
+// same missing-case bug in components/Badges.tsx's own STATUS_LABELS).
 const STATUS_LABELS: Record<ActionRecord['status'], string> = {
   pending_approval: 'awaiting approval',
   executed: 'executed',
   denied: 'denied',
   undone: 'reverted',
+  logged: 'logged (monitoring only)',
 };
 
 function fmtScore(n: number | null | undefined): string {

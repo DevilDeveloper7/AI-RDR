@@ -59,8 +59,9 @@ import hashlib
 import json
 import threading
 import time
+import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import requests
 import yaml
@@ -68,6 +69,18 @@ import yaml
 from . import actions, aicm, playbooks
 from .detections import DetectionStore
 from .events import EventBus
+
+if TYPE_CHECKING:
+    # NOT a top-level import: backend.irdp's own __init__ pulls in
+    # pathpredict.py, which imports DEFAULT_ALLOW_LIST_PATH/load_allow_list
+    # straight back from this module - a real circular import, found live
+    # the moment this was tried as an ordinary import. EventWriter is only
+    # ever used here as a type hint (this module never instantiates one,
+    # only stores/calls whatever create_app() hands it), and this file
+    # already has `from __future__ import annotations` at its own top, so
+    # deferring the import to type-checking time only is correct, not a
+    # workaround - the annotation is never evaluated at runtime either way.
+    from .irdp.writer import EventWriter
 from .host_controller import HostController
 from .risk_fusion import DEFAULT_HONEYFILE_CORRELATION_WINDOW_SECONDS, HoneyFileEvidence, final_detection_model
 
@@ -820,6 +833,7 @@ class ARM:
         trigger_dedupe_db_path: Optional[Path] = None,
         event_bus: Optional[EventBus] = None,
         detection_store: Optional[DetectionStore] = None,
+        event_writer: Optional[EventWriter] = None,
         allow_single_signal_containment: bool = False,
         honeyfile_correlation_window_seconds: float = DEFAULT_HONEYFILE_CORRELATION_WINDOW_SECONDS,
     ):
@@ -850,6 +864,19 @@ class ARM:
         # `final_detection_model()` itself defaults it off: this is the
         # team/supervisor sign-off switch, not something this task flips.
         self.detection_store = detection_store
+        # Real gap found live 2026-11-19: GET /api/detections and the Live
+        # Event Stream's own "ML" rows (anomaly score, model prediction)
+        # are fed exclusively by backend/irdp/pipeline.py's own direct
+        # writer.write_ml_detection() call - IRDP's poll path, now stopped
+        # (Track 5 of the Falco/Kafka/Faust redesign). Every OTHER trigger
+        # source (the Faust bridge included) only ever called this
+        # function, which never wrote to that feed at all - so a real,
+        # scored detection reached ARM/the dashboard's action list fine,
+        # but vanished entirely from the score/ML feed the moment IRDP
+        # stopped running. Centralized here (not duplicated into every
+        # trigger source) so ANY current or future trigger source gets
+        # this feed for free - see handle_trigger()'s own write below.
+        self.event_writer = event_writer
         self.allow_single_signal_containment = allow_single_signal_containment
         self.honeyfile_correlation_window_seconds = honeyfile_correlation_window_seconds
 
@@ -1001,6 +1028,35 @@ class ARM:
                 {"event": "trigger_rate_limited", "entity": entity, "playbook_id": effective_playbook_id}
             )
             return {"status": "rate_limited", "reason": f"rate limit exceeded for entity {entity!r}"}
+
+        # Write every scored ML detection this trigger carries to the same
+        # ai-rdr-ml-detections-* feed backend/irdp/pipeline.py's own
+        # write_ml_detection() call used to keep populated (see
+        # self.event_writer's own docstring in __init__ for the full gap
+        # this closes). A honey-file-only trigger with no "ml_detection"
+        # key is a real, expected case (not every trigger has a score to
+        # publish) - skipped, not a null write. Stamped onto `trigger`
+        # itself (mirrors pipeline.py's own "stamped here, once, at write
+        # time" convention exactly) so the SAME detection_id reaches the
+        # stored ActionRecord below, letting the dashboard's Live Event
+        # Stream cross-link its FUSE/RESP rows back to this ML row.
+        ml_detection = trigger.get("ml_detection")
+        if self.event_writer is not None and ml_detection is not None:
+            doc = dict(ml_detection)
+            doc.setdefault("detection_id", uuid.uuid4().hex)
+            doc.setdefault("@timestamp", actions.now_iso())
+            try:
+                self.event_writer.write_ml_detection(doc)
+                self.event_writer.flush()
+            except Exception:
+                # Never-raise contract, same reasoning ActionStore's own
+                # docstring already states for this class of failure: a
+                # transient OpenSearch hiccup degrades this one feed, not
+                # the whole trigger-handling path (the action record/ARM
+                # response below is unaffected either way).
+                self.audit.write({"event": "ml_detection_write_failed", "entity": entity, "host": host})
+            else:
+                trigger = {**trigger, "ml_detection": doc}
 
         # Allow-list is checked before the approval-gate decision below, not
         # instead of it (arm-playbooks-spec.md): an allow-listed host forces

@@ -17,7 +17,7 @@ export interface MeResponse {
   role: Role;
 }
 
-export type ActionStatus = 'pending_approval' | 'executed' | 'denied' | 'undone';
+export type ActionStatus = 'pending_approval' | 'executed' | 'denied' | 'undone' | 'logged';
 
 export interface ActionResult {
   action: string;

@@ -27,12 +27,17 @@ const SIGNAL_OPTIONS: Array<{ value: string; label: string }> = [
   { value: 'ml_anomaly', label: 'ML Behavioural Detection' },
   { value: 'threat_intel', label: 'Threat Intelligence Match' },
 ];
-const STATUS_OPTIONS: ActionStatus[] = ['pending_approval', 'executed', 'denied', 'undone'];
+const STATUS_OPTIONS: ActionStatus[] = ['pending_approval', 'executed', 'denied', 'undone', 'logged'];
+// 'logged' added 2026-11-19 (real gap found live) - mirrors the
+// identical fix in components/Badges.tsx's own STATUS_LABELS; without
+// it, a low-risk "logged" record couldn't even be filtered by Response
+// state here on top of rendering blank in the table itself.
 const STATUS_LABEL: Record<ActionStatus, string> = {
   pending_approval: 'Pending approval',
   executed: 'Executed',
   denied: 'Denied',
   undone: 'Reverted',
+  logged: 'Logged (monitoring only)',
 };
 
 export function AlertsPage() {

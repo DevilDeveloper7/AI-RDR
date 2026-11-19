@@ -87,9 +87,17 @@ def _parse_ts(ts: str) -> datetime:
     `ValueError`. Every real event would have crashed this function.
     Insert the missing colon before parsing, rather than relying on the
     interpreter's leniency - correct on every Python version, not just
-    3.11+."""
+    3.11+.
+
+    Second real bug, found live 2026-11-18 (airdr-ml, Faust pipeline):
+    real Falco timestamps carry nanosecond-precision fractional seconds
+    (9 digits) - `datetime.fromisoformat()` on Python 3.10 only accepts
+    exactly 0, 3, or 6 fractional digits. Mirrors the identical fix in
+    backend/ml_scoring.py's own copy of this function - truncate to
+    microsecond precision before parsing."""
     ts = ts.replace("Z", "+00:00")
     ts = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", ts)
+    ts = re.sub(r"\.(\d{6})\d+", r".\1", ts)
     return datetime.fromisoformat(ts)
 
 

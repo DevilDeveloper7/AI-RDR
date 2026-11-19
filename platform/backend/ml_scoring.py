@@ -95,9 +95,23 @@ def _parse_ts(ts: str) -> datetime:
     `datetime.fromisoformat()` only accepts from Python 3.11 onward. This
     repo's own dev venv runs 3.14 (lenient), which is exactly why neither
     copy's tests caught this - the real deployment target is 3.10. Fixed
-    identically in both files: insert the missing colon before parsing."""
+    identically in both files: insert the missing colon before parsing.
+
+    Second real bug, found live 2026-11-18 (airdr-ml, Faust pipeline):
+    real Falco timestamps carry nanosecond-precision fractional seconds
+    (9 digits, e.g. `.972354375`) - `datetime.fromisoformat()` on Python
+    3.10 only accepts exactly 0, 3, or 6 fractional digits, so every real
+    Falco-sourced window crashed `score_window()` with "Invalid isoformat
+    string", taking the whole faust-app container down and restarting it
+    (confirmed live: every synthetic test this session used simple
+    millisecond timestamps, which is why this never surfaced until real
+    ambient Falco traffic flowed through for the first time). Truncate to
+    microsecond precision before parsing - this pipeline's own windowing
+    only needs millisecond-scale resolution, so the precision lost here
+    is not meaningful."""
     ts = ts.replace("Z", "+00:00")
     ts = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", ts)
+    ts = re.sub(r"\.(\d{6})\d+", r".\1", ts)
     return datetime.fromisoformat(ts)
 
 
