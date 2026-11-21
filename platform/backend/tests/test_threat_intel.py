@@ -29,6 +29,7 @@ from backend.risk_fusion import (
     CachedThreatIntelClient,
     FallbackThreatIntelClient,
     InMemoryThreatIntelCache,
+    M4ThreatIntelClient,
     OpenSearchThreatIntelCache,
     RealMalwareBazaarClient,
     RealThreatFoxClient,
@@ -728,6 +729,131 @@ def test_fuse_round_trip_fallback_match_through_the_real_malwarebazaar_client_is
 
     assert ti_result.matched is True
     assert ti_result.source == "malwarebazaar"
+
+    fused = fuse(_ml(anomaly_score=0.10), ti_result)
+    assert fused["risk_tier"] == "high"
+    assert fused["arm_signals"] == ["threat_intel"]
+
+
+def _m4_response(status_code=200, **body):
+    resp = MagicMock()
+    resp.status_code = status_code
+    resp.json.return_value = body
+    return resp
+
+
+def test_m4_malicious_verdict_sets_matched_true():
+    with patch(
+        "requests.post",
+        return_value=_m4_response(verdict="malicious", score=95, sources=["malwarebazaar"], tags=["LockBit"]),
+    ) as mock_post:
+        client = M4ThreatIntelClient(base_url="http://m4-threat-intel:5004")
+        result = client.lookup({"hash": "deadbeef"})
+
+    assert result.matched is True
+    assert result.indicator == "deadbeef"
+    assert result.source == "m4"
+    assert result.raw["verdict"] == "malicious"
+    assert result.raw["score"] == 95
+    mock_post.assert_called_once()
+    assert mock_post.call_args.args[0] == "http://m4-threat-intel:5004/enrich"
+    assert mock_post.call_args.kwargs["json"] == {"alert_id": "arm-lookup", "type": "hash", "value": "deadbeef"}
+
+
+def test_m4_suspicious_verdict_does_not_set_matched_true():
+    """M4's own interface contract: suspicious is weak context, don't act
+    on it alone - fuse() treats matched=True as a real corroborating
+    signal, not just a display hint."""
+    with patch("requests.post", return_value=_m4_response(verdict="suspicious", score=40)):
+        client = M4ThreatIntelClient()
+        result = client.lookup({"hash": "deadbeef"})
+
+    assert result.matched is False
+    assert result.indicator is None
+    assert result.raw["verdict"] == "suspicious"
+
+
+def test_m4_unknown_verdict_does_not_set_matched_true():
+    with patch("requests.post", return_value=_m4_response(verdict="unknown", score=0)):
+        client = M4ThreatIntelClient()
+        result = client.lookup({"ip": "1.2.3.4"})
+
+    assert result.matched is False
+
+
+def test_m4_clean_verdict_does_not_set_matched_true():
+    """"clean" means "on M4's local allowlist," never an authoritative
+    all-clear from fuse()'s own perspective."""
+    with patch("requests.post", return_value=_m4_response(verdict="clean", score=0)):
+        client = M4ThreatIntelClient()
+        result = client.lookup({"ip": "1.2.3.4"})
+
+    assert result.matched is False
+
+
+def test_m4_prefers_ip_over_hash_same_as_virustotal():
+    with patch("requests.post", return_value=_m4_response(verdict="unknown", score=0)) as mock_post:
+        client = M4ThreatIntelClient()
+        client.lookup({"ip": "1.2.3.4", "hash": "deadbeef"})
+
+    assert mock_post.call_args.kwargs["json"]["type"] == "ip"
+    assert mock_post.call_args.kwargs["json"]["value"] == "1.2.3.4"
+
+
+def test_m4_no_indicators_makes_no_http_call():
+    with patch("requests.post") as mock_post:
+        client = M4ThreatIntelClient()
+        result = client.lookup({})
+
+    mock_post.assert_not_called()
+    assert result.matched is False
+    assert result.source == "m4"
+    assert result.raw == {"lookup_status": "no_indicator"}
+
+
+def test_m4_timeout_does_not_raise():
+    with patch("requests.post", side_effect=requests.exceptions.Timeout()):
+        client = M4ThreatIntelClient()
+        result = client.lookup({"hash": "deadbeef"})
+
+    assert result.matched is False
+    assert result.raw == {"lookup_status": "timeout"}
+
+
+def test_m4_connection_error_does_not_raise():
+    with patch("requests.post", side_effect=requests.exceptions.ConnectionError()):
+        client = M4ThreatIntelClient()
+        result = client.lookup({"hash": "deadbeef"})
+
+    assert result.matched is False
+    assert result.raw == {"lookup_status": "failed"}
+
+
+def test_m4_non_200_does_not_raise():
+    with patch("requests.post", return_value=_m4_response(status_code=503)):
+        client = M4ThreatIntelClient()
+        result = client.lookup({"hash": "deadbeef"})
+
+    assert result.matched is False
+    assert result.raw == {"lookup_status": "failed", "http_status": 503}
+
+
+def test_m4_malformed_body_does_not_raise():
+    resp = MagicMock()
+    resp.status_code = 200
+    resp.json.side_effect = ValueError("not json")
+    with patch("requests.post", return_value=resp):
+        client = M4ThreatIntelClient()
+        result = client.lookup({"hash": "deadbeef"})
+
+    assert result.matched is False
+    assert result.raw == {"lookup_status": "failed"}
+
+
+def test_fuse_round_trip_with_m4_malicious_match_is_high():
+    with patch("requests.post", return_value=_m4_response(verdict="malicious", score=95, sources=["malwarebazaar"])):
+        client = M4ThreatIntelClient()
+        ti_result = client.lookup({"hash": "deadbeef"})
 
     fused = fuse(_ml(anomaly_score=0.10), ti_result)
     assert fused["risk_tier"] == "high"

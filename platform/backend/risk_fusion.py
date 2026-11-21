@@ -528,6 +528,101 @@ class RealThreatFoxClient(ThreatIntelClient):
         )
 
 
+class M4ThreatIntelClient(ThreatIntelClient):
+    """Real implementation calling M4, the team's own threat-intel
+    enrichment service (vendored into this repo at `m4_threat_intel/` -
+    see that package's `app.py` docstring for provenance). Task
+    "integrate M4 threat-intel enrichment" (2026-11-21).
+
+    Unlike `RealMalwareBazaarClient`/`RealThreatFoxClient` above (which
+    call abuse.ch directly and only cover hash-then-ip respectively), M4
+    covers hash/ip/domain in one call, already adds URLhaus (neither of
+    our own two clients does), and has its own SQLite cache + client-side
+    rate limiting/backoff - so this client does NOT wrap itself in
+    `CachedThreatIntelClient`: M4 already caches, and a second cache layer
+    on top would just cost extra OpenSearch writes for no benefit.
+
+    Priority order **ip, then hash, then domain** - matches
+    `RealVirusTotalClient.lookup()`'s own documented precedent exactly
+    (same reasoning: this codebase's `indicators` dict today only ever
+    carries `ip`/`hash` from real callers - see
+    `ml_pipeline/faust_app/app.py`'s own `score_window()` docstring for
+    why it currently calls `lookup({})` with neither; `domain` is
+    accepted for forward-compatibility only, once some future track adds
+    a real domain IOC source).
+
+    **Matched decision is deliberately narrow**: only M4's own
+    `"malicious"` verdict maps to `matched=True`. `"suspicious"` is a
+    real hit from a source, but M4's own interface contract
+    (`m4_threat_intel`'s original `docs/interface_contract.md`) says it
+    explicitly - "don't act on it alone" - and this project's `fuse()`
+    already treats `matched=True` as a real corroborating signal that can
+    raise `risk_tier`, not just a display hint. `"unknown"`/`"clean"`
+    both correctly fall through to `matched=False` too - `"clean"` means
+    "on M4's local allowlist," never an authoritative all-clear from
+    `fuse()`'s own perspective.
+
+    Same never-raise discipline as every other real client in this
+    module: a timeout, connection error, non-2xx, or unparseable body all
+    degrade to a disclosed `lookup_status`, never a crash.
+    """
+
+    def __init__(self, base_url: str = "http://127.0.0.1:5004", timeout: float = 5.0) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+
+    def lookup(self, indicators: Dict[str, Any]) -> ThreatIntelResult:
+        for ioc_type in ("ip", "hash", "domain"):
+            value = indicators.get(ioc_type)
+            if value:
+                return self._enrich(ioc_type, value)
+        # No indicators to check at all - no HTTP call made, mirrors every
+        # other real client's own short-circuit exactly.
+        return ThreatIntelResult(matched=False, source="m4", raw={"lookup_status": "no_indicator"})
+
+    def _enrich(self, ioc_type: str, value: str) -> ThreatIntelResult:
+        import requests  # lazy import - see RealXForceClient's own convention
+
+        try:
+            resp = requests.post(
+                f"{self.base_url}/enrich",
+                json={"alert_id": "arm-lookup", "type": ioc_type, "value": value},
+                timeout=self.timeout,
+            )
+        except requests.exceptions.Timeout:
+            return ThreatIntelResult(matched=False, source="m4", raw={"lookup_status": "timeout"})
+        except requests.exceptions.RequestException:
+            return ThreatIntelResult(matched=False, source="m4", raw={"lookup_status": "failed"})
+
+        if resp.status_code != 200:
+            return ThreatIntelResult(
+                matched=False, source="m4",
+                raw={"lookup_status": "failed", "http_status": resp.status_code},
+            )
+
+        try:
+            body = resp.json()
+            verdict = body["verdict"]
+        except (ValueError, KeyError, TypeError):
+            return ThreatIntelResult(matched=False, source="m4", raw={"lookup_status": "failed"})
+
+        matched = verdict == "malicious"
+        return ThreatIntelResult(
+            matched=matched,
+            indicator=value if matched else None,
+            source="m4",
+            raw={
+                "lookup_status": "ok",
+                "verdict": verdict,
+                "score": body.get("score"),
+                "sources": body.get("sources"),
+                "tags": body.get("tags"),
+                "cached": body.get("cached"),
+                "error": body.get("error"),
+            },
+        )
+
+
 class NullThreatIntelClient(ThreatIntelClient):
     """Real, no-op `ThreatIntelClient` implementation - a genuine
     implementation of the ABC (not a bypass of it), used as the live default

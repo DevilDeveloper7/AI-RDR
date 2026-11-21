@@ -19,6 +19,11 @@ backend/custom_honeyfiles.json
 # broad `git add -A`/`git add .` could have staged gigabytes of binary data
 # into the repo with nothing stopping it.
 data/
+# Exception: m4_threat_intel/data/ holds small, committed example/fixture
+# files (mock-mode canned IOCs, an allowlist template) - not raw research
+# data, so the broad rule above doesn't apply to it.
+!m4_threat_intel/data/
+!m4_threat_intel/data/*
 
 # ml_pipeline/docker-compose.yml reads real OpenSearch/M2/SSH credentials
 # from a local .env file next to it (same "never commit real credentials"

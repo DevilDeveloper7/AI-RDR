@@ -56,6 +56,7 @@ from backend.irdp.pipeline import process_batch
 from backend.risk_fusion import (
     CachedThreatIntelClient,
     HttpTriggerSender,
+    M4ThreatIntelClient,
     NullThreatIntelClient,
     OpenSearchThreatIntelCache,
     RealVirusTotalClient,
@@ -107,6 +108,19 @@ def build_threat_intel_client():
     # module already follows. Same shared Infisical /threat-intel-
     # credentials path airdr-detect's own threat_intel.env already comes
     # from - one credential, reused, not duplicated.
+    #
+    # M4 preferred over VirusTotal when configured (task "integrate M4
+    # threat-intel enrichment", 2026-11-21) - no VIRUSTOTAL_API_KEY is
+    # actually configured anywhere in this project as of this task, so
+    # this is additive, not a real fallback decision yet. M4 is not
+    # wrapped in CachedThreatIntelClient/OpenSearchThreatIntelCache - it
+    # already has its own SQLite cache (m4_threat_intel/cache.py), so a
+    # second cache layer here would just be extra OpenSearch writes for
+    # no benefit.
+    m4_url = os.environ.get("M4_THREAT_INTEL_URL")
+    if m4_url:
+        return M4ThreatIntelClient(base_url=m4_url)
+
     vt_key = os.environ.get("VIRUSTOTAL_API_KEY")
     if not vt_key:
         logger.warning("VIRUSTOTAL_API_KEY not set - falling back to NullThreatIntelClient")

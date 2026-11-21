@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 
-from backend.risk_fusion import CachedThreatIntelClient, NullThreatIntelClient
+from backend.risk_fusion import CachedThreatIntelClient, M4ThreatIntelClient, NullThreatIntelClient
 from ml_pipeline.worker.worker import build_threat_intel_client
 
 
@@ -21,6 +21,7 @@ def _clean_threat_intel_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "THREAT_INTEL_OPENSEARCH_USER",
         "THREAT_INTEL_OPENSEARCH_PASSWORD",
         "THREAT_INTEL_OPENSEARCH_PORT",
+        "M4_THREAT_INTEL_URL",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -37,3 +38,25 @@ def test_builds_real_cached_client_when_fully_configured(monkeypatch: pytest.Mon
 
     client = build_threat_intel_client()
     assert isinstance(client, CachedThreatIntelClient)
+
+
+def test_m4_preferred_over_virustotal_when_both_configured(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Task "integrate M4 threat-intel enrichment" (2026-11-21) - M4 takes
+    priority when configured, same build_threat_intel_client() call site
+    worker.py and faust_app.py's own _threat_intel_client() both share."""
+    monkeypatch.setenv("M4_THREAT_INTEL_URL", "http://m4-threat-intel:5004")
+    monkeypatch.setenv("VIRUSTOTAL_API_KEY", "fake-key")
+    monkeypatch.setenv("THREAT_INTEL_OPENSEARCH_HOST", "10.20.0.62")
+    monkeypatch.setenv("THREAT_INTEL_OPENSEARCH_USER", "threat-intel-reader")
+    monkeypatch.setenv("THREAT_INTEL_OPENSEARCH_PASSWORD", "fake-pass")
+
+    client = build_threat_intel_client()
+    assert isinstance(client, M4ThreatIntelClient)
+    assert client.base_url == "http://m4-threat-intel:5004"
+
+
+def test_m4_alone_builds_m4_client_with_no_virustotal_configured(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("M4_THREAT_INTEL_URL", "http://m4-threat-intel:5004")
+
+    client = build_threat_intel_client()
+    assert isinstance(client, M4ThreatIntelClient)
