@@ -2124,6 +2124,65 @@ def final_detection_model(
 
 
 # ---------------------------------------------------------------------------
+# Burst corroboration (task "investigate the ML burst-detection gap",
+# 2026-11-24) - closes a real, confirmed gap found live via the Atomic Red
+# Team T1486 test: ml_scoring.py/pipeline/features/windowing.py score
+# strictly per (host_id, process_id) - confirmed directly by reading both
+# files, zero cross-process awareness anywhere in that path. A real
+# per-process encryptor (the ART test's own shape, and - architecturally -
+# a real threat: DarkRadiation, a live bash-script-driven Linux ransomware
+# family, per this same investigation) spreads its own file activity
+# across many short-lived processes, each landing in its own single-event
+# Faust window, so no single window's own features ever cross the model's
+# threshold even though the HOST, taken as a whole, is being hit hard.
+#
+# This does NOT touch the model, its features, or the per-process
+# windowing itself (ml_scoring.py's own proven LockBit-detection path,
+# confirmed against this project's real Track B data, stays byte-for-byte
+# unchanged) - it's a NEW, additive corroboration signal, computed
+# Faust-side (ml_pipeline/faust_app/app.py, where windows actually close)
+# and fused here via the exact same optional-signal pattern
+# network_signal_result/zero_day_result already establish: a dataclass
+# result type, an extra fuse() kwarg defaulting to None (strict backward
+# compatibility - every existing caller/test is byte-for-byte unchanged),
+# and a one-step escalation rule applied only on top of an
+# ALREADY-corroborated tier.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class BurstCorroborationResult:
+    """One host's recent-window burst check, computed Faust-side (see
+    ml_pipeline/faust_app/app.py's own _record_and_count_host_burst()) -
+    mirrors NetworkSignalResult/ZeroDayResult's own shape deliberately.
+
+    matched         - True iff at least _HOST_BURST_MIN_DISTINCT_ENTITIES
+                       (that constant lives Faust-side, not here - this
+                       module makes no assumption about the threshold)
+                       distinct process_ids on the same host each closed a
+                       window with a real file-behavior signal
+                       (backend.ml_scoring._has_file_behavior_signal() -
+                       reused directly, not a new/second threshold) within
+                       a short recent period. False (not None) is the
+                       normal "checked, not clustered" result.
+    concurrent_count - the real distinct-entity count behind `matched`,
+                       for the dashboard note and audit trail. None when
+                       matched is False.
+    source          - free-text provenance ("faust_host_window_burst" for
+                       the real live computation, "fake" for test
+                       fixtures) - never used for control flow.
+    raw             - reserved for future detail (mirrors
+                       NetworkSignalResult/ZeroDayResult's own "detail
+                       lives in raw" convention) - currently always None.
+    """
+
+    matched: bool
+    concurrent_count: Optional[int] = None
+    source: str = "unknown"
+    raw: Optional[Dict[str, Any]] = None
+
+
+# ---------------------------------------------------------------------------
 # The fusion rule itself
 # ---------------------------------------------------------------------------
 
@@ -2135,6 +2194,7 @@ def fuse(
     network_signal_result: Optional[NetworkSignalResult] = None,
     zero_day_result: Optional[ZeroDayResult] = None,
     honeyfile_evidence: Optional[HoneyFileEvidence] = None,
+    burst_corroboration_result: Optional[BurstCorroborationResult] = None,
 ) -> Dict[str, Any]:
     """The core corroboration-table fusion rule (planning/risk-fusion-spec.md
     - designed here, not extracted from the SDD, which gives no formula for
@@ -2241,6 +2301,31 @@ def fuse(
     byte-for-byte backward-compatibility guarantee as every other optional
     signal above.
 
+    `burst_corroboration_result` (task "investigate the ML burst-detection gap",
+    2026-11-24, optional, default None) adds a SIXTH corroboration rule,
+    same one-step-escalation-only-on-an-already-corroborated-tier shape as
+    network's own rule (see BurstCorroborationResult's own module-level
+    comment for the full gap this closes and why). Evaluated in the fixed
+    order network -> zero_day -> burst, each applied to whatever tier the
+    previous step left behind, so the combined effect of any subset of the
+    three stays deterministic:
+
+        - Never evaluated in isolation, same principle as network's own
+          rule and for the same reason: many legitimate processes can
+          touch files on a host around the same time (a backup job, a
+          package update, several users at once) with nothing malicious
+          happening - a bare burst-clustering heuristic alone must not
+          auto-escalate a `low` base tier.
+        - If burst clustering is detected AND the tier is already `medium`
+          or `high` (from ML/threat-intel/network above), that's another
+          independent signal agreeing - escalate exactly one step further,
+          capped at `critical`.
+
+    When `burst_corroboration_result` is None (the default), the tier
+    decision and every output field are byte-for-byte identical to this
+    function's pre-this-task behavior - same strict backward-compatible
+    extension guarantee as every other optional signal above.
+
     Returns one dict carrying BOTH output shapes the spec describes, under
     unambiguous, distinctly-named keys so a caller can't confuse them:
 
@@ -2314,11 +2399,29 @@ def fuse(
         risk_tier = "critical"
     # risk_tier == "critical": no change - nothing higher to escalate to.
 
+    # This task's own escalation rule - see fuse()'s own docstring for the
+    # full reasoning. Applied AFTER network's and zero-day's own
+    # adjustments above (fixed, disclosed evaluation order, same
+    # convention those two already established). Same shape as network's
+    # own rule, deliberately NOT zero-day's: burst clustering alone, like
+    # network, is not reliable enough to promote a `low` base tier by
+    # itself (see BurstCorroborationResult's own module-level comment on
+    # the real false-positive risk - legitimate concurrent host activity).
+    burst_matched = bool(burst_corroboration_result and burst_corroboration_result.matched)
+    if burst_matched and risk_tier == "medium":
+        risk_tier = "high"
+    elif burst_matched and risk_tier == "high":
+        risk_tier = "critical"
+    # risk_tier == "low" or "critical": no change (floor and ceiling of the
+    # lattice respectively) - see docstring.
+
     arm_signals: List[str] = []
     if ml_above_threshold:
         arm_signals.append("ml_anomaly")
     if matched:
         arm_signals.append("threat_intel")
+    if burst_matched:
+        arm_signals.append("host_burst")
     if network_matched:
         arm_signals.append("network_signal")
     if zero_day_matched:
@@ -2391,6 +2494,21 @@ def fuse(
                 ),
             }
         )
+    # This task - a 6th "Host Burst" slot, same conditional-append
+    # backward-compatibility convention as Network/Zero-Day above.
+    if burst_corroboration_result is not None:
+        dashboard_signals.append(
+            {
+                "label": "Host Burst",
+                "v": 1.0 if burst_matched else 0.0,
+                "note": (
+                    f"{burst_corroboration_result.concurrent_count} distinct processes on this host "
+                    "showed real file activity within the burst window"
+                    if burst_matched
+                    else "no clustered multi-process file-activity burst observed"
+                ),
+            }
+        )
 
     # --- fusion_line: templated, no LLM call ---
     ml_phrase = (
@@ -2419,6 +2537,13 @@ def fuse(
             else "no zero-day anomaly observed"
         )
         fusion_phrases.append(zero_day_phrase)
+    if burst_corroboration_result is not None:
+        burst_phrase = (
+            f"clustered multi-process file-activity burst ({burst_corroboration_result.concurrent_count} processes)"
+            if burst_matched
+            else "no multi-process file-activity burst observed"
+        )
+        fusion_phrases.append(burst_phrase)
     fusion_line = f"{'; '.join(fusion_phrases)} -> risk_tier: {risk_tier}."
 
     result: Dict[str, Any] = {

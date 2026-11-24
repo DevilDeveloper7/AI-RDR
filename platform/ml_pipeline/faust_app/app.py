@@ -6,7 +6,12 @@ RocksDB/clean-shutdown deployment note.
 
 from __future__ import annotations
 
+import asyncio
+import ipaddress
 import os
+import re
+import time
+from collections import defaultdict
 from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple
@@ -16,7 +21,9 @@ import faust
 
 from backend.irdp.event_source import RawEvent
 from backend.ml_scoring import score_events
-from backend.risk_fusion import ThreatIntelClient, ThreatIntelResult, fuse
+from backend.risk_fusion import BurstCorroborationResult, ThreatIntelClient, ThreatIntelResult, fuse
+from ml_pipeline.faust_app.faust_window_close_patch import apply_patch as _apply_faust_window_close_patch
+from pipeline.features.event_categories import FILE_ACCESS, FILE_DELETE, FILE_MODIFY
 from ml_pipeline.faust_app.records import (
     Detection,
     Entity,
@@ -26,6 +33,14 @@ from ml_pipeline.faust_app.records import (
     WindowRange,
 )
 from ml_pipeline.worker.worker import build_threat_intel_client
+
+# Must run before `entity_windows` (below) ever processes a real window -
+# see faust_window_close_patch.py's own docstring for the real bug this
+# fixes (a Table-wide last_closed_window scalar silently suppressing
+# on_window_close/score_window for quieter partitions). Applied at import
+# time, not inside a function, so it's in effect before the Faust worker's
+# own background table-cleanup timer ever starts.
+_apply_faust_window_close_patch()
 
 # ---------------------------------------------------------------------------
 # App + topics
@@ -124,6 +139,15 @@ MAX_EVENTS_PER_WINDOW = 1000
 RULE_SUSPICIOUS_DELETE = "AIRDR Suspicious file delete after a write open in the same process"
 RULE_WRITE_OPEN = "AIRDR Any file write-open outside known-infra (broad, no path scoping)"
 RULE_PROCESS_EXEC = "AIRDR Any new process execution outside known-infra (broad, no path scoping)"
+# Added 2026-11-24 ("add real IOC extraction so M4 actually gets used"
+# follow-on) - ansible-devops-staff's setup_airdr_falco_honeyfile_watch.yml
+# deploys the matching Falco rule, scoped to /srv/finance/*, /srv/records/*
+# (the same decoy paths setup_airdr_target.yml seeds). Carries forward the
+# pre-redesign Wazuh rule 100100/100103 behavior (level 12, MITRE T1486) -
+# see score_window()'s own docstring for how this rule's match gets routed
+# to ARM's existing honeyfile special-case (select_playbook()/
+# effective_risk_tier() in backend/arm.py), not reinvented here.
+RULE_HONEYFILE_ACCESS = "AIRDR Honeyfile access"
 
 # RawEvent.auditd_syscall only understands read/write/rename/delete
 # (backend/irdp/normalize.py's own _AUDITD_SYSCALL_TO_TIER1_EVENT_TYPE) -
@@ -133,6 +157,13 @@ RULE_PROCESS_EXEC = "AIRDR Any new process execution outside known-infra (broad,
 _RULE_TO_AUDITD_SYSCALL = {
     RULE_SUSPICIOUS_DELETE: "delete",
     RULE_WRITE_OPEN: "write",
+    # The honeyfile rule itself matches open/unlink/rename in one
+    # condition (no 1:1 syscall split in its own output_fields) - "write"
+    # is the same safe fallback _RULE_TO_AUDITD_SYSCALL.get() already uses
+    # for any unrecognized rule, listed explicitly here instead of relying
+    # on that fallback so this mapping is visible at a glance rather than
+    # implicit.
+    RULE_HONEYFILE_ACCESS: "write",
 }
 
 
@@ -274,9 +305,18 @@ def _falco_event_to_raw_event(event: FalcoEvent) -> RawEvent:
         `mitre_technique.upper().startswith("T1059")` -> `"process_spawn"`
         hook rather than inventing a new classification path for this one
         rule.
+      - `RULE_HONEYFILE_ACCESS` -> `kind="fs_event"` like the two above,
+        PLUS `honey_file_triggered=True` - `RawEvent`'s own real,
+        first-class field for exactly this (backend/irdp/event_source.py),
+        already checked first in `_infer_tier1_event_type()`'s own gate
+        and already read by `score_window()`'s `fuse()` call below. This
+        is the ONE bit `score_window()` itself reads back out (see its own
+        docstring) to stamp the trigger payload for ARM's existing
+        honeyfile special-case - everything else about this event is
+        otherwise handled exactly like `RULE_WRITE_OPEN`.
 
-    Any OTHER rule string (not expected per Contract A's "exactly 3
-    strings" - defensive only) falls back to `kind="fs_event"`/
+    Any OTHER rule string (not expected per Contract A's "exactly 3 (now
+    4) strings" - defensive only) falls back to `kind="fs_event"`/
     `auditd_syscall="write"` rather than raising, consistent with this
     pipeline's existing degraded-mode discipline (never crash a whole
     window over one unrecognized record).
@@ -306,6 +346,7 @@ def _falco_event_to_raw_event(event: FalcoEvent) -> RawEvent:
         process_name=process_name,
         file_path=output_fields.get("fd.name"),
         auditd_syscall=syscall,
+        honey_file_triggered=(event.rule == RULE_HONEYFILE_ACCESS),
     )
 
 
@@ -359,6 +400,22 @@ def _build_trigger_payload(fused: Dict[str, Any]) -> Dict[str, Any]:
         payload["indicator"] = fused["indicator"]
     if fused.get("ml_detection") is not None:
         payload["ml_detection"] = fused["ml_detection"]
+    # Added 2026-11-24 ("add real IOC extraction so M4 actually gets used"
+    # follow-on) - NOT one of _arm_payload()'s own fields (fuse()'s own
+    # `honey_file_triggered` kwarg only ever populates the dashboard's
+    # display-only Honey-File signal slot, by that function's own
+    # explicit docstring contract - it never reaches _arm_payload()'s
+    # output either, in ANY existing caller, including the IRDP path).
+    # ARM's select_playbook()/effective_risk_tier() (backend/arm.py) check
+    # this exact top-level key, bypassing risk_tier entirely when set -
+    # the same thing the pre-redesign Wazuh active-response hook achieved
+    # via a separate, parallel POST straight to ARM
+    # (setup_airdr_arm_active_response.yml), now done inline here instead
+    # of a second out-of-band path. score_window() below sets
+    # fused["honeyfile_triggered"] itself (not a fuse() output field) -
+    # see that function's own docstring.
+    if fused.get("honeyfile_triggered"):
+        payload["honeyfile_triggered"] = True
     payload["source"] = "faust_stream"
     return payload
 
@@ -371,12 +428,246 @@ def _iso_millis(ts: float) -> str:
     return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
 
 
-def score_window(key: Tuple[str, int], events: List[FalcoEvent]) -> None:
+# ---------------------------------------------------------------------------
+# Real IOC extraction (2026-11-24) - closes the gap score_window()'s own
+# docstring used to disclose: Contract A's output_fields carries no
+# dedicated ip/hash/domain field for any of the 3 Falco rules, so every
+# ThreatIntelClient (M4 included, once wired in) was getting called with
+# an empty indicators dict and could never produce a real verdict.
+#
+# No new Falco rule/eBPF capability needed - the data was already flowing
+# through the pipeline unused: proc.cmdline/fd.name/proc.exe are free text
+# that malware's own command lines routinely embed a real IOC in (a
+# dropper's C2 IP/URL, a downloaded payload's hash passed as an argument,
+# etc.) - the same thing a SOC analyst does by eyeballing a command line.
+# This is pattern-matching over free text, not a guaranteed-structured
+# field, so it's a best-effort enrichment, not a new source of truth -
+# disclosed here and in score_window()'s own docstring below, same
+# "honest about what this can and can't see" discipline that function's
+# docstring already established for the lookup({}) call it replaces.
+# ---------------------------------------------------------------------------
+
+_IPV4_RE = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b")
+_SHA256_RE = re.compile(r"\b[a-fA-F0-9]{64}\b")
+_MD5_RE = re.compile(r"\b[a-fA-F0-9]{32}\b")
+# Domain from a URL only (bare hostnames in free text are too noisy/
+# ambiguous to extract reliably without a URL scheme anchoring them).
+_URL_DOMAIN_RE = re.compile(r"\bhttps?://([a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9-]+)+)")
+
+# Fields to scan, in this exact order - same priority-by-likelihood
+# reasoning as the ip->hash->domain extraction priority below (the
+# fields most likely to carry a real IOC checked first), not that it
+# changes correctness (every field is scanned regardless).
+_INDICATOR_SOURCE_FIELDS = ("proc.cmdline", "fd.name", "proc.exe")
+
+
+def _is_public_ip(ip_str: str) -> bool:
+    """This homelab's own LAN (10.20.0.0/24) and every container's
+    internal Docker network constantly appear in real cmdlines/paths
+    (ARM's own trigger URL, Kafka's broker address, etc.) - none of those
+    are real indicators, and sending them to a threat-intel provider on
+    every single window would be pure noise (and, for a provider with
+    rate limits like M4's own abuse.ch backing, wasted quota). Filters to
+    globally-routable addresses only - the same judgment call a real
+    analyst applies before ever looking an IP up."""
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    return not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified)
+
+
+def _extract_indicators(events: List[FalcoEvent]) -> Dict[str, str]:
+    """Scans this window's events for a real ip/hash/domain, checked in
+    that exact priority order (matches `M4ThreatIntelClient.lookup()`'s
+    own documented ip->hash->domain priority in `backend/risk_fusion.py`,
+    so the first match found here is also the one that priority order
+    would actually use). Stops at the first event/field that yields a
+    match - a window with a real indicator almost always carries it on
+    every event in that window anyway (same cmdline/file repeated across
+    the burst), so scanning further adds cost without changing the
+    result in practice. Returns `{}` if nothing matches, which every real
+    `ThreatIntelClient` already short-circuits to `matched=False` with no
+    network call (same disclosed "honest about nothing to check" case
+    `score_window()`'s own docstring already covers for its previous
+    `lookup({})` call)."""
+    for event in events:
+        output_fields = event.output_fields or {}
+        text = " ".join(str(output_fields.get(f) or "") for f in _INDICATOR_SOURCE_FIELDS)
+        if not text.strip():
+            continue
+
+        ip_match = _IPV4_RE.search(text)
+        if ip_match and _is_public_ip(ip_match.group(0)):
+            return {"ip": ip_match.group(0)}
+
+        sha256_match = _SHA256_RE.search(text)
+        if sha256_match:
+            return {"hash": sha256_match.group(0)}
+
+        md5_match = _MD5_RE.search(text)
+        if md5_match:
+            return {"hash": md5_match.group(0)}
+
+        domain_match = _URL_DOMAIN_RE.search(text)
+        if domain_match:
+            host = domain_match.group(1)
+            # A URL can embed a bare IP literal (http://1.2.3.4/x) - the
+            # regex itself can't tell those apart from a real hostname
+            # (both are dot-separated labels), so re-check here rather
+            # than widen the regex into something unreadable. Already
+            # covered by the ip branch above (including the private-IP
+            # filter), so just skip it here rather than double-report.
+            try:
+                ipaddress.ip_address(host)
+                continue
+            except ValueError:
+                pass
+            return {"domain": host}
+
+    return {}
+
+
+# ---------------------------------------------------------------------------
+# Host-level burst corroboration (task "investigate the ML burst-detection
+# gap", 2026-11-24). Real, confirmed gap found live via the Atomic Red Team
+# T1486 test: ml_scoring.py/pipeline/features/windowing.py score strictly
+# per (host_id, process_id) - zero cross-process awareness anywhere in that
+# path - so a per-process encryptor spreading its own file activity across
+# many short-lived processes (the ART test's own shape, and -
+# architecturally - DarkRadiation, a real bash-script-driven Linux
+# ransomware family per that same investigation) never has any single
+# window's own features cross the model's threshold, even though the HOST,
+# taken as a whole, is being hit hard. See backend.risk_fusion.
+# BurstCorroborationResult's own module-level comment for the full design
+# and why this is a NEW additive corroboration signal, not a change to the
+# model/features/per-process windowing itself (which stays byte-for-byte
+# unchanged - this project's own real, proven LockBit detection is exactly
+# matched to that per-process design and is not touched here).
+# ---------------------------------------------------------------------------
+
+#: Mirrors backend.ml_scoring's own _FILE_BEHAVIOR_MASK/
+#: _has_file_behavior_signal() exactly - duplicated, not imported across
+#: the module boundary, same "duplicate a small private helper instead of
+#: reaching for a non-exported symbol" convention this file's own
+#: _build_trigger_payload() docstring already establishes for
+#: backend.risk_fusion._arm_payload(). Unlike that one, THIS helper is
+#: safety-critical (added in ml_scoring.py after a real production false
+#: positive, see that module's own docstring) - if ml_scoring.py's version
+#: ever changes, this copy needs the same update, same as the 3 still-
+#: dormant _parse_ts copies this project's own docs already flag as
+#: needing an audit pass.
+_FILE_BEHAVIOR_MASK = FILE_ACCESS | FILE_MODIFY | FILE_DELETE
+
+
+def _has_file_behavior_signal(row: Dict[str, Any]) -> bool:
+    event_mask = row.get("event_mask") or 0
+    if event_mask & _FILE_BEHAVIOR_MASK:
+        return True
+    if (row.get("file_mod_rate") or 0) > 0:
+        return True
+    if (row.get("rename_rate") or 0) > 0:
+        return True
+    if (row.get("unique_extensions_touched") or 0) > 0:
+        return True
+    return False
+
+
+#: Calibrated against a real re-run of the Atomic Red Team T1486 test
+#: (2026-11-24): the first measurement (60.0s) was WRONG and confirmed
+#: live to miss a real burst - 3 real gpg write-open PIDs on the same
+#: host, each independently qualifying via _has_file_behavior_signal(),
+#: closed their windows 62.2s apart even though the real underlying Falco
+#: events were ~12s apart in wall-clock time. Root cause: WINDOW_SIZE_
+#: SECONDS(30) + WINDOW_EXPIRES_SECONDS(5) is only the NOMINAL latency -
+#: faust's own `table_cleanup_interval` (default 30.0s, confirmed from
+#: faust/types/settings/settings.py) is a periodic sweep, not an exact-
+#: time timer, so two entities whose windows expire seconds apart can
+#: still land in different cleanup ticks, stacking up to another full
+#: cleanup_interval of spread on top of the nominal ~35s latency - and
+#: this spread was observed to EXCEED the 60s window that was supposed to
+#: cover it (confirmed: the first qualifying entity aged out of the
+#: tracker ~2s before the third one arrived, see this fix's own MR for
+#: the live record dump). 180.0s gives real margin over that measured
+#: worst case while staying short enough that genuinely-unrelated host
+#: activity hours apart still never links. 3 distinct processes (not 2)
+#: picked deliberately conservative - two unrelated legitimate
+#: processes touching files around the same time is unremarkable; three or
+#: more, each independently showing a real file-behavior signal
+#: (_has_file_behavior_signal() above - the SAME safety-gated heuristic
+#: ml_scoring.py already trusts, not a new/looser threshold), is a real
+#: clustering signal worth corroborating with.
+_HOST_BURST_WINDOW_SECONDS = 180.0
+_HOST_BURST_MIN_DISTINCT_ENTITIES = 3
+
+#: Plain in-process state, NOT a Faust Table: this worker runs as a single
+#: process (confirmed throughout this session - one ml_pipeline-faust-app-1
+#: container, no horizontal scaling), and this is a short (60s) rolling
+#: window of recent activity - losing it on a restart is an acceptable
+#: degraded-mode, same as every other ephemeral-only state already in this
+#: pipeline (e.g. HoneyfileWatcher's own cooldown state, ansible-devops-
+#: staff's files/airdr/m3_honeyfile/m3_checkpoint3.py). Keyed by host_id ->
+#: {process_id: last_activity_monotonic_time}.
+_host_file_activity: Dict[str, Dict[Any, float]] = defaultdict(dict)
+
+
+def _record_and_count_host_burst(host_id: str, process_id: Optional[int], now: Optional[float] = None) -> int:
+    """Records this window's file-activity timestamp for (host_id,
+    process_id), prunes entries older than _HOST_BURST_WINDOW_SECONDS, and
+    returns the number of DISTINCT entities (by process_id) with a
+    recorded file-activity window on this host within that same window -
+    including this one. `now` is injectable for tests; defaults to the
+    real monotonic clock (immune to wall-clock adjustments, appropriate
+    for a pure elapsed-time window like this one)."""
+    now = time.monotonic() if now is None else now
+    per_host = _host_file_activity[host_id]
+    key = process_id if process_id is not None else "unknown"
+    per_host[key] = now
+    stale = [k for k, t in per_host.items() if now - t > _HOST_BURST_WINDOW_SECONDS]
+    for k in stale:
+        del per_host[k]
+    return len(per_host)
+
+
+async def score_window(key: Tuple[Tuple[str, int], Tuple[float, float]], events: List[FalcoEvent]) -> None:
     """`on_window_close` callback for `entity_windows` (Track 3's core
-    logic) - **plain synchronous function, never `async def`** (Faust's own
-    contract for this callback - it cannot `await` anything, which is
-    exactly why `trigger_arm()` below is a separate, genuinely-async agent
-    rather than this function POSTing to ARM directly).
+    logic).
+
+    **Correction, 2026-11-24 (root/ai-rdr-backend#2):** earlier revisions of
+    this docstring claimed this had to stay a plain synchronous function
+    because "Faust's own contract for this callback... cannot `await`
+    anything." That was wrong - confirmed directly against the installed
+    faust-streaming source: `WindowCloseCallback` is typed
+    `Callable[[Any, Any], Union[None, Awaitable[None]]]`
+    (`faust/types/tables.py`), and `Collection.on_window_close()` always
+    does `await maybe_async(self._on_window_close(key, value))`
+    (`faust/tables/base.py`) - `maybe_async()` awaits the result if it's
+    awaitable, otherwise passes it through unchanged. Verified live against
+    the real (unmodified) `Collection.on_window_close()` method with both a
+    sync and an async callback before relying on this. `trigger_arm()`
+    below stays a separate agent regardless - decoupling via
+    `detections_topic` is still the right shape for the ARM HTTP POST,
+    which happens AFTER this callback's own work is done - but THIS
+    function itself can be, and now is, `async def`, specifically so the
+    threat-intel lookup below can run off the event loop instead of
+    blocking it.
+
+    **Real incident this fixes:** `threat_intel_client.lookup()` used to run
+    synchronously, directly on Faust's single asyncio event loop, inside
+    this (previously sync) callback. When M4 (the configured threat-intel
+    provider) was unreachable - confirmed live, zero internet egress to
+    abuse.ch from this homelab - every indicator-bearing window's lookup
+    blocked the ENTIRE event loop for its own full multi-retry timeout
+    budget (tens of seconds). With `broker_session_timeout=10.0` below,
+    that was enough to miss Kafka heartbeats and trigger a consumer-group
+    rebalance mid-processing, which silently abandoned whatever
+    `_del_old_keys()` hadn't yet reached in that cleanup pass - confirmed
+    live during a real Kafka-backlog catch-up: 19 of 20 simultaneously-
+    closed windows were silently lost with no error anywhere. Running the
+    lookup in a thread executor (below) means a slow/unreachable
+    threat-intel provider can now only ever slow down scoring, never stall
+    the event loop (and therefore never the Kafka heartbeat) again -
+    whether or not M4 itself is also fixed/reachable.
 
     Rebuilds `events` (this entity's whole accumulated 30s window) into
     `RawEvent`s (`_falco_event_to_raw_event()`) and scores them via the
@@ -389,16 +680,79 @@ def score_window(key: Tuple[str, int], events: List[FalcoEvent]) -> None:
     message).
 
     Threat-intel indicators: Contract A's own `output_fields` carries no
-    `ip`/`hash` field for any of the 3 Falco rules (confirmed against the
-    contract's own example - `proc.exe`/`proc.pid`/`proc.cmdline`/
-    `proc.pname`/`fd.name`, none of which is a real IOC) - so this calls
-    `lookup({})` (an empty indicators dict). Every real `ThreatIntelClient`
-    in `backend/risk_fusion.py` already short-circuits an empty/irrelevant
-    `indicators` dict to `matched=False` with no network call (confirmed by
-    reading each one directly), so this is a disclosed, honest "nothing to
-    check yet" call, not a fabricated lookup - a later track that adds a
-    real IOC source (e.g. a file hash from `fd.name`) would change this
-    call site, not `_threat_intel_client()`'s own wiring.
+    *dedicated* `ip`/`hash`/`domain` field for any of the 3 Falco rules
+    (confirmed against the contract's own example -
+    `proc.exe`/`proc.pid`/`proc.cmdline`/`proc.pname`/`fd.name`) - but
+    real malware cmdlines/file paths routinely embed one anyway (a
+    dropper's C2 IP/URL, a payload's hash passed as an argument). As of
+    2026-11-24 (task "add real IOC extraction so M4 actually gets used"),
+    `_extract_indicators()` above pattern-matches those free-text fields
+    before this calls `lookup()`, instead of always calling `lookup({})`.
+    Every real `ThreatIntelClient` in `backend/risk_fusion.py` already
+    short-circuits an empty/irrelevant `indicators` dict to
+    `matched=False` with no network call (confirmed by reading each one
+    directly), so a window with nothing extractable still produces the
+    same disclosed, honest "nothing to check" result as before - this
+    only adds real lookups, never removes the safe fallback.
+
+    Honeyfile routing (added 2026-11-24, same day as the IOC-extraction
+    change above but a separate task/MR): when any event in this window
+    is a `RULE_HONEYFILE_ACCESS` match, the resulting trigger_payload gets
+    `honeyfile_triggered: true` stamped on it (via `fused["honeyfile_
+    triggered"]`, read back out by `_build_trigger_payload()`). This
+    reuses ARM's own EXISTING honeyfile special-case in
+    `backend/arm.py`'s `select_playbook()` (always routes to PB-04,
+    regardless of risk_tier) and `effective_risk_tier()` (critical, or
+    high if not containment-eligible) - neither of those changed here;
+    this function just started feeding them the signal the pre-redesign
+    Wazuh active-response hook used to supply out of band.
+
+    Host burst corroboration (added 2026-11-24, task "investigate the ML
+    burst-detection gap"): for each scored result with a real
+    file-behavior signal (`_has_file_behavior_signal()` above), records
+    this window's close against `_host_file_activity` and, if
+    `_HOST_BURST_MIN_DISTINCT_ENTITIES` or more DISTINCT process_ids on
+    this same host have each shown real file activity within the last
+    `_HOST_BURST_WINDOW_SECONDS`, passes a matching `BurstCorroborationResult`
+    into `fuse()` - a new, additive corroboration signal for the case this
+    per-process windowing structurally cannot see on its own: one host hit
+    by many short-lived per-file processes instead of one long-lived
+    process (the Atomic Red Team T1486 test's own shape, and -
+    architecturally - DarkRadiation, a real Linux ransomware family). See
+    `backend.risk_fusion.BurstCorroborationResult`'s own module-level
+    comment for the full escalation rule and the real false-positive risk
+    it's deliberately designed around (never escalates a `low` tier alone,
+    same principle as the existing network-signal corroboration).
+
+    **Real bug this fixes, 2026-11-24 (root/ai-rdr-backend#2 follow-on):**
+    this never actually fired in production (or in the real deployed
+    container at all) since the day it was added - every call computed a
+    DIFFERENT `hostname` per process, so `_host_file_activity` effectively
+    got a brand-new, single-entry bucket per process_id and the distinct-
+    entity count could never exceed 1. Root cause: `key` below was
+    unpacked as a flat `(hostname, proc_pid)` pair, which is what this
+    callback gets when `entity_windows` is a plain (non-windowed) Table -
+    but `entity_windows` is `.tumbling(...)`-windowed, and faust-streaming's
+    real `on_window_close` contract for a WINDOWED table hands this
+    callback `(real_key, window_range)` - confirmed live via temporary
+    `logger.warning()` tracing against the real deployed container during
+    an Atomic Red Team T1486 re-run: `key` was observed as e.g.
+    `(('airdr-target', 33004), (1795543710.0, 1795543739.9))`, so the old
+    `hostname, proc_pid = key` line bound `hostname` to the INNER
+    `(host, pid)` tuple itself (unique per process) and `proc_pid` to the
+    window-range tuple. Every unit test in
+    ml_pipeline/tests/test_faust_app.py and
+    ml_pipeline/tests/test_host_burst_corroboration.py called this
+    function directly with the oversimplified flat shape, so none of them
+    could ever have caught this - they now construct the real nested key
+    shape instead. This did NOT corrupt any stored detection/ActionRecord:
+    the `host`/`process_id`/`entity` fields ARM and ActionStore actually
+    see come from `result["host_id"]`/`result["process_id"]`
+    (`backend.ml_scoring.score_events()`'s own output), never from this
+    function's `hostname`/`proc_pid` locals - only
+    `_record_and_count_host_burst()`, this function's own `Entity(...)`
+    construction, and the `detections_topic.send_soon()` message key
+    below were affected.
     """
     if not events:
         return
@@ -417,7 +771,10 @@ def score_window(key: Tuple[str, int], events: List[FalcoEvent]) -> None:
     # unrecognized-rule fallback: normalize rather than raise.
     events = [FalcoEvent(**e) if isinstance(e, dict) else e for e in events]
 
-    hostname, proc_pid = key
+    # See this function's own docstring, "Real bug this fixes" - `key` is
+    # `(real_key, window_range)` for a `.tumbling()`-windowed Table like
+    # `entity_windows`, NOT a flat `(hostname, proc_pid)` pair.
+    (hostname, proc_pid), _window_range = key
     raw_events = [_falco_event_to_raw_event(event) for event in events]
     results = score_events(raw_events)
     if not results:
@@ -427,17 +784,57 @@ def score_window(key: Tuple[str, int], events: List[FalcoEvent]) -> None:
     window_end = window_start + WINDOW_SIZE_SECONDS
     window = WindowRange(start=_iso_millis(window_start), end=_iso_millis(window_end))
 
+    # Same "any event in the group" convention backend/irdp/pipeline.py's
+    # own run_once() already uses for this exact computation (`any(raw.
+    # honey_file_triggered for raw in group)`) - a window that contains
+    # even one honeyfile touch flags the whole window's resulting
+    # detection(s), not just a sub-event within it, since score_events()
+    # scores the window as a unit and there's no per-event trigger_payload
+    # to attach this to individually anyway.
+    honeyfile_triggered = any(e.rule == RULE_HONEYFILE_ACCESS for e in events)
+
     threat_intel_client = _threat_intel_client()
-    ti_result: ThreatIntelResult = threat_intel_client.lookup({})
+    # Off the event loop (see this function's own docstring, "Real
+    # incident this fixes") - threat_intel_client.lookup() is a plain
+    # synchronous method on every real ThreatIntelClient in
+    # backend/risk_fusion.py (uses `requests`, not `aiohttp`); running it
+    # directly here would block Faust's single event loop for however
+    # long that call takes, including a full multi-retry timeout when the
+    # provider is slow or unreachable.
+    ti_result: ThreatIntelResult = await asyncio.get_running_loop().run_in_executor(
+        None, threat_intel_client.lookup, _extract_indicators(events)
+    )
 
     for result in results:
-        fused = fuse(ml_detection=result, threat_intel_result=ti_result)
+        burst_result: Optional[BurstCorroborationResult] = None
+        if _has_file_behavior_signal(result):
+            concurrent_count = _record_and_count_host_burst(hostname, result.get("process_id"))
+            if concurrent_count >= _HOST_BURST_MIN_DISTINCT_ENTITIES:
+                burst_result = BurstCorroborationResult(
+                    matched=True, concurrent_count=concurrent_count, source="faust_host_window_burst",
+                )
+
+        fused = fuse(
+            ml_detection=result,
+            threat_intel_result=ti_result,
+            honey_file_triggered=honeyfile_triggered,
+            burst_corroboration_result=burst_result,
+        )
         # Same convention backend/irdp/pipeline.py's own run_once() already
         # follows (see that module's own comment at this exact call site):
         # attach the raw ml_detection dict so a later human approve/deny
         # decision can be joined back to the exact feature vector the
         # model scored, with no fragile after-the-fact lookup.
         fused["ml_detection"] = result
+        # fuse()'s own `honey_file_triggered` kwarg only reaches its
+        # return dict's display-only `dashboard_signals` "Honey-File"
+        # slot (see that function's own docstring) - this is a SEPARATE
+        # key `_build_trigger_payload()` reads to drive ARM's actual
+        # honeyfile routing, same "stamp one more key onto the dict this
+        # function's own caller already owns" pattern `ml_detection`
+        # above already establishes.
+        if honeyfile_triggered:
+            fused["honeyfile_triggered"] = True
 
         detection = Detection(
             entity=Entity(hostname=hostname, proc_pid=proc_pid),
@@ -457,12 +854,14 @@ def score_window(key: Tuple[str, int], events: List[FalcoEvent]) -> None:
         )
         # Same constraint as `group_by()`'s own repartition key
         # (`_entity_key_str()`'s docstring): a Kafka message key must be
-        # byte-serializable, and `key` here is the raw `(hostname,
-        # proc_pid)` tuple `on_window_close` hands this callback -
-        # confirmed live, sending it straight through crashed
-        # `[^---ProducerBuffer]` (the `send_soon()` buffer this
-        # non-blocking sync callback relies on) with the identical
-        # `TypeError: a bytes-like object is required, not 'tuple'`.
+        # byte-serializable - sending `key` (the raw, possibly nested
+        # tuple `on_window_close` hands this callback - see this
+        # function's own docstring, "Real bug this fixes") straight
+        # through crashed `[^---ProducerBuffer]` (the `send_soon()` buffer
+        # this non-blocking sync callback relies on) with
+        # `TypeError: a bytes-like object is required, not 'tuple'`, hence
+        # the string encoding here instead - now built from the correctly
+        # unpacked `hostname`/`proc_pid` above, not from `key` directly.
         detections_topic.send_soon(key=f"{hostname}:{proc_pid}", value=detection)
 
 

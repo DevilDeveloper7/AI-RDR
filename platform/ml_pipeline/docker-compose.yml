@@ -74,6 +74,18 @@ services:
       # IP/domain with concrete malicious verdicts; OTX is pure bonus
       # context (capped below "malicious" on its own) and needs its own
       # separate registration, not done as part of this task.
+      #
+      # M4_MOCK_PROVIDERS (added 2026-11-24, root/ai-rdr-backend#2) -
+      # NOT automatically passed through from .env like the others above
+      # (compose only interpolates a .env value into a `${VAR}` reference
+      # here, it doesn't forward the whole file) - must be listed
+      # explicitly like this to actually reach the container. Confirmed
+      # this homelab has no internet egress to abuse.ch at all, so M4's
+      # real provider can never succeed here; defaults to "0" (real mode)
+      # when unset, matching create_app()'s own `os.environ.get(...) ==
+      # "1"` check, so this stays a no-op everywhere else .env doesn't
+      # set it.
+      M4_MOCK_PROVIDERS: "${M4_MOCK_PROVIDERS:-0}"
       M4_CACHE_PATH: /data/m4_cache.sqlite3
       M4_HOST: "0.0.0.0"
       M4_PORT: "5004"
