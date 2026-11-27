@@ -68,7 +68,7 @@ export default function AlertDetailPage() {
             </div>
             {a.confidence != null && (
               <div className="risk" role="group" aria-label="ML confidence">
-                <div className="row"><span className="tag crit">ML confidence</span><span className="big">{Math.round(a.confidence * 100)}%</span></div>
+                <div className="row"><span className="mut">ML confidence</span><span className="big">{Math.round(a.confidence * 100)}%</span></div>
                 <div className="track"><i style={{ width: `${Math.round(a.confidence * 100)}%` }} /></div>
               </div>
             )}

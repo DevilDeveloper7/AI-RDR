@@ -19,14 +19,14 @@ export default function IntegrationsPage() {
     <section className="screen">
       {head}
       <div className="grid">
-        <div className="card c12"><h3 className="rule">Components</h3>
+        <div className="card c12" data-tour="integrations"><h3 className="rule">Components</h3>
           <div className="tw"><table>
             <thead><tr><th>Component</th><th>Interface</th><th>Endpoint</th><th>Status</th><th>Last check</th><th /></tr></thead>
             <tbody>
               {data.components.map((r) => (
                 <tr key={r.module}>
                   <td className="nowrap"><b>{r.module}</b> <span className="mut">{r.name}</span></td>
-                  <td>{r.interface}{r.mode === 'mock' && <span className="sub" style={{ fontFamily: 'inherit', fontSize: 12 }}>Mock · provisional</span>}</td>
+                  <td>{r.interface}{r.mode === 'mock' && <span className="sub plainsub">Mock · provisional</span>}</td>
                   <td className="mono">{r.endpoint}</td>
                   <td><IntegrationBadge status={r.status} /></td><td className="mono">{fmtTime(r.last_check)}</td>
                   <td>{r.module !== 'M6' && <button className="btn" onClick={() => check(r.module.toLowerCase(), `${r.module} check complete`)}>Check</button>}</td>
@@ -34,6 +34,9 @@ export default function IntegrationsPage() {
               ))}
             </tbody>
           </table></div>
+          {data.components.some((c) => c.status === 'Stubbed' || c.mode === 'mock') && (
+            <p className="foot">Stubbed components use mock, provisional data. They are placeholders for modules that are not connected yet, not live integrations.</p>
+          )}
         </div>
         <div className="card c12"><h3 className="rule">Integration test<span>Last run {fmtTime([...data.recent_tests].map((t) => t.timestamp).sort().pop())}</span></h3>
           <div className="tw"><table><tbody>

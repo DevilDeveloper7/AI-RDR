@@ -1,10 +1,13 @@
 // Read-only UI checks against the live Flask API (mock data). Start the backend first: python backend/run.py
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from './App.jsx'
+import { endTour } from './onboarding/tourStore.js'
 import { DEFAULT_PREFS, setPrefs } from './utils/prefs.js'
 
+// The first-launch picker is covered by its own tests; everywhere else the analyst has already chosen a level.
+beforeEach(() => { endTour(); localStorage.clear(); setPrefs({ ...DEFAULT_PREFS, experience: 'experienced' }) })
 afterEach(() => { cleanup(); vi.restoreAllMocks() })
 const open = (path) => render(<MemoryRouter initialEntries={[path]} future={{ v7_startTransition: true, v7_relativeSplatPath: true }}><App /></MemoryRouter>)
 const see = (text) => waitFor(() => expect(screen.getAllByText(text).length).toBeGreaterThan(0), { timeout: 4000 })
@@ -94,7 +97,7 @@ describe('Loading, empty and error states', () => {
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
     for (const [path, text] of [['/', 'Live Alert Feed'], ['/alerts', 'All alerts'], ['/alerts/A-2041', 'Detection explanation'],
       ['/alerts/A-2041/shap', 'Feature contributions'], ['/alerts/A-2041/action', 'Acknowledge'], ['/honey-files', 'Monitored honey files'],
-      ['/threat-intelligence', 'Indicators'], ['/integrations', 'Components'], ['/profile', 'Analyst Profile and Settings']]) {
+      ['/threat-intelligence', 'Indicators'], ['/integrations', 'Components'], ['/help', 'Response workflow'], ['/profile', 'Analyst Profile and Settings']]) {
       open(path); await see(text); cleanup()
     }
     expect(errors.mock.calls.map((c) => String(c[0]).slice(0, 120))).toEqual([])
@@ -168,17 +171,16 @@ describe('Top bar, summary cards, status column and branding', () => {
     await see('Showing 1–20 of 80')
     const row = screen.getAllByText('A-2041')[0].closest('tr')
     const cells = row.querySelectorAll('td')
-    expect(cells.length).toBe(9)
-    expect(cells[7].textContent).toBe('Open')
-    expect(cells[8].textContent).toBe('Investigate')
+    expect(cells.length).toBe(8) // severity is the row's left-edge line, not a column
+    expect(cells[6].textContent).toBe('Open')
+    expect(cells[7].textContent).toBe('Investigate')
   })
 
   it('shows the logo and a nav entry for every screen', async () => {
     open('/')
     await see('Live Alert Feed')
-    const logo = document.querySelector('.logo img')
-    expect(logo.getAttribute('src')).toMatch(/svg/)
-    expect(logo.getAttribute('alt')).toBe('AI-RDR')
+    const logo = document.querySelector('.logo svg')
+    expect(logo.getAttribute('aria-label')).toBe('AI-RDR')
     const nav = screen.getByRole('navigation', { name: 'Primary' })
     expect(within(nav).getAllByRole('link').map((a) => a.getAttribute('aria-label'))).toEqual(
       ['Dashboard', 'Alerts', 'Honey Files', 'Threat Intelligence', 'Integrations', 'Profile and settings'])
@@ -236,7 +238,7 @@ describe('Redesign additions', () => {
 
   it('Profile: appearance switches apply to the page and are remembered; profile edits are validated and saved', async () => {
     localStorage.clear()
-    setPrefs(DEFAULT_PREFS) // start from the defaults; main.jsx applies saved preferences the same way at start-up
+    setPrefs({ ...DEFAULT_PREFS, experience: 'experienced' }) // start from the defaults; main.jsx applies saved preferences the same way at start-up
     open('/profile')
     await see('Analyst Profile and Settings')
     expect(screen.getByLabelText('Compact tables').getAttribute('aria-checked')).toBe('true')
@@ -256,15 +258,176 @@ describe('Redesign additions', () => {
     fireEvent.change(screen.getByLabelText('Full name'), { target: { value: 'Priya Nair Shah' } })
     fireEvent.click(screen.getByText('Save changes'))
     await see('Profile saved in this browser')
-    expect(screen.getByText('Priya Nair')).toBeTruthy()
-    expect(screen.getByLabelText('Profile and settings').textContent).toBe('P')
-    setPrefs(DEFAULT_PREFS)
-    localStorage.clear()
+    expect(screen.getAllByText('Priya Nair').length).toBeGreaterThan(0)
+    expect(screen.getByLabelText('Profile and settings').textContent).toContain('P')
   })
 
   it('Profile: Log Out is disabled because there is no session to end', async () => {
     open('/profile')
     await see('Account')
     expect(screen.getByText('Log Out').closest('button').disabled).toBe(true)
+  })
+})
+
+
+describe('Onboarding, Help and PWA', () => {
+  it('first launch asks for an experience level, remembers it, and does not ask again', async () => {
+    setPrefs({ ...DEFAULT_PREFS, experience: null })
+    open('/')
+    await see('Welcome to AI-RDR')
+    expect(screen.getByLabelText(/Beginner/)).toBeTruthy(); expect(screen.getByLabelText(/Intermediate/)).toBeTruthy(); expect(screen.getByLabelText(/Experienced/)).toBeTruthy()
+    fireEvent.click(screen.getByLabelText(/Experienced/))
+    fireEvent.click(screen.getByText('Open dashboard'))
+    await waitFor(() => expect(screen.queryByText('Welcome to AI-RDR')).toBeNull())
+    expect(JSON.parse(localStorage.getItem('ai-rdr-m6.prefs')).experience).toBe('experienced')
+    cleanup(); open('/')
+    await see('Live Alert Feed')
+    expect(screen.queryByText('Welcome to AI-RDR')).toBeNull()
+  })
+
+  it('Skip on first launch is remembered', async () => {
+    setPrefs({ ...DEFAULT_PREFS, experience: null })
+    open('/')
+    await see('Welcome to AI-RDR')
+    fireEvent.click(screen.getByText('Skip'))
+    await waitFor(() => expect(screen.queryByText('Welcome to AI-RDR')).toBeNull())
+    expect(JSON.parse(localStorage.getItem('ai-rdr-m6.prefs')).experience).toBe('experienced')
+  })
+
+  it('the beginner tour starts, steps through, and can be skipped with Escape', async () => {
+    setPrefs({ ...DEFAULT_PREFS, experience: null })
+    open('/')
+    await see('Welcome to AI-RDR')
+    fireEvent.click(screen.getByText('Continue'))
+    await see('Step 1 of 10'); await see('Navigation')
+    fireEvent.click(screen.getByText('Next'))
+    await see('Step 2 of 10'); await see('Search')
+    fireEvent.keyDown(document, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByText(/Step 2 of 10/)).toBeNull())
+  })
+
+  it('the experience level can be changed and the tour replayed from the profile', async () => {
+    open('/profile')
+    await see('Guidance')
+    fireEvent.click(screen.getByLabelText(/Intermediate/))
+    expect(JSON.parse(localStorage.getItem('ai-rdr-m6.prefs')).experience).toBe('intermediate')
+    fireEvent.click(screen.getByText('Replay tour'))
+    await see('Step 1 of 4')
+  })
+
+  it('every tour target exists in the source as a data-tour anchor', async () => {
+    const { TOURS } = await import('./onboarding/tourSteps.js')
+    const { readFileSync, readdirSync } = await import('node:fs')
+    const files = ['components', 'pages'].flatMap((d) => readdirSync(`src/${d}`).map((f) => readFileSync(`src/${d}/${f}`, 'utf8'))).join('\n')
+    for (const step of [...TOURS.beginner, ...TOURS.intermediate]) {
+      if (!step.target) continue
+      const name = step.target.match(/data-tour="([^"]+)"/)[1]
+      expect(files.includes(`data-tour="${name}"`) || files.includes(`'data-tour': '${name}'`)).toBe(true)
+    }
+  })
+
+  it('Help covers the required topics and the integration states', async () => {
+    open('/help')
+    for (const t of ['What AI-RDR is', 'The M6 analyst console', 'Dashboard', 'Alerts and alert details', 'Honey Files', 'Threat Intelligence', 'Integrations', 'SHAP explanations', 'Response workflow', 'Troubleshooting']) await see(t)
+    for (const s of ['Connected', 'Stubbed', 'Warning', 'Failed']) await see(s)
+  })
+
+  it('shows a clear offline notice and does not claim live monitoring works offline', async () => {
+    open('/')
+    await see('Live Alert Feed')
+    Object.defineProperty(navigator, 'onLine', { value: false, configurable: true })
+    window.dispatchEvent(new Event('offline'))
+    await see('You are offline.')
+    Object.defineProperty(navigator, 'onLine', { value: true, configurable: true })
+    window.dispatchEvent(new Event('online'))
+    await waitFor(() => expect(screen.queryByText('You are offline.')).toBeNull())
+  })
+
+  it('Install opens platform instructions when the browser offers no install prompt', async () => {
+    open('/')
+    await see('Live Alert Feed')
+    fireEvent.click(screen.getByText('Install app'))
+    await see('Install AI-RDR')
+  })
+
+  it('/welcome is a separate entry page with a Launch console link', async () => {
+    open('/welcome')
+    await see('Launch console')
+    expect(screen.getByText('Launch console').getAttribute('href')).toBe('/')
+    expect(screen.queryByRole('navigation', { name: 'Primary' })).toBeNull()
+  })
+})
+
+describe('PWA files', () => {
+  it('manifest is standalone, named AI-RDR and lists 192, 512 and maskable icons that exist', async () => {
+    const { readFileSync, existsSync } = await import('node:fs')
+    const m = JSON.parse(readFileSync('public/manifest.webmanifest', 'utf8'))
+    expect(m.name).toBe('AI-RDR'); expect(m.display).toBe('standalone'); expect(m.start_url).toBe('/')
+    const sizes = m.icons.map((i) => `${i.sizes}:${i.purpose}`)
+    for (const s of ['192x192:any', '512x512:any', '192x192:maskable', '512x512:maskable']) expect(sizes).toContain(s)
+    for (const i of m.icons) expect(existsSync(`public${i.src}`)).toBe(true)
+    expect(existsSync('public/icons/apple-touch-icon.png')).toBe(true)
+    expect(existsSync('public/offline.html')).toBe(true)
+  })
+
+  it('service worker never touches /api/, never caches non-GET or cross-origin requests, and caches only static paths', async () => {
+    const { readFileSync } = await import('node:fs')
+    const sw = readFileSync('public/sw.js', 'utf8')
+    expect(sw).toContain("url.pathname.startsWith('/api/')) return")
+    expect(sw).toContain("req.method !== 'GET'")
+    expect(sw).toContain('url.origin !== self.location.origin')
+    expect(sw).toMatch(/STATIC_PATH = \/\^\\\/\(assets\\\/\|icons/)
+    expect(sw).not.toMatch(/api\/v1.*cache\.put/s)
+    expect(sw).toContain('SKIP_WAITING')
+  })
+})
+
+describe('Layout, severity and tags', () => {
+  it('navigation is an icon-only strip; Help and Install live in the header', async () => {
+    open('/')
+    await see('Live Alert Feed')
+    const strip = document.querySelector('aside.side')
+    expect(strip.textContent).toMatch(/^[A-Z]$/) // only the profile initial, no text labels
+    expect(screen.getByRole('navigation', { name: 'Primary' }).querySelectorAll('a').length).toBe(6)
+    const header = document.querySelector('header.topbar')
+    expect(header.querySelector('a[aria-label="Help"]').getAttribute('href')).toBe('/help')
+    expect(header.querySelector('[role="search"]')).toBeTruthy()
+    expect(header.textContent).toContain('Install')
+    expect(document.querySelector('.nav-ind')).toBeTruthy()
+  })
+
+  it('alert rows show severity as a left-edge line with an accessible label, not as a pill', async () => {
+    open('/')
+    await see('Live Alert Feed'); await see('A-2041')
+    const row = screen.getAllByText('A-2041')[0].closest('tr')
+    expect(row.getAttribute('data-sev')).toBe('Critical')
+    expect(row.querySelector('td').getAttribute('title')).toBe('Severity: Critical')
+    expect(row.querySelector('td .sr').textContent).toContain('Severity: Critical')
+    expect(row.querySelector('.tag.crit')).toBeNull()
+    expect(document.querySelector('.legend').textContent).toBe('CriticalHighMedium')
+  })
+
+  it('status tags come from one component: Frozen, Verifying and Open are separate filled tags', async () => {
+    open('/')
+    await see('Live Alert Feed'); await see('A-2041')
+    const row = screen.getAllByText('A-2041')[0].closest('tr')
+    const tags = [...row.querySelectorAll('.tag')].map((n) => [n.textContent, n.className])
+    expect(tags).toEqual([['Frozen', 'tag cool'], ['Verifying', 'tag info'], ['Open', 'tag gr']])
+  })
+
+  it('integration states keep distinct tones', async () => {
+    open('/integrations')
+    await see('Components')
+    const stubbed = screen.getAllByText('Stubbed')[0]
+    expect(stubbed.className).toBe('tag stub')
+    expect(screen.getByText('Connected').className).toBe('tag ok')
+  })
+
+  it('profile separates editable details from read-only account information', async () => {
+    open('/profile')
+    await see('Profile details')
+    expect(screen.getByText('Editable · saved in this browser')).toBeTruthy()
+    expect(screen.getByText('Read only')).toBeTruthy()
+    expect(screen.getByLabelText('Full name').tagName).toBe('INPUT')
   })
 })

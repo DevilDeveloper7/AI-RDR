@@ -1,28 +1,57 @@
 /* Design tokens. Light is the default; the Profile page switches [data-theme="dark"] on <html>. */
 :root{
-  --primary-red:#C81E1E;--primary-red-dark:#9F1717;--primary-red-light:#FCE8E8;
-  --background:#F7F7F8;--surface:#fff;--surface-secondary:#F2F2F4;
-  --text-primary:#171717;--text-secondary:#6B7280;
-  --border:#E4E4E7;--hair:#F0F0F2;
-  --success:#15803D;--warning:#B45309;--danger:#C81E1E;
-  --glow:rgba(200,30,30,.07);--glow-strong:rgba(200,30,30,.13);
-  --row-hover:#FDF1F1;--danger-border:#F1B5B5;--danger-surface:#FFF9F9;
-  --nav-bg:linear-gradient(180deg,#fff 0%,#FFF5F5 100%);
-  --success-soft:#E3F4E8;
+  --primary-red:#C81E1E;--primary-red-dark:#A11818;--primary-red-light:#FDEDED;--red-text:#B91C1C;
+  --background:#EDEAEA;--surface:#FFFFFF;--surface-secondary:#F6F3F3;
+  --text-primary:#1A1617;--text-secondary:#6B6567;
+  --border:#EAE2E2;--hair:#F2ECEC;
+  --success:#15803D;--warning:#B45309;--danger:#C81E1E;--info:#4F46E5;--amber:#92650A;--orange:#C2410C;
+  --row-hover:#FEF6F6;--danger-border:#F0BDBD;--danger-surface:#FFFAFA;
+  --logo-ink:#171717;
+  --shadow:0 1px 2px rgba(26,22,23,.04);--shadow-pop:0 16px 48px rgba(26,22,23,.16);
+  --scrim:rgba(26,22,23,.42);
   --font:'Inter Variable',Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
   --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;
-  --r:8px;--r-card:24px;
+  /* Shape language: large continuous corners on containers, softer on controls, full pills only for tags and switches. */
+  --r-xl:28px;--r-card:24px;--r-lg:20px;--r:14px;--r-sm:11px;--r-pill:999px;--strip-w:58px;--frame:12px;
+  --corner:superellipse(1.7); /* about 60% corner smoothing where the browser supports corner-shape */
+  /* Status tags: [background, text, ring] */
+  /* Navigation strip: light surface in the light theme, graphite in the dark theme */
+  --strip:rgba(255,255,255,.72);--strip-edge:#EAE2E2;--strip-fg:#6B6567;--strip-fg-hi:#1A1617;--strip-on:#B91C1C;--strip-ind:rgba(200,30,30,.08);--strip-ring:rgba(200,30,30,.5);
+  --strip-hover:rgba(26,22,23,.05);--strip-rule:rgba(26,22,23,.1);--strip-ink:#171717;--strip-av-bg:#1A1617;--strip-av-fg:#FFFFFF;--strip-shadow:0 1px 0 rgba(255,255,255,.85) inset,0 6px 20px -10px rgba(26,22,23,.18);
+  /* Glass (light theme): translucent bars with a soft blur; solid fallbacks below */
+  --glass-blur:blur(20px) saturate(160%);--glass-bar:rgba(255,255,255,.72);--bar-shadow:0 1px 0 rgba(255,255,255,.85) inset,0 6px 20px -10px rgba(26,22,23,.18);--strip-solid:#FFFFFF;
+  /* Severity: bars on the left edge of alert rows */
+  --sev-crit:#D92D2D;--sev-high:#F08A24;--sev-med:#E8B40C;--sev-gr:#A09A9C;
+  /* Status tags (filled): [background, text] */
+  --tg-crit:#C81E1E;--tg-crit-fg:#fff;--tg-mal:#A01616;--tg-mal-fg:#fff;
+  --tg-danger:#FAD3D0;--tg-danger-fg:#9F150E;--tg-high:#FFDFC0;--tg-high-fg:#8F3A04;
+  --tg-med:#FAE7A0;--tg-med-fg:#6A4A00;--tg-amber:#FBE0A0;--tg-amber-fg:#744000;
+  --tg-ok:#CBEDD7;--tg-ok-fg:#115A2B;--tg-teal:#C2EDE4;--tg-teal-fg:#085C50;
+  --tg-cool:#D0E5FB;--tg-cool-fg:#0D4686;--tg-info:#E0D9FB;--tg-info-fg:#472CB0;
+  --tg-stub:#E6E3E3;--tg-stub-fg:#554F51;--tg-gr:#DCD8D8;--tg-gr-fg:#3D383A;
+  --tg-dark:#2B2527;--tg-dark-fg:#fff;--tg-active:#F9D5D5;--tg-active-fg:#A31515;
   color-scheme:light;
 }
 :root[data-theme="dark"]{
-  --primary-red-light:#3B1A1C;--primary-red-dark:#F07575;
-  --background:#0F1012;--surface:#17181B;--surface-secondary:#202126;
-  --text-primary:#F3F3F4;--text-secondary:#9AA0AB;
-  --border:#2C2D33;--hair:#26272C;
-  --success:#4ADE80;--warning:#F59E0B;
-  --glow:rgba(240,90,90,.10);--glow-strong:rgba(240,90,90,.20);
-  --row-hover:#241A1C;--danger-border:#6B2A2C;--danger-surface:#1E1517;
-  --nav-bg:linear-gradient(180deg,#1B1C20 0%,#201719 100%);
-  --success-soft:#14301F;
+  --primary-red:#D93636;--primary-red-dark:#F08080;--primary-red-light:#2B1719;--red-text:#F28B8B;
+  --background:#0C0C0E;--surface:#17171A;--surface-secondary:#1E1E22;
+  --text-primary:#F3F3F4;--text-secondary:#A0A0AA;
+  --border:#2E2E34;--hair:#26262B;
+  --success:#4ADE80;--warning:#F59E0B;--info:#A5A8FF;--amber:#E9B949;--orange:#FB923C;
+  --row-hover:#211A1C;--danger-border:#6B2A2C;--danger-surface:#1E1517;
+  --logo-ink:#F3F3F4;
+  --shadow:none;--shadow-pop:0 16px 48px rgba(0,0,0,.5);
+  --scrim:rgba(0,0,0,.6);
+  --glass-blur:none;--glass-bar:#17171A;--bar-shadow:none;--strip-solid:#232327;
+  --strip:#232327;--strip-edge:rgba(255,255,255,.08);--strip-fg:rgba(255,255,255,.6);--strip-fg-hi:#fff;--strip-on:#fff;--strip-ind:rgba(255,255,255,.1);--strip-ring:rgba(238,96,96,.6);
+  --strip-hover:rgba(255,255,255,.07);--strip-rule:rgba(255,255,255,.12);--strip-ink:#fff;--strip-av-bg:#fff;--strip-av-fg:#1E1C1D;--strip-shadow:0 8px 24px -12px rgba(0,0,0,.4);
+  --sev-crit:#EF4444;--sev-high:#F59E42;--sev-med:#EBC22E;--sev-gr:#6F6F78;
+  --tg-crit:#D93636;--tg-mal:#B02525;
+  --tg-danger:#4C2022;--tg-danger-fg:#FFB4B0;--tg-high:#4B2D15;--tg-high-fg:#FFB97F;
+  --tg-med:#463B10;--tg-med-fg:#F3D66E;--tg-amber:#4B3908;--tg-amber-fg:#F8CD66;
+  --tg-ok:#18402B;--tg-ok-fg:#8AE5AE;--tg-teal:#13413C;--tg-teal-fg:#7DE0D3;
+  --tg-cool:#16385C;--tg-cool-fg:#90CBFF;--tg-info:#2E2B66;--tg-info-fg:#B6ACFF;
+  --tg-stub:#34343B;--tg-stub-fg:#C4C4CD;--tg-gr:#3F3F47;--tg-gr-fg:#D2D2DA;
+  --tg-dark:#F3F3F4;--tg-dark-fg:#111113;--tg-active:#4B2123;--tg-active-fg:#FFB4B0;
   color-scheme:dark;
 }

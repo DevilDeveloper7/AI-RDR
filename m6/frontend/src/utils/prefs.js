@@ -6,6 +6,8 @@ const KEY = 'ai-rdr-m6.prefs'
 export const DEFAULT_PREFS = {
   fullName: PROFILE.fullName, role: PROFILE.role, email: PROFILE.email,
   dark: false, compact: true, notifyCritical: true, notifyHoney: true, digest: false,
+  // First-launch guidance: null until the analyst picks a level ('beginner' | 'intermediate' | 'experienced').
+  experience: null,
 }
 
 function read() {

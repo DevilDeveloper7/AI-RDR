@@ -2,11 +2,55 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>AI-RDR · M6 Analyst Console</title>
-    <link rel="icon" type="image/svg+xml" href="/src/assets/brand/ai-rdr-symbol.svg" />
+    <meta name="description" content="AI-RDR M6 analyst console: alerts, honey files, threat intelligence and response actions." />
+    <meta name="theme-color" content="#FFFFFF" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#121214" media="(prefers-color-scheme: dark)" />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png" />
+    <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="AI-RDR" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <script>
+      // Apply the saved theme before first paint so there is no flash.
+      try {
+        var p = JSON.parse(localStorage.getItem('ai-rdr-m6.prefs') || '{}')
+        document.documentElement.dataset.theme = p.dark ? 'dark' : 'light'
+      } catch (e) {}
+    </script>
+    <style>
+      /* Splash screen: shown once per app launch (per browser session), before the app code loads. */
+      #splash{position:fixed;inset:0;z-index:200;display:grid;place-items:center;background:#fff;color:#171717;transition:opacity .35s ease}
+      html[data-theme="dark"] #splash{background:#121214;color:#F3F3F4}
+      #splash.out{opacity:0;pointer-events:none}
+      #splash .in{display:flex;flex-direction:column;align-items:center;gap:18px;animation:sp-in .6s cubic-bezier(.22,.8,.3,1) both}
+      #splash svg{width:64px;height:64px}
+      #splash b{font:650 22px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;letter-spacing:.14em}
+      #splash b i{font-style:normal;color:#C81E1E}
+      #splash small{display:block;margin-top:8px;text-align:center;font:500 12.5px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;letter-spacing:.04em;color:#8A8486}
+      @keyframes sp-in{from{opacity:0;transform:scale(.96)}to{opacity:1;transform:none}}
+      @media (prefers-reduced-motion:reduce){#splash .in{animation:none}#splash{transition:none}}
+    </style>
   </head>
-  <body>
+  <body class="splash-on">
+    <div id="splash" aria-hidden="true">
+      <div class="in">
+        <svg viewBox="0 0 64 64" fill="none"><g stroke-width="10"><path d="M55 9V35A20 20 0 0 1 35 55H9" stroke="#C81E1E"/><path d="M9 55V29A20 20 0 0 1 29 9H55" stroke="currentColor"/><path d="M9 55H24" stroke="#C81E1E"/></g><rect x="29" y="29" width="6" height="6" fill="currentColor" transform="rotate(45 32 32)"/></svg>
+        <div><b>AI<i>-</i>RDR</b><small>M6 Analyst Console</small></div>
+      </div>
+    </div>
+    <script>
+      // Already seen in this session (reload or in-app navigation): skip the splash.
+      try {
+        if (sessionStorage.getItem('ai-rdr-splash')) { document.body.classList.remove('splash-on'); document.getElementById('splash').remove() }
+        else sessionStorage.setItem('ai-rdr-splash', '1')
+      } catch (e) {}
+    </script>
     <div id="root" style="display:contents"></div>
     <script type="module" src="/src/main.jsx"></script>
   </body>

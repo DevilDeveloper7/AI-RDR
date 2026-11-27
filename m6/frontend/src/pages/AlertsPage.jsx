@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import AlertSummaryPanel from '../components/AlertSummaryPanel.jsx'
+import { SeverityLegend } from '../components/Badge.jsx'
 import AlertTable from '../components/AlertTable.jsx'
 import FilterBar from '../components/FilterBar.jsx'
 import PageHeader from '../components/PageHeader.jsx'
@@ -64,9 +65,9 @@ export default function AlertsPage() {
       <PageHeader title="Alerts" sub="Review and investigate detected security events">
         <span className="mut">Monitoring active{data ? ` · last telemetry ${fmtTime(data.meta.reference_time)}` : ''}</span>
       </PageHeader>
-      <div className="card">
+      <div className="card" data-tour="alerts-card">
         <FilterBar filters={{ ...filters, q: qText }} facets={facets.current} onChange={(next) => (next.q !== qText ? onQuery(next.q) : setFilters(next))} onReset={() => setFilters(EMPTY)} />
-        <h3>All alerts<span>{data ? (data.total ? `Showing ${from}–${from + data.items.length - 1} of ${data.total}` : '0 results') : ''}</span></h3>
+        <h3>All alerts<SeverityLegend /><span>{data ? (data.total ? `Showing ${from}–${from + data.items.length - 1} of ${data.total}` : '0 results') : ''}</span></h3>
         {data ? (
           <AlertTable alerts={data.items} variant="full" selectedId={selectedId} onSelect={(a) => setSelectedId(a.id)} onInvestigate={open} />
         ) : <div className="pad mut">{error ? <>{error.message}{error.retryable && <> <button className="link" onClick={reload}>Retry</button></>}</> : loading && 'Loading…'}</div>}

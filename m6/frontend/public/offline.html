@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="color-scheme" content="light dark" />
+<title>Offline · AI-RDR</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+<style>
+  :root{--bg:#FBF8F8;--ink:#171717;--mut:#6B7280;--red:#C81E1E;--line:#E7E1E1}
+  @media (prefers-color-scheme:dark){:root{--bg:#121214;--ink:#F3F3F4;--mut:#9AA0AB;--red:#F07575;--line:#2C2D33}}
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;min-height:100dvh;display:grid;place-items:center;padding:24px;background:var(--bg);color:var(--ink);
+    font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;-webkit-font-smoothing:antialiased}
+  main{max-width:440px}
+  img{width:44px;height:44px;display:block;margin-bottom:28px}
+  h1{margin:0 0 10px;font-size:26px;letter-spacing:-.02em}
+  p{margin:0 0 14px;color:var(--mut)}
+  button{font:inherit;font-weight:600;border:0;border-radius:10px;padding:11px 20px;background:var(--red);color:#fff;cursor:pointer}
+  button:focus-visible{outline:2px solid var(--red);outline-offset:3px}
+  hr{border:0;border-top:1px solid var(--line);margin:26px 0 18px}
+  small{color:var(--mut);display:block}
+</style>
+</head>
+<body>
+<main>
+  <img src="/favicon.svg" alt="AI-RDR" />
+  <h1>You are offline</h1>
+  <p>The AI-RDR console needs a connection to the analyst API. Live alerts, honey-file status, threat intelligence and response actions are unavailable until you are back online.</p>
+  <p>Nothing from the console is stored on this device while offline, so no alert data is shown here.</p>
+  <button type="button" onclick="location.reload()">Try again</button>
+  <hr />
+  <small>If you are online and still see this page, the AI-RDR server may be down. Check that the backend is running.</small>
+</main>
+<script>window.addEventListener('online', function(){ location.reload() })</script>
+</body>
+</html>

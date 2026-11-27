@@ -56,7 +56,7 @@ export default function SearchBox() {
   }
 
   return (
-    <div className="search" role="search">
+    <div className="search" role="search" data-tour="search">
       <Icon name="search" />
       <input ref={input} aria-label="Search all alerts" placeholder="Search alerts, hosts, indicators" value={text}
              onChange={(e) => setText(e.target.value)} onKeyDown={onKeyDown} />

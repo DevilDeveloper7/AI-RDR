@@ -21,7 +21,7 @@ export default function ThreatIntelPage() {
     <section className="screen">
       {head}
       <div className="grid">
-        <div className="card c8" style={{ alignSelf: 'start' }}>
+        <div className="card c8" style={{ alignSelf: 'start' }} data-tour="intel">
           <h3>Indicators</h3>
           <div className="tw"><table>
             <thead><tr><th>Indicator</th><th>Type</th><th>Reputation</th><th>Source</th><th>Related alert</th><th>Checked</th></tr></thead>

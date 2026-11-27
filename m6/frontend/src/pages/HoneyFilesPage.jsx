@@ -18,11 +18,13 @@ export default function HoneyFilesPage() {
     <section className="screen">
       {head}
       <div className="grid">
-        <div className="c3"><StatCard label="Watcher" value={s.watcher_status} /></div>
-        <div className="c3"><StatCard label="Honey files" value={s.total_files} /></div>
-        <div className="c3"><StatCard label="Triggered" value={s.triggered} crit /></div>
-        <div className="c3"><StatCard label="Last interaction" value={s.last_interaction ? fmtTime(s.last_interaction.time) : '—'} /></div>
-        <div className="card c8">
+        <div className="card summary c12">
+          <StatCard label="Watcher" value={s.watcher_status} />
+          <StatCard label="Honey files" value={s.total_files} />
+          <StatCard label="Triggered" value={s.triggered} crit />
+          <StatCard label="Last interaction" value={s.last_interaction ? fmtTime(s.last_interaction.time) : '—'} />
+        </div>
+        <div className="card c8" data-tour="honey">
           <h3>Monitored honey files<span>inotify: active on {s.monitored_hosts} of {s.total_hosts} hosts</span></h3>
           <HoneyTable items={items} selected={selected} onSelect={setSelected} />
         </div>
