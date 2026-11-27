@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """M5 endpoint JSON gateway and dependency-free client for the M6 backend.
-Run the gateway through a fixed, restricted SSH command
+
+Run the gateway through a fixed, restricted SSH command, never as a public HTTP
+server. The trusted M6 backend signs its authenticated principal; browser claims
+are not authority. Importing the client does not import Linux executor modules.
 """
 import argparse
 from copy import deepcopy
@@ -150,7 +153,7 @@ class M6Gateway:
                         actor={'type': principal['type'], 'id': principal['id']}, request_id=packet['request_id'],
                         phase='rejected', outcome='failure', details={'code': code, 'executor': self.executor})
                 except Exception:
-                    pass
+                    pass  # Denial remains a denial if storage is unavailable.
             response.update(ok=False, error={'code': code, 'message': message})
         if len(canonical(response).encode()) > MAX_RESPONSE - 256:
             response = {k: response[k] for k in ('version', 'agent_id', 'request_id', 'server_time')}
@@ -388,7 +391,7 @@ class M6Gateway:
 
 class SSHTransport:
     """Fixed endpoint command, verified host key, no shell-interpolated request data."""
-    COMMAND = ('sudo -n /usr/bin/python3 /var/ossec/active-response/bin/ai_rdr_m6.py '
+    COMMAND = ('sudo -n /usr/bin/python3 /opt/ai-rdr/m5/ai_rdr_m6.py '
                '--config /etc/ai-rdr/config.json')
 
     def __init__(self, host, user, identity_file, *, port=22, known_hosts_file=None, timeout=45):
