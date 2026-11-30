@@ -295,6 +295,39 @@ def test_quiet_host_is_scored_before_the_input_ends() -> None:
     assert hosts == ["busy", "busy", "quiet", "busy", "busy"]
 
 
+def test_a_mass_rename_split_across_threads_counts_as_one_process() -> None:
+    """LockBit runs the rename loop on several threads of one process.
+
+    The lab encryptor was one thread, so the trained forest treats a share
+    near 0.25 as benign. Once a window renames more files than any benign
+    Lifecycle window, the share follows proc.pid. Fewer renames stay on the
+    thread id, and a stream without proc.pid is unchanged.
+    """
+
+    def share(renames: int, process_pid: int | None) -> float:
+        aggregator = HostWindowAggregator()
+        for index in range(renames):
+            extra = {"thread_tid": 3500 + index % 4}
+            extra["proc_pid"] = 3498 if process_pid is not None else None
+            event = parse_falco_line(
+                falco_line("lab", BASE_NS + index * 1_000_000, "rename", **extra)
+            )
+            assert event is not None
+            aggregator.add(
+                event.host,
+                event.timestamp,
+                event.syscall,
+                pid=event.pid,
+                process_pid=event.process_pid,
+            )
+        [window] = aggregator.flush()
+        return window.features["max_pid_share"]
+
+    assert share(60, 3498) == 1.0
+    assert share(31, 3498) == pytest.approx(8 / 31)
+    assert share(60, None) == pytest.approx(15 / 60)
+
+
 def test_stream_rejects_a_model_with_another_feature_version() -> None:
     service = count_service()
     service.feature_version = "0.9"

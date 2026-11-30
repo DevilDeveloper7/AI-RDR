@@ -33,6 +33,13 @@ from .features import (
 from .schema import _optional_int, _parse_timestamp, _string_or_none
 
 OPEN_THEN_READ = frozenset({"open", "openat"})
+# No benign Lifecycle window renamed more than 18 files in five seconds
+# (browser peaked at 18; every other workload stayed at or below 7). A window
+# past this is doing the mass rename the lab encryptor did as one thread.
+# LockBit spreads that same work across threads, and the trained forest reads
+# the split thread share as benign. Past the cutoff the share is reported for
+# the process instead, which is what the single-threaded training runs measured.
+PROCESS_SHARE_WHEN_RENAMES = 32
 
 # libsinsp names that differ from the kernel tracepoint names used in training.
 FALCO_SYSCALL_ALIASES = {"pread": "pread64", "pwrite": "pwrite64"}
@@ -91,6 +98,7 @@ class _Window:
         "total",
         "syscalls",
         "pids",
+        "process_pids",
         "processes",
         "read_bytes",
         "write_bytes",
@@ -105,6 +113,7 @@ class _Window:
         self.total = 0
         self.syscalls: Counter[str] = Counter()
         self.pids: Counter[int] = Counter()
+        self.process_pids: Counter[int] = Counter()
         self.processes: set[str] = set()
         self.read_bytes = 0
         self.write_bytes = 0
@@ -119,11 +128,14 @@ class _Window:
         pid: int | None,
         process_name: str | None,
         nbytes: int | None,
+        process_pid: int | None = None,
     ) -> None:
         self.total += 1
         self.syscalls[syscall] += 1
         if pid is not None:
             self.pids[pid] += 1
+        if process_pid is not None:
+            self.process_pids[process_pid] += 1
         if process_name is not None:
             self.processes.add(process_name)
         last = self.last
@@ -166,6 +178,14 @@ class _Window:
             probability = frequency / total
             entropy -= probability * math.log2(probability)
 
+        max_pid_share = max(self.pids.values(), default=0) / total
+        # See PROCESS_SHARE_WHEN_RENAMES. Absent process ids leave the
+        # thread share exactly as extract_window_features computed it.
+        if rename_count >= PROCESS_SHARE_WHEN_RENAMES and self.process_pids:
+            process_share = max(self.process_pids.values()) / total
+            if process_share > max_pid_share:
+                max_pid_share = process_share
+
         return {
             "event_count": total,
             "event_rate": total / duration,
@@ -173,7 +193,7 @@ class _Window:
             "syscall_entropy": entropy,
             "unique_pids": len(self.pids),
             "unique_processes": len(self.processes),
-            "max_pid_share": max(self.pids.values(), default=0) / total,
+            "max_pid_share": max_pid_share,
             "read_count": read_count,
             "write_count": write_count,
             "open_count": open_count,
@@ -228,6 +248,7 @@ class HostWindowAggregator:
         pid: int | None = None,
         process_name: str | None = None,
         nbytes: int | None = None,
+        process_pid: int | None = None,
     ) -> WindowFeatures | None:
         """Count one event with a normalized syscall name.
 
@@ -240,7 +261,7 @@ class HostWindowAggregator:
         elif timestamp >= window.start + self.size:
             closed = self._close(host, window)
             window = self._open(host, window.start + self.size, timestamp)
-        window.add(syscall, pid, process_name, nbytes)
+        window.add(syscall, pid, process_name, nbytes, process_pid)
         return closed
 
     def expire(self, now: float) -> list[WindowFeatures]:
@@ -293,6 +314,7 @@ class StreamEvent:
     pid: int | None = None
     process_name: str | None = None
     nbytes: int | None = None
+    process_pid: int | None = None
 
 
 def parse_falco_line(line: str, *, default_host: str = "unknown-host") -> StreamEvent | None:
@@ -334,9 +356,12 @@ def parse_falco_record(
         return None
 
     # Training PIDs come from ftrace task IDs, which are thread IDs.
+    # proc.pid is kept separately so a multi-threaded mass rename can be
+    # scored by process; see PROCESS_SHARE_WHEN_RENAMES.
     pid = _optional_int(fields.get("thread.tid"))
+    process_pid = _optional_int(fields.get("proc.pid"))
     if pid is None:
-        pid = _optional_int(fields.get("proc.pid"))
+        pid = process_pid
     nbytes = _optional_int(fields.get("evt.rawarg.size"))
     if nbytes is None:
         nbytes = _optional_int(fields.get("evt.arg.size"))
@@ -348,6 +373,7 @@ def parse_falco_record(
         pid=pid,
         process_name=_string_or_none(fields.get("proc.name")),
         nbytes=nbytes,
+        process_pid=process_pid,
     )
 
 
@@ -437,6 +463,7 @@ def score_falco_stream(
             pid=event.pid,
             process_name=event.process_name,
             nbytes=event.nbytes,
+            process_pid=event.process_pid,
         )
         if closed is not None:
             emit(closed)

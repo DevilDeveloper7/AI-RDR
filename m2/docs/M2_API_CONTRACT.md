@@ -134,10 +134,16 @@ Falco must give the same view of the host as the training traces:
   all events (`-A`, or the equivalent `base_syscalls` setting of the deployed
   version).
 - One event per syscall. The parser drops enter events (`evt.dir` is `>`).
-- Output fields `evt.type`, `evt.rawtime`, `thread.tid`, `proc.name` and
-  `evt.rawarg.size`; without `evt.rawtime` the alert's ISO `time` is used.
-  Training PIDs are ftrace thread IDs, so `thread.tid` is preferred over
-  `proc.pid`. Requested byte counts come from the `size` argument, which
+- Output fields `evt.type`, `evt.rawtime`, `thread.tid`, `proc.pid`,
+  `proc.name` and `evt.rawarg.size` (or `evt.arg.size`); without `evt.rawtime`
+  the alert's ISO `time` is used. Training PIDs are ftrace thread IDs, so
+  `thread.tid` is still the pid that `unique_pids` counts. `proc.pid` is used
+  only for `max_pid_share`, and only in a window with at least 32 renames:
+  the lab encryptor was one thread, so its thread share was its process share,
+  while LockBit splits the same rename loop across threads and the forest
+  reads that split as benign. No benign Lifecycle window renamed more than 18
+  files, so windows below the cutoff are unchanged. Requested byte counts come
+  from the `size` argument, which
   Falco reports on exit events from version 0.42; with older versions the two
   byte features read 0.
 - The `hostname` field, or `--host` when it is absent. Windows contain all
