@@ -33,19 +33,43 @@ carries the real Tier-1 8-feature vector at all. `actions` (ARM playbook
 execution results) and `cases` (AICM campaign-linking records) have no
 per-window numeric features to export.
 
-**Label, and the one disclosed simplifying assumption here**: every row
-is `label="ransomware"` - this is the controlled experiment's own known
-ground truth (the safe/real payload WAS actually run against this
-host during this window), not a human's best guess or the model's own
-prediction, exactly as trustworthy as a sandboxed research sample's own
-label. `label_type="synthetic_simulation"` is hardcoded for every file
-right now because no Track B cycle run so far has ever used
-`payload_mode=real` (confirmed: `run_detonation_cycle.yml`'s own
-docstring states real-sample detonation has never been exercised, and
-the capture script does not currently record which payload_mode a given
-run used at all). The first real-sample run will need this module (and
-that capture script) revisited together - this is a disclosed, narrow
-assumption, not a guess hidden in code.
+**Label (fixed 2026-11-29 - see git history for the prior, now-wrong,
+"every row is ransomware" version)**: the previous blanket
+`label="ransomware"` assumed every run was the safe payload against an
+unwatched scratch path, so every captured detection was definitionally
+the controlled sample itself. That stopped being true the moment real
+`payload_mode=real` LockBit runs started (2026-11-29) - most detections
+in a real run are ordinary host noise (sshd, containerd-shim, etc.)
+scored *alongside* the real payload, not instances of it. Labeling
+all of them "ransomware" would silently poison the training set with
+hundreds of mislabeled real-benign windows per run.
+
+The fix: `threat_intel` is the one signal in this pipeline that's an
+external fact (a hash/IP/domain match against a known-bad indicator
+database), not the model's own prediction about itself - so it's the
+only trustworthy ground-truth source available here. A detection is
+labeled `"ransomware"` only if some action in the same file's `actions`
+list was triggered with `"threat_intel"` in `trigger.signals`, joined
+back to the detection via `(host_id, process_id, "@timestamp")` pulled
+from that action's own `trigger.ml_detection` (the same record, stored
+twice - `detection_id` is NOT a reliable join key: confirmed absent or
+null in several of today's real capture files). `ml_anomaly`/
+`host_burst` are deliberately excluded as ground truth: trusting the
+model's own flag here would be circular (that's the exact miscalibration
+this source exists to help fix), and `host_burst` has repeatedly
+cross-attributed to unrelated short-lived processes today that were not
+the real payload. Everything else in the same file is labeled
+`"benign"` - real host background noise captured during a live run,
+not a guess.
+
+`label_type` now reflects this split using the existing taxonomy
+(`pipeline/schema.py`'s `VALID_LABEL_TYPES`, not new values): ransomware
+rows get `"real_execution"` (a researcher-run, deliberately-executed
+known sample - exactly what Track B's real payload runs are), benign
+rows get `"benign_baseline"` - replacing the old blanket
+`"synthetic_simulation"`, which was never accurate even for the
+safe-payload runs (this is a live VM detonation, not a synthetic
+sample).
 
 **Volume, honestly**: this will export 0 rows for every cycle run so far
 (confirmed live, 2026-10-29, `run_id=test1`/`test2`: both reported
@@ -75,8 +99,10 @@ IN_DIR = Path(__file__).resolve().parents[2] / "data" / "raw" / "track_b_detonat
 OUT_PATH = Path(__file__).resolve().parents[2] / "data" / "features" / "track_b_detonation_cycle_features.parquet"
 
 SOURCE_DATASET = "track_b_detonation_cycle"
-LABEL = "ransomware"
-LABEL_TYPE = "synthetic_simulation"
+LABEL_RANSOMWARE = "ransomware"
+LABEL_BENIGN = "benign"
+LABEL_TYPE_RANSOMWARE = "real_execution"
+LABEL_TYPE_BENIGN = "benign_baseline"
 
 # The exact Tier-1 feature-vector columns every other module's own load()
 # produces (pipeline/features/schema.py's feature_vector_schema) - read
@@ -100,9 +126,35 @@ _ML_DETECTION_FEATURE_KEYS = [
 ]
 
 
+def _threat_intel_confirmed_keys(actions: List[Dict[str, Any]]) -> set:
+    """Returns the `(host_id, process_id, "@timestamp")` keys of every
+    detection ARM actually treated as malicious because `threat_intel`
+    matched a known-bad indicator against it - the one externally-sourced
+    signal in this pipeline, as opposed to `ml_anomaly`/`host_burst`, which
+    are the model's own (possibly wrong) opinion about itself. See this
+    module's own docstring for why this is the only signal trusted as
+    ground truth here, and why the join key is this timestamp tuple rather
+    than `detection_id` (absent/null in several of today's real capture
+    files)."""
+    keys = set()
+    for action in actions:
+        trigger = action.get("trigger") or {}
+        if "threat_intel" not in (trigger.get("signals") or []):
+            continue
+        ml = trigger.get("ml_detection") or {}
+        host_id = ml.get("host_id")
+        process_id = ml.get("process_id")
+        ts = ml.get("@timestamp")
+        if host_id is None or process_id is None or ts is None:
+            continue
+        keys.add((host_id, process_id, ts))
+    return keys
+
+
 def build_feature_rows(cycle_files: List[Path]) -> List[Dict[str, Any]]:
     """Pure transform: every detection in every given cycle-capture JSON
-    file -> one Tier-1 feature-vector row. No network/file I/O beyond
+    file -> one Tier-1 feature-vector row, labeled per-row (see module
+    docstring) rather than blanket-labeled. No network/file I/O beyond
     reading the files it's handed - takes `cycle_files` as a real
     parameter so this is directly testable against plain tmp_path
     fixtures, same testability convention every other module in this
@@ -110,15 +162,22 @@ def build_feature_rows(cycle_files: List[Path]) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
     for path in cycle_files:
         data = json.loads(path.read_text())
+        confirmed_malicious = _threat_intel_confirmed_keys(data.get("actions") or [])
         for detection in data.get("detections") or []:
+            join_key = (
+                detection.get("host_id"),
+                detection.get("process_id"),
+                detection.get("@timestamp"),
+            )
+            is_malicious = join_key in confirmed_malicious
             row: Dict[str, Any] = {
                 "sample_id": detection.get("host_id"),
                 "process_id": detection.get("process_id"),
                 "window_index": detection.get("window_index"),
                 "window_sec": detection.get("feature_window_seconds"),
                 "source_dataset": SOURCE_DATASET,
-                "label": LABEL,
-                "label_type": LABEL_TYPE,
+                "label": LABEL_RANSOMWARE if is_malicious else LABEL_BENIGN,
+                "label_type": LABEL_TYPE_RANSOMWARE if is_malicious else LABEL_TYPE_BENIGN,
                 "label_confidence": 1.0,
                 "family": None,
                 "training_eligible": True,

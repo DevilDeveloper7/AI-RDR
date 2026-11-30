@@ -866,15 +866,40 @@ def test_medium_tier_pb02_never_gets_fast_containment(arm, controller):
     assert all(name != "freeze_process" for name, _ in controller.calls)
 
 
-def test_honeyfile_pb04_never_gets_fast_containment(arm, controller):
-    """Scope check (module docstring's own stated exclusion): PB-04 is
-    deliberately out of scope for this task."""
+def test_honeyfile_with_pid_now_also_gets_fast_containment(arm, controller):
+    """Policy reversed 2026-11-29 (explicitly confirmed with the user,
+    `_FAST_CONTAIN_PLAYBOOK_IDS`'s own comment has the full story): a real
+    confirmed-malicious honeyfile trigger carrying a genuine process_id was
+    observed live sitting in PB-04/pending_approval, never auto-contained.
+    PB-04's own main record still stays pending_approval exactly as
+    before (isolate_host/notify_and_open_case still require approval) -
+    only the SEPARATE, additive fast-contain record is new here, same
+    treatment PB-01/PB-03 already had."""
     trigger = {"host": "airdr-target", "entity": "fc7", "signals": ["honeyfile"], "process_id": 56}
     result = arm.handle_trigger(trigger)
 
     assert result["playbook_id"] == "PB-04"
+    assert result["status"] == "pending_approval"  # main record untouched
+
+    fast = _fast_contain_record(arm, result["action_id"])
+    assert fast["playbook_id"] == "PB-FAST-CONTAIN"
+    assert fast["status"] == "executed"
+    assert fast["results"][0]["action"] == "freeze_process"
+    assert controller.calls == [("freeze_process", ("airdr-target", 56))]
+
+
+def test_honeyfile_without_pid_still_never_gets_fast_containment(arm, controller):
+    """The gate's own `pid is not None` check still applies to PB-04 -
+    a bare, uncorrelated honey-file touch (no process_id at all) gets no
+    automatic action of any kind, fast-contain included. Companion to
+    test_uncorroborated_honeyfile_trigger_never_isolates above, which
+    already covers this for the main record's own isolate_host step."""
+    trigger = {"host": "airdr-target", "entity": "fc7b", "signals": ["honeyfile"]}
+    result = arm.handle_trigger(trigger)
+
+    assert result["playbook_id"] == "PB-04"
     assert len(arm.store.all()) == 1
-    assert all(name != "freeze_process" for name, _ in controller.calls)
+    assert controller.calls == []
 
 
 def test_critical_trigger_without_process_id_never_gets_fast_containment(arm, controller):

@@ -56,9 +56,26 @@ app = faust.App(
     broker=f"kafka://{KAFKA_BOOTSTRAP}",
     broker_max_poll_records=500,
     stream_buffer_maxsize=4096,
-    broker_commit_interval=2.0,
-    broker_session_timeout=10.0,
-    broker_heartbeat_interval=3.0,
+    # Real incident, 2026-11-30: a research spike's Falco config change
+    # (since reverted) flooded falco-events with an unrelated volume
+    # spike. Faust's own watchdog ("Flight Recorder") flagged commit()
+    # as hung mid-backlog-catch-up and crash-looped the container 38
+    # times before it was noticed - the same underlying fragility as
+    # the 2026-11-24 incident documented below (a slow synchronous call
+    # blowing the session timeout and triggering a rebalance), just via
+    # a different trigger this time: committing offsets for a large
+    # backlog can itself take long enough to blow a 10s session timeout.
+    # That earlier fix only moved the one slow call off the event loop;
+    # it never widened the timeout itself, which is the real fix for
+    # this whole failure *class* (anything that makes a poll/commit
+    # cycle slow, not just the one call already fixed). Raised from
+    # 10.0/3.0/2.0 with the Kafka-recommended ~1:3 heartbeat:session
+    # ratio preserved - detection latency here is dominated by the 30s
+    # window + 15s expiry, not this timeout, so the extra headroom costs
+    # nothing in practice.
+    broker_session_timeout=30.0,
+    broker_heartbeat_interval=10.0,
+    broker_commit_interval=5.0,
     producer_linger_ms=0,
     producer_acks=1,
     # Real bug found live 2026-11-18 (a real LockBit detonation): a
@@ -108,6 +125,12 @@ detections_topic = app.topic("detections", value_type=Detection)
 # the next lever but is coupled to ml_scoring.py's own WINDOW_SEC/the v5
 # model's trained feature window - NOT touched here, needs a model
 # validation pass first (see that same doc section).
+# 2026-11-29: temporarily lowered 30 -> 10 for one bounded live
+# diagnostic test (see backend/ml_scoring.py's own WINDOW_SEC docstring
+# for the full train/serve-skew disclosure this accepted for that one
+# labeled run). That test is done and its result is documented
+# (docs/security/airdr-current-architecture-*.docx) - reverted back to
+# the model's actual trained window now that the comparison is in hand.
 WINDOW_SIZE_SECONDS = 30
 WINDOW_EXPIRES_SECONDS = 5
 
@@ -600,6 +623,46 @@ def _has_file_behavior_signal(row: Dict[str, Any]) -> bool:
 _HOST_BURST_WINDOW_SECONDS = 180.0
 _HOST_BURST_MIN_DISTINCT_ENTITIES = 3
 
+#: Real bug found live, 2026-11-29 (capstone evaluation day): every real
+#: auto-executed containment attempt that day targeted the WRONG process
+#: (containerd-shim, sshd, a one-shot SFTP staging connection - see
+#: docs/security/airdr-current-architecture-*.docx §7.7) - never the real
+#: LockBit payload. Root cause traced here: `_has_file_behavior_signal()`
+#: above is a "zero vs. non-zero" gate, deliberately loose because its
+#: OTHER use (ml_scoring.py's post-model override, preventing a
+#: "ransomware" verdict with literally no file evidence) needs exactly
+#: that looseness. Reusing it here for a different purpose - deciding
+#: which entities count toward "is this host under a real multi-process
+#: burst" - was the actual bug: a single incidental touch (confirmed
+#: live: sshd's own one-event `/proc/self/oom_score_adj` write-open)
+#: already satisfies it, so on any normal host, `_HOST_BURST_MIN_DISTINCT_
+#: ENTITIES` (3) gets reached almost immediately from routine noise alone
+#: - at which point burst corroboration stops meaning "this host shows a
+#: real multi-process burst" and starts meaning "something else touched
+#: a file recently", escalating whatever unrelated entity happens to
+#: independently cross the ML threshold (itself miscalibrated - see the
+#: same architecture doc's §7.9) instead of ever requiring a link to the
+#: real attack. `_counts_toward_host_burst()` below requires genuine
+#: multi-event activity (not a rate, which the real data showed can read
+#: deceptively high for a single event in a short window) before an
+#: entity counts toward the tally at all - 3 is a disclosed, conservative
+#: floor: it excludes a one-off touch like sshd's, while still including
+#: every entity in this file's own `test_host_burst_corroboration.py`
+#: burst fixtures (4 events each) and every one of today's real
+#: threat_intel-confirmed LockBit windows past its very first (n_events=1)
+#: window - not yet fit against a wider population of real benign/
+#: malicious traffic, same tunable-judgment-call caveat as
+#: DEFAULT_THRESHOLD/confidence_level_for()'s own bands.
+_HOST_BURST_ENTITY_MIN_EVENTS = 3
+
+
+def _counts_toward_host_burst(result: Dict[str, Any]) -> bool:
+    """Stricter than `_has_file_behavior_signal()` - see
+    `_HOST_BURST_ENTITY_MIN_EVENTS`'s own comment for why a looser,
+    any-nonzero-signal gate (correct for that function's other use) was
+    the real bug here."""
+    return (result.get("n_events") or 0) >= _HOST_BURST_ENTITY_MIN_EVENTS
+
 #: Plain in-process state, NOT a Faust Table: this worker runs as a single
 #: process (confirmed throughout this session - one ml_pipeline-faust-app-1
 #: container, no horizontal scaling), and this is a short (60s) rolling
@@ -658,16 +721,22 @@ async def score_window(key: Tuple[Tuple[str, int], Tuple[float, float]], events:
     provider) was unreachable - confirmed live, zero internet egress to
     abuse.ch from this homelab - every indicator-bearing window's lookup
     blocked the ENTIRE event loop for its own full multi-retry timeout
-    budget (tens of seconds). With `broker_session_timeout=10.0` below,
-    that was enough to miss Kafka heartbeats and trigger a consumer-group
-    rebalance mid-processing, which silently abandoned whatever
-    `_del_old_keys()` hadn't yet reached in that cleanup pass - confirmed
-    live during a real Kafka-backlog catch-up: 19 of 20 simultaneously-
-    closed windows were silently lost with no error anywhere. Running the
-    lookup in a thread executor (below) means a slow/unreachable
-    threat-intel provider can now only ever slow down scoring, never stall
-    the event loop (and therefore never the Kafka heartbeat) again -
-    whether or not M4 itself is also fixed/reachable.
+    budget (tens of seconds). With `broker_session_timeout=10.0` (the value
+    at the time - since raised to 30.0 below, 2026-11-30, after a second,
+    different trigger hit this same underlying fragility: see that
+    change's own comment), that was enough to miss Kafka heartbeats and
+    trigger a consumer-group rebalance mid-processing, which silently
+    abandoned whatever `_del_old_keys()` hadn't yet reached in that cleanup
+    pass - confirmed live during a real Kafka-backlog catch-up: 19 of 20
+    simultaneously-closed windows were silently lost with no error
+    anywhere. Running the lookup in a thread executor (below) means a
+    slow/unreachable threat-intel provider can now only ever slow down
+    scoring, never stall the event loop (and therefore never the Kafka
+    heartbeat) again - whether or not M4 itself is also fixed/reachable.
+    This fixed the one specific slow call; it did not widen the timeout
+    itself, which is why the same failure shape recurred via a different
+    trigger later - see the 2026-11-30 comment on `broker_session_timeout`
+    above for the fix to the failure *class*.
 
     Rebuilds `events` (this entity's whole accumulated 30s window) into
     `RawEvent`s (`_falco_event_to_raw_event()`) and scores them via the
@@ -708,9 +777,10 @@ async def score_window(key: Tuple[Tuple[str, int], Tuple[float, float]], events:
     Wazuh active-response hook used to supply out of band.
 
     Host burst corroboration (added 2026-11-24, task "investigate the ML
-    burst-detection gap"): for each scored result with a real
-    file-behavior signal (`_has_file_behavior_signal()` above), records
-    this window's close against `_host_file_activity` and, if
+    burst-detection gap"; entity-counting gate tightened 2026-11-29, see
+    `_HOST_BURST_ENTITY_MIN_EVENTS`'s own comment): for each scored result
+    with genuine multi-event file activity (`_counts_toward_host_burst()`
+    above), records this window's close against `_host_file_activity` and, if
     `_HOST_BURST_MIN_DISTINCT_ENTITIES` or more DISTINCT process_ids on
     this same host have each shown real file activity within the last
     `_HOST_BURST_WINDOW_SECONDS`, passes a matching `BurstCorroborationResult`
@@ -807,7 +877,7 @@ async def score_window(key: Tuple[Tuple[str, int], Tuple[float, float]], events:
 
     for result in results:
         burst_result: Optional[BurstCorroborationResult] = None
-        if _has_file_behavior_signal(result):
+        if _counts_toward_host_burst(result):
             concurrent_count = _record_and_count_host_burst(hostname, result.get("process_id"))
             if concurrent_count >= _HOST_BURST_MIN_DISTINCT_ENTITIES:
                 burst_result = BurstCorroborationResult(

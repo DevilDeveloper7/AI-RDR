@@ -108,6 +108,35 @@ def test_has_file_behavior_signal_false_for_non_file_event_mask_only() -> None:
 
 
 # ---------------------------------------------------------------------------
+# _counts_toward_host_burst() - the stricter gate added 2026-11-29 (see its
+# own comment for the real mistargeting bug this fixes: a single trivial
+# touch like sshd's own one-event /proc/self/oom_score_adj write-open used
+# to be enough to count toward the burst tally).
+# ---------------------------------------------------------------------------
+
+
+def test_counts_toward_host_burst_true_at_the_event_floor() -> None:
+    assert faust_app._counts_toward_host_burst({"n_events": 3}) is True
+
+
+def test_counts_toward_host_burst_true_above_the_event_floor() -> None:
+    assert faust_app._counts_toward_host_burst({"n_events": 197}) is True
+
+
+def test_counts_toward_host_burst_false_for_a_single_event() -> None:
+    # The real sshd false-positive shape from 2026-11-29: one event, a
+    # nonzero file_mod_rate (a short-window-denominator artifact, not
+    # genuine repeated activity) - must not count toward the tally even
+    # though _has_file_behavior_signal() itself would say yes.
+    assert faust_app._counts_toward_host_burst({"n_events": 1, "file_mod_rate": 6.0}) is False
+    assert faust_app._has_file_behavior_signal({"n_events": 1, "file_mod_rate": 6.0}) is True
+
+
+def test_counts_toward_host_burst_false_for_missing_n_events() -> None:
+    assert faust_app._counts_toward_host_burst({}) is False
+
+
+# ---------------------------------------------------------------------------
 # _record_and_count_host_burst()
 # ---------------------------------------------------------------------------
 
@@ -235,3 +264,36 @@ def test_burst_corroboration_is_per_host_not_global(monkeypatch: pytest.MonkeyPa
     # airdr-target now legitimately has 3 distinct entities of its own
     # (9101, 9102, 9103) - this one SHOULD show burst corroboration.
     assert "host_burst" in last_airdr_target_detection.trigger_payload.get("signals", [])
+
+
+def test_single_event_noise_does_not_feed_the_burst_tally(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression test for the real 2026-11-29 mistargeting bug: a flood
+    of trivial, single-event touches (sshd logins, one-off container
+    churn - exactly what a real host produces constantly) must NOT by
+    itself manufacture burst corroboration for some unrelated entity. Only
+    genuinely multi-event activity should count toward the tally."""
+    sent: List[Dict[str, Any]] = []
+    monkeypatch.setattr(faust_app.detections_topic, "send_soon", lambda **kwargs: sent.append(kwargs))
+
+    host = "airdr-target"
+
+    def _fire_single_event_window(pid: int) -> Detection:
+        events = [
+            _write_open_event(
+                "2026-11-24T12:00:00.100000000Z",
+                hostname=host, pid=pid, fd_name="/proc/self/oom_score_adj", cmdline="sshd -D -R",
+            ),
+        ]
+        before = len(sent)
+        asyncio.run(faust_app.score_window(_window_key(host, pid), events))
+        assert len(sent) == before + 1
+        return sent[-1]["value"]
+
+    _fire_single_event_window(9301)
+    _fire_single_event_window(9302)
+    # A 4th, genuinely-busy entity would once have been the "3rd distinct
+    # entity" riding on top of the first 3 noise touches - with the
+    # stricter gate, none of the single-event touches registered at all,
+    # so this one has no burst corroboration to inherit.
+    quiet_fourth = _fire_single_event_window(9303)
+    assert "host_burst" not in quiet_fourth.trigger_payload.get("signals", [])

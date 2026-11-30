@@ -30,15 +30,17 @@ first). Do not "fix" this for testing convenience: the test suite
 approve/deny of the resulting pending_approval records.
 
 **Automated process containment (task "automated process containment",
-2026-11-16) is additive, NOT a loosening of the gate above.** For a
-critical/high trigger (PB-01/PB-03) that carries a `process_id`,
-`handle_trigger()` now ALSO fires `_fast_contain_process()` - a narrow,
-immediate, auto-executed attempt to freeze (fall back to terminate if
-freeze fails) just that one process. This does not touch PB-01/PB-03's own
-record at all: that record is created exactly as it always was, still
-`pending_approval`, still covering isolate_host/lock_directory/
-snapshot_target/block_ip_hash/notify_and_open_case, still requiring a human
-`approve()` before any of THOSE steps run. The fast-path result lives in a
+2026-11-16; extended to PB-04 2026-11-29 - see `_FAST_CONTAIN_PLAYBOOK_IDS`'s
+own comment for why) is additive, NOT a loosening of the gate above.** For
+a critical/high/honey-file trigger (PB-01/PB-03/PB-04) that carries a
+`process_id`, `handle_trigger()` now ALSO fires `_fast_contain_process()` -
+a narrow, immediate, auto-executed attempt to freeze (fall back to
+terminate if freeze fails) just that one process. This does not touch
+PB-01/PB-03/PB-04's own record at all: that record is created exactly as
+it always was, still `pending_approval`, still covering isolate_host/
+lock_directory/snapshot_target/block_ip_hash/notify_and_open_case, still
+requiring a human `approve()` before any of THOSE steps run. The fast-path
+result lives in a
 SEPARATE ActionRecord (its own `action_id`, `playbook_id` =
 `_FAST_CONTAIN_PLAYBOOK_ID`, never looked up in `playbooks.PLAYBOOKS` since
 it's never passed to `_execute()`) with `status="executed"` from the
@@ -111,12 +113,28 @@ _LOG_ONLY_PLAYBOOK_NAME = "Passive Monitoring (Log Only)"
 _FAST_CONTAIN_PLAYBOOK_ID = "PB-FAST-CONTAIN"
 _FAST_CONTAIN_PLAYBOOK_NAME = "Automated Process Containment (Freeze/Kill)"
 
-# Which playbooks get the fast-contain treatment - critical (PB-01) and high
-# (PB-03) only, per the module docstring. Deliberately excludes PB-04
-# (honey-file): that path's own severity/containment-eligibility is already
-# a separate, more nuanced decision (effective_risk_tier()/
-# final_detection_model()) that this task does not touch.
-_FAST_CONTAIN_PLAYBOOK_IDS = frozenset({"PB-01", "PB-03"})
+# Which playbooks get the fast-contain treatment - critical (PB-01), high
+# (PB-03), and honey-file (PB-04), per the module docstring.
+#
+# PB-04 added 2026-11-29: a real confirmed-malicious trigger (threat_intel
+# hash match + a genuine process_id from Faust's own ml scoring on the SAME
+# window) was observed live sitting in PB-04/pending_approval, never
+# auto-contained, purely because `select_playbook()` routes any
+# honeyfile-flagged window to PB-04 ahead of the critical/high tier it
+# would otherwise have gotten. PB-04 was excluded here up to that point by
+# a deliberate, incident-driven policy (the 2026-11-11 "honeyfile alone
+# never auto-isolates" decision, `allow_single_signal_containment` staying
+# off) - explicitly re-confirmed with the user before this change, since it
+# reverses that policy specifically for the fast-contain path (NOT for
+# PB-04's own isolate_host/notify_and_open_case steps below, which still
+# require human approval exactly as before - this only adds the same
+# narrow freeze-or-kill fast path PB-01/PB-03 already had). The gate below
+# already requires a real `process_id` before firing at all, so a bare,
+# uncorrelated honey-file touch (`detection_model.note` says "no
+# corroborating PID-bearing signal") still gets no automatic action of any
+# kind, fast-contain included - this only changes the case where a PID
+# genuinely is present.
+_FAST_CONTAIN_PLAYBOOK_IDS = frozenset({"PB-01", "PB-03", "PB-04"})
 
 # Denial-reason vocabulary (task "human-feedback training loop", 2026-10-15;
 # planning/human-feedback-training-loop-spec.md). ONLY "false_positive" is a
@@ -1107,10 +1125,11 @@ class ARM:
             # ever be findable by a later cross-path lookup.
             self.trigger_dedupe.record_push_trigger(entity, effective_playbook_id, action_id)
 
-        # Task "automated process containment" (2026-11-16) - see module
-        # docstring's own section on this. Independent of auto_execute
-        # below (PB-01/PB-03 never auto_execute - that's the whole point
-        # of this being a SEPARATE record, not a loosening of that gate).
+        # Task "automated process containment" (2026-11-16, extended to
+        # PB-04 2026-11-29) - see module docstring's own section on this.
+        # Independent of auto_execute below (PB-01/PB-03/PB-04 never
+        # auto_execute - that's the whole point of this being a SEPARATE
+        # record, not a loosening of that gate).
         # Gated on the SAME allow_listed check the main record's own
         # auto_execute decision uses just above, so a critical asset gets
         # no automatic action of any kind, fast-path included.

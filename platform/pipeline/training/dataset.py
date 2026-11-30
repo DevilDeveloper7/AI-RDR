@@ -101,12 +101,34 @@ LIVE_HUMAN_FEEDBACK_SOURCE_PATH = DATA_DIR / "live_airdr_human_feedback_features
 # tolerance as live_airdr_human_feedback above, for the same reason: this
 # parquet is built from an ops-synced directory of per-run capture JSON
 # files (ansible-devops-staff's run_detonation_cycle.yml), not a static
-# file this repo ships. Every row here is label="ransomware" only (a
-# single-label pure source, like elfen/lifecycle/en2025 - not mixed like
-# live_airdr_human_feedback's own approve/deny split), so it gets the
-# same single-label assertion treatment as the other pure sources.
+# file this repo ships. Fixed 2026-11-29: this used to be a single-label
+# pure source (every row "ransomware"), which was only true while every
+# cycle used the safe payload against an unwatched scratch path. Real
+# payload_mode=real runs mix real malicious windows with hundreds of real
+# benign ones (see that module's own docstring for the threat_intel-based
+# per-row labeling this now does) - so it's treated as mixed, like
+# live_airdr_human_feedback's own approve/deny split, not single-label.
 TRACK_B_SOURCE_NAME = "track_b_detonation_cycle"
 TRACK_B_SOURCE_PATH = DATA_DIR / "track_b_detonation_cycle_features.parquet"
+
+# linux_ransomware_2025 + elfen_benign_2026 (research spike, 2026-11-30;
+# pipeline/features/linux_ransomware_2025.py + elfen_benign_2026.py) - a
+# deliberately PAIRED addition, never meant to be loaded one without the
+# other: linux_ransomware_2025 alone (16 real Linux ransomware families,
+# 182 windows) improved real LockBit recall 9.1%->45.5% in an ad hoc
+# combination before this wiring existed, but has no benign rows of its
+# own and roughly quadrupled false-positive rate on other validation
+# sets when added alone. elfen_benign_2026 (19 real benign ELFEN runs,
+# 38 windows) exists specifically to pair with it. Both optional/missing-
+# tolerant like track_b_detonation_cycle above (small, research-spike
+# sources, not yet a long-term-maintained pipeline), but load_all()
+# below asserts they're both present or both absent - never just one -
+# so a future retrain can't silently reintroduce the FPR regression by
+# only picking up the ransomware half.
+LINUX_RANSOMWARE_2025_SOURCE_NAME = "linux_ransomware_2025"
+LINUX_RANSOMWARE_2025_SOURCE_PATH = DATA_DIR / "linux_ransomware_2025_features.parquet"
+ELFEN_BENIGN_2026_SOURCE_NAME = "elfen_benign_2026"
+ELFEN_BENIGN_2026_SOURCE_PATH = DATA_DIR / "elfen_benign_2026_features.parquet"
 
 # Validation-only — training_eligible=false in the file itself; never enters the split.
 VALIDATION_SOURCE_NAME = "linux_apt_2024"
@@ -311,13 +333,20 @@ def load_all() -> tuple[dict[str, pd.DataFrame], pd.DataFrame, pd.DataFrame, dic
 
     if TRACK_B_SOURCE_PATH.exists():
         track_b_df = load_source(TRACK_B_SOURCE_NAME, TRACK_B_SOURCE_PATH)
-        assert (track_b_df["label"] == "ransomware").all(), (
-            "track_b_detonation_cycle: expected every row to be label=ransomware"
+        assert set(track_b_df["label"].unique()) <= {"ransomware", "benign"}, (
+            "track_b_detonation_cycle: expected only ransomware/benign labels, got "
+            f"{sorted(set(track_b_df['label'].unique()))}"
         )
         train_dfs[TRACK_B_SOURCE_NAME] = track_b_df
         metadata["sources"][TRACK_B_SOURCE_NAME] = {
             "path": str(TRACK_B_SOURCE_PATH.relative_to(TRACK_B_SOURCE_PATH.parents[2])),
             "rows": int(len(track_b_df)),
+            # Recorded explicitly (not just the total) because this source's
+            # ransomware rows are real but few, from a single sample/host -
+            # the reproducibility record should make that imbalance visible,
+            # not just the row count.
+            "rows_ransomware": int((track_b_df["label"] == "ransomware").sum()),
+            "rows_benign": int((track_b_df["label"] == "benign").sum()),
             "sha256_16": _sha256(TRACK_B_SOURCE_PATH),
         }
     else:
@@ -327,6 +356,47 @@ def load_all() -> tuple[dict[str, pd.DataFrame], pd.DataFrame, pd.DataFrame, dic
         metadata["sources"][TRACK_B_SOURCE_NAME] = {
             "rows": 0,
             "role": "training (file not yet present — no cycle has produced real telemetry yet)",
+        }
+
+    ransomware_2025_present = LINUX_RANSOMWARE_2025_SOURCE_PATH.exists()
+    benign_2026_present = ELFEN_BENIGN_2026_SOURCE_PATH.exists()
+    assert ransomware_2025_present == benign_2026_present, (
+        "linux_ransomware_2025 and elfen_benign_2026 must be loaded together or not at "
+        "all — found only one of the two files present, refusing to proceed (loading "
+        "the ransomware source alone is the exact FPR regression this pairing exists "
+        "to avoid)"
+    )
+    if ransomware_2025_present:
+        ransomware_2025_df = load_source(
+            LINUX_RANSOMWARE_2025_SOURCE_NAME, LINUX_RANSOMWARE_2025_SOURCE_PATH
+        )
+        benign_2026_df = load_source(ELFEN_BENIGN_2026_SOURCE_NAME, ELFEN_BENIGN_2026_SOURCE_PATH)
+        train_dfs[LINUX_RANSOMWARE_2025_SOURCE_NAME] = ransomware_2025_df
+        train_dfs[ELFEN_BENIGN_2026_SOURCE_NAME] = benign_2026_df
+        metadata["sources"][LINUX_RANSOMWARE_2025_SOURCE_NAME] = {
+            "path": str(
+                LINUX_RANSOMWARE_2025_SOURCE_PATH.relative_to(
+                    LINUX_RANSOMWARE_2025_SOURCE_PATH.parents[2]
+                )
+            ),
+            "rows": int(len(ransomware_2025_df)),
+            "sha256_16": _sha256(LINUX_RANSOMWARE_2025_SOURCE_PATH),
+        }
+        metadata["sources"][ELFEN_BENIGN_2026_SOURCE_NAME] = {
+            "path": str(
+                ELFEN_BENIGN_2026_SOURCE_PATH.relative_to(ELFEN_BENIGN_2026_SOURCE_PATH.parents[2])
+            ),
+            "rows": int(len(benign_2026_df)),
+            "sha256_16": _sha256(ELFEN_BENIGN_2026_SOURCE_PATH),
+        }
+    else:
+        metadata["sources"][LINUX_RANSOMWARE_2025_SOURCE_NAME] = {
+            "rows": 0,
+            "role": "training (research-spike source, file not present)",
+        }
+        metadata["sources"][ELFEN_BENIGN_2026_SOURCE_NAME] = {
+            "rows": 0,
+            "role": "training (research-spike source, file not present)",
         }
 
     validation_df = load_source(VALIDATION_SOURCE_NAME, VALIDATION_SOURCE_PATH)

@@ -10,12 +10,16 @@ import json
 import polars as pl
 
 from pipeline.features.track_b_detonation_cycle import (
-    LABEL,
-    LABEL_TYPE,
+    LABEL_BENIGN,
+    LABEL_RANSOMWARE,
+    LABEL_TYPE_BENIGN,
+    LABEL_TYPE_RANSOMWARE,
     SOURCE_DATASET,
     build_feature_rows,
     load,
 )
+
+_TIMESTAMP = "2026-10-29T06:40:00+00:00"
 
 _DETECTION = {
     "host_id": "airdr-target",
@@ -32,8 +36,46 @@ _DETECTION = {
     "encryption_rate": 0.8,
     "anomaly_score": 0.91,
     "predicted_label": "ransomware",
-    "@timestamp": "2026-10-29T06:40:00+00:00",
+    "@timestamp": _TIMESTAMP,
 }
+
+
+def _threat_intel_action(detection):
+    """An action ARM triggered off threat_intel matching this exact
+    detection - the only kind of action that should flip a row to
+    label=ransomware."""
+    return {
+        "action_id": "a1",
+        "playbook_id": "PB-01",
+        "trigger": {
+            "signals": ["threat_intel", "host_burst"],
+            "indicator": "4dc06ecee904b9165fa699b026045c1b6408cc7061df3d2a7bc2b7b4f0879f4d",
+            "ml_detection": {
+                "host_id": detection["host_id"],
+                "process_id": detection["process_id"],
+                "@timestamp": detection["@timestamp"],
+            },
+        },
+    }
+
+
+def _ml_anomaly_only_action(detection):
+    """An action triggered by the model's own ml_anomaly/host_burst flags,
+    with no threat_intel signal - must NOT be trusted as ground truth
+    (that would be circular: it's the model's own, possibly wrong, opinion
+    about itself)."""
+    return {
+        "action_id": "a2",
+        "playbook_id": "PB-FAST-CONTAIN",
+        "trigger": {
+            "signals": ["ml_anomaly", "host_burst"],
+            "ml_detection": {
+                "host_id": detection["host_id"],
+                "process_id": detection["process_id"],
+                "@timestamp": detection["@timestamp"],
+            },
+        },
+    }
 
 
 def _write_cycle_file(tmp_path, run_id, *, detections=None, actions=None, cases=None):
@@ -62,15 +104,86 @@ def _write_cycle_file(tmp_path, run_id, *, detections=None, actions=None, cases=
 # ---------------------------------------------------------------------------
 
 
-def test_a_cycle_with_one_detection_becomes_one_ransomware_row(tmp_path):
+def test_a_detection_with_no_threat_intel_action_is_labeled_benign(tmp_path):
+    """The core fix: a detection with NO threat_intel-signaled action
+    behind it is real host background noise, not ransomware - this used
+    to be hardcoded to "ransomware" unconditionally, which is the bug this
+    module was rewritten to fix."""
     f = _write_cycle_file(tmp_path, "test1", detections=[dict(_DETECTION)])
     rows = build_feature_rows([f])
     assert len(rows) == 1
-    assert rows[0]["label"] == LABEL
+    assert rows[0]["label"] == LABEL_BENIGN
+    assert rows[0]["label_type"] == LABEL_TYPE_BENIGN
     assert rows[0]["source_dataset"] == SOURCE_DATASET
-    assert rows[0]["label_type"] == LABEL_TYPE
     assert rows[0]["label_confidence"] == 1.0
     assert rows[0]["training_eligible"] is True
+
+
+def test_a_detection_matched_by_a_threat_intel_action_is_labeled_ransomware(tmp_path):
+    detection = dict(_DETECTION)
+    f = _write_cycle_file(
+        tmp_path,
+        "test1",
+        detections=[detection],
+        actions=[_threat_intel_action(detection)],
+    )
+    rows = build_feature_rows([f])
+    assert len(rows) == 1
+    assert rows[0]["label"] == LABEL_RANSOMWARE
+    assert rows[0]["label_type"] == LABEL_TYPE_RANSOMWARE
+    assert rows[0]["label_confidence"] == 1.0
+
+
+def test_an_ml_anomaly_only_action_does_not_make_a_detection_ransomware(tmp_path):
+    """ml_anomaly/host_burst are the model's own flags, not ground truth -
+    trusting them here would be circular (this source exists to help fix
+    the model's own miscalibration, not inherit it)."""
+    detection = dict(_DETECTION)
+    f = _write_cycle_file(
+        tmp_path,
+        "test1",
+        detections=[detection],
+        actions=[_ml_anomaly_only_action(detection)],
+    )
+    rows = build_feature_rows([f])
+    assert len(rows) == 1
+    assert rows[0]["label"] == LABEL_BENIGN
+
+
+def test_a_threat_intel_action_only_confirms_the_matching_detection_not_others(tmp_path):
+    """A mix of real malicious and real benign windows in the same file -
+    only the one the threat_intel action actually matched (by host_id +
+    process_id + @timestamp) gets relabeled; every other detection in the
+    same file stays benign."""
+    malicious = dict(_DETECTION, process_id=3836, n_events=197)
+    other_1 = dict(_DETECTION, process_id=4908, n_events=11)
+    other_2 = dict(_DETECTION, process_id=3804, n_events=1)
+    f = _write_cycle_file(
+        tmp_path,
+        "test1",
+        detections=[malicious, other_1, other_2],
+        actions=[_threat_intel_action(malicious)],
+    )
+    rows = {r["process_id"]: r for r in build_feature_rows([f])}
+    assert rows[3836]["label"] == LABEL_RANSOMWARE
+    assert rows[4908]["label"] == LABEL_BENIGN
+    assert rows[3804]["label"] == LABEL_BENIGN
+
+
+def test_a_threat_intel_action_with_no_ml_detection_sub_object_matches_nothing(tmp_path):
+    """An action can carry a threat_intel signal with no ml_detection sub-
+    object at all (e.g. a honeyfile touch with no corroborating PID) - it
+    must not crash, and must not falsely confirm anything."""
+    detection = dict(_DETECTION)
+    action = {
+        "action_id": "a1",
+        "playbook_id": "PB-04",
+        "trigger": {"signals": ["threat_intel"], "indicator": "somehash"},
+    }
+    f = _write_cycle_file(tmp_path, "test1", detections=[detection], actions=[action])
+    rows = build_feature_rows([f])
+    assert len(rows) == 1
+    assert rows[0]["label"] == LABEL_BENIGN
 
 
 def test_a_cycle_with_no_detections_produces_no_rows(tmp_path):
@@ -117,7 +230,22 @@ def test_multiple_cycle_files_and_multiple_detections_all_become_rows(tmp_path):
     f2 = _write_cycle_file(tmp_path, "test2", detections=[dict(_DETECTION)])
     rows = build_feature_rows([f1, f2])
     assert len(rows) == 3
-    assert all(r["label"] == "ransomware" for r in rows)
+    # No threat_intel action in either file -> every row stays benign.
+    assert all(r["label"] == "benign" for r in rows)
+
+
+def test_a_threat_intel_match_in_one_file_does_not_leak_into_another_file(tmp_path):
+    """The malicious-key set is built per-file - a detection with the same
+    host_id/process_id/timestamp coincidentally appearing in a different
+    run's file must not be confirmed by another file's action."""
+    detection = dict(_DETECTION)
+    f1 = _write_cycle_file(
+        tmp_path, "test1", detections=[detection], actions=[_threat_intel_action(detection)]
+    )
+    f2 = _write_cycle_file(tmp_path, "test2", detections=[dict(detection)])
+    rows = build_feature_rows([f1, f2])
+    assert rows[0]["label"] == LABEL_RANSOMWARE
+    assert rows[1]["label"] == LABEL_BENIGN
 
 
 # ---------------------------------------------------------------------------
