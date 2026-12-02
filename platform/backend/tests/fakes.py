@@ -67,6 +67,10 @@ class FakeHostController(HostController):
         # seeded by tests before calling list_directory(). Unseeded lookups
         # return [] rather than raising, matching a real empty directory.
         self.directories: Dict[Tuple[str, str], List[str]] = {}
+        # Threat-intel process-hash fixture: (host, pid) -> sha256 hex,
+        # seeded by tests before calling hash_process_binary(). Unseeded
+        # lookups return None, matching a real already-exited process.
+        self.process_hashes: Dict[Tuple[str, int], str] = {}
 
     def _record(self, name: str, *args) -> None:
         self.calls.append((name, args))
@@ -86,6 +90,10 @@ class FakeHostController(HostController):
 
     def unfreeze_process(self, host, pid):
         self._record("unfreeze_process", host, pid)
+
+    def hash_process_binary(self, host, pid):
+        self._record("hash_process_binary", host, pid)
+        return self.process_hashes.get((host, pid))
 
     def block_ip_hash(self, host, value):
         self._record("block_ip_hash", host, value)

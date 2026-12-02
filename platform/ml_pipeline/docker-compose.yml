@@ -93,10 +93,19 @@ services:
       # The SQLite cache (m4_threat_intel/cache.py) - survives a
       # container recreate, same reasoning faust-data already has below.
       - m4-cache-data:/data
-    # No ports: published - M4 has no authentication of its own (its own
-    # app.py header comment says so explicitly), so it only ever needs to
-    # be reachable from faust-app over this compose stack's own internal
-    # network, never from the host or beyond it.
+    # Published 2026-12-02 (task "wire-threat-intel-into-honeyfile-
+    # fusion", live-deploy follow-up): ARM's honeyfile path
+    # (backend/app.py's _default_threat_intel_client(), on airdr-detect)
+    # needs to reach this service directly too, not just faust-app over
+    # the internal compose network. M4 still has no authentication of
+    # its own (its own app.py header comment says so explicitly), so
+    # host-level exposure is deliberately narrowed to airdr-detect's IP
+    # only via UFW (ansible-devops-staff's
+    # setup_airdr_ml_pipeline_firewall.yml), the same least-privilege
+    # posture the aggregator service's own published port already uses
+    # just below in this file.
+    ports:
+      - "5004:5004"
     restart: unless-stopped
 
   redis:

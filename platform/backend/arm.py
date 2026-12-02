@@ -84,7 +84,12 @@ if TYPE_CHECKING:
     # workaround - the annotation is never evaluated at runtime either way.
     from .irdp.writer import EventWriter
 from .host_controller import HostController
-from .risk_fusion import DEFAULT_HONEYFILE_CORRELATION_WINDOW_SECONDS, HoneyFileEvidence, final_detection_model
+from .risk_fusion import (
+    DEFAULT_HONEYFILE_CORRELATION_WINDOW_SECONDS,
+    HoneyFileEvidence,
+    ThreatIntelClient,
+    final_detection_model,
+)
 
 DEFAULT_ALLOW_LIST_PATH = Path(__file__).resolve().parent / "critical_assets.yml"
 DEFAULT_AUDIT_LOG_PATH = Path(__file__).resolve().parent / "audit_log.jsonl"
@@ -852,6 +857,7 @@ class ARM:
         event_bus: Optional[EventBus] = None,
         detection_store: Optional[DetectionStore] = None,
         event_writer: Optional[EventWriter] = None,
+        threat_intel_client: Optional[ThreatIntelClient] = None,
         allow_single_signal_containment: bool = False,
         honeyfile_correlation_window_seconds: float = DEFAULT_HONEYFILE_CORRELATION_WINDOW_SECONDS,
     ):
@@ -895,8 +901,37 @@ class ARM:
         # trigger source) so ANY current or future trigger source gets
         # this feed for free - see handle_trigger()'s own write below.
         self.event_writer = event_writer
+        # None is a real, supported mode (every existing caller/test before
+        # this task): with no threat_intel_client, the honeyfile path's own
+        # detection_model simply carries no threat-intel signal, same as
+        # today - see _honeyfile_detection_model()'s own docstring.
+        self.threat_intel_client = threat_intel_client
         self.allow_single_signal_containment = allow_single_signal_containment
         self.honeyfile_correlation_window_seconds = honeyfile_correlation_window_seconds
+
+    def _honeyfile_threat_intel_result(self, host: str, process_id: Optional[int]):
+        """Task "wire-threat-intel-into-honeyfile-fusion" (2026-12-02) -
+        the real gap `_honeyfile_detection_model()` used to hardcode None
+        for: no threat-intel lookup ever ran on the honey-file path. Hashes
+        the live process M3's own Falco correlation already resolved a PID
+        for (never the honeyfile decoy's own content - fixed bait text,
+        no malware signature) and checks it against the same
+        threat-intel backend M2's `fuse()` path already uses.
+
+        Never raises - no threat_intel_client configured, no process_id to
+        check, a process that's already exited (hash_process_binary()'s
+        own None), or a lookup failure all degrade to None here, same
+        never-raise contract as the ml_detection lookup just above this
+        method's own caller."""
+        if self.threat_intel_client is None or process_id is None:
+            return None
+        try:
+            file_hash = self.controller.hash_process_binary(host, process_id)
+            if not file_hash:
+                return None
+            return self.threat_intel_client.lookup({"hash": file_hash})
+        except Exception:
+            return None
 
     def _honeyfile_detection_model(self, trigger: Dict[str, Any], host: str, trigger_timestamp: str) -> Dict[str, Any]:
         """Task "wire-honeyfile-into-fusion" (2026-11-11) - the actual
@@ -908,6 +943,13 @@ class ARM:
         - a detection_store failure degrades to "no ML detection available"
         (same never-raise contract as `DetectionStore.list()` itself),
         never a crash on the honey-file path.
+
+        Real gap closed 2026-12-02 ("wire-threat-intel-into-honeyfile-
+        fusion"): the threat-intel leg below used to be hardcoded None -
+        M4 was simply never asked on this path, even though
+        final_detection_model() has always accepted a real
+        ThreatIntelResult here. See _honeyfile_threat_intel_result()'s own
+        docstring for how the real lookup is sourced.
 
         Returns the verdict as a plain dict (dataclasses.asdict-shaped
         subset: `tier`/`containment_eligible`/`note`, plus the nested
@@ -924,25 +966,45 @@ class ARM:
             if recent:
                 ml_detection = recent[0]
 
+        threat_intel_result = self._honeyfile_threat_intel_result(host, trigger.get("process_id"))
+
         evidence = HoneyFileEvidence(
             triggered=True,
             host_id=host,
             timestamp=trigger_timestamp,
             file_path=trigger.get("file_path"),
+            # Real gap fixed 2026-12-01: this was omitted entirely, so
+            # correlate_honeyfile() always fell through to its ml_detection-
+            # only path and reported "no corroborating PID-bearing signal"
+            # on the dashboard even when M3's own Falco correlation (M3's
+            # run_m3_watcher.py, ansible-devops-staff) HAD already resolved
+            # a real PID into this exact trigger's top-level process_id
+            # field (the same field that fixed the dashboard's "Not
+            # captured" display - see that fix's own commit). See
+            # HoneyFileEvidence/correlate_honeyfile()'s own docstrings in
+            # risk_fusion.py for the full history.
+            process_id=trigger.get("process_id"),
         )
         verdict = final_detection_model(
             ml_detection,
-            None,  # no threat-intel lookup on this path - honey-file triggers never carried one
+            threat_intel_result,
             evidence,
             allow_single_signal_containment=self.allow_single_signal_containment,
             correlation_window_seconds=self.honeyfile_correlation_window_seconds,
         )
-        return {
+        result = {
             "tier": verdict.tier,
             "containment_eligible": verdict.containment_eligible,
             "note": verdict.note,
             "correlation": {"outcome": verdict.correlation.outcome, "note": verdict.correlation.note},
         }
+        if threat_intel_result is not None:
+            result["threat_intel"] = {
+                "matched": threat_intel_result.matched,
+                "indicator": threat_intel_result.indicator,
+                "source": threat_intel_result.source,
+            }
+        return result
 
     def handle_trigger(self, trigger: Dict[str, Any]) -> Dict[str, Any]:
         host = trigger.get("host")

@@ -38,8 +38,10 @@ def _ml(anomaly_score=None, host_id="airdr-target", process_id=42, window_start_
     return detection
 
 
-def _hf(triggered=True, host_id="airdr-target", timestamp=None, file_path="/srv/finance/Q3.xlsx"):
-    return HoneyFileEvidence(triggered=triggered, host_id=host_id, timestamp=timestamp, file_path=file_path)
+def _hf(triggered=True, host_id="airdr-target", timestamp=None, file_path="/srv/finance/Q3.xlsx", process_id=None):
+    return HoneyFileEvidence(
+        triggered=triggered, host_id=host_id, timestamp=timestamp, file_path=file_path, process_id=process_id
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -109,18 +111,77 @@ def test_correlate_honeyfile_missing_timestamps_cannot_disprove_a_link():
     assert result.outcome == "possible_link"
 
 
-def test_correlate_honeyfile_never_returns_confirmed_same_process_today():
-    """Documents the real, disclosed structural limit: this codebase has
-    exactly one live PID-bearing source (ml_detection), so honey-file
-    correlation can never produce true same-process confirmation - only
-    the coarse host/time proxy. Exercises the "best case" inputs (same
-    host, same instant) to show even the strongest possible match still
-    stays possible_link, never confirmed_same_process."""
+def test_correlate_honeyfile_without_own_pid_never_returns_confirmed_same_process():
+    """The pre-2026-12-01 behavior, still true for a caller that never
+    resolves honey-file's own process_id (HoneyFileEvidence.process_id is
+    None): this codebase's only PID-bearing source in that case is
+    ml_detection, so correlation can never produce true same-process
+    confirmation - only the coarse host/time proxy. Exercises the "best
+    case" inputs (same host, same instant) to show even the strongest
+    possible match still stays possible_link, never confirmed_same_process."""
     result = correlate_honeyfile(
         _hf(host_id="airdr-target", timestamp="2026-11-07T10:00:00Z"),
         _ml(anomaly_score=0.99, host_id="airdr-target", window_start_at="2026-11-07T10:00:00Z"),
     )
     assert result.outcome == "possible_link"
+
+
+# ---------------------------------------------------------------------------
+# correlate_honeyfile() - honey-file's OWN process_id (2026-12-01 fix:
+# M3's real Falco correlation, ansible-devops-staff's run_m3_watcher.py,
+# now reaches this function via HoneyFileEvidence.process_id). Real gap
+# this closes: the dashboard always showed "no corroborating PID-bearing
+# signal" for every honey-file alert, even when M3 had already resolved a
+# real PID - because this function only ever checked ml_detection's PID.
+# ---------------------------------------------------------------------------
+
+
+def test_correlate_honeyfile_own_pid_with_no_ml_detection_is_possible_link_not_no_link():
+    """The common real case: M3's Falco correlation succeeded (a real PID
+    for this exact touch), but Faust's separate windowed ML path hasn't
+    scored anything yet (its 30s+ window usually hasn't closed by the time
+    M3's sub-second trigger reaches ARM). This is now a real, single-
+    source process identification - possible_link, not the old "no
+    PID-bearing signal at all" no_link."""
+    result = correlate_honeyfile(_hf(host_id="airdr-target", process_id=3699), None)
+    assert result.outcome == "possible_link"
+    assert "3699" in result.note
+    assert "Falco" in result.note
+
+
+def test_correlate_honeyfile_own_pid_matching_ml_pid_is_confirmed_same_process():
+    """Two independent PID-bearing signals (M3's own Falco correlation and
+    the separate ML-scored window) agreeing on the same PID - the real
+    `confirmed_same_process` case this function's own contract always
+    documented but, before this fix, could never actually produce."""
+    result = correlate_honeyfile(
+        _hf(host_id="airdr-target", process_id=3699),
+        _ml(anomaly_score=0.9, host_id="airdr-target", process_id=3699),
+    )
+    assert result.outcome == "confirmed_same_process"
+    assert "3699" in result.note
+
+
+def test_correlate_honeyfile_own_pid_mismatching_ml_pid_stays_possible_link():
+    """Two signals DISAGREE on the PID (different processes active on the
+    same host) - neither one disproves the other, so this stays the
+    honest possible_link on M3's own PID, not a fabricated confirmation."""
+    result = correlate_honeyfile(
+        _hf(host_id="airdr-target", process_id=3699),
+        _ml(anomaly_score=0.9, host_id="airdr-target", process_id=999),
+    )
+    assert result.outcome == "possible_link"
+    assert "3699" in result.note
+
+
+def test_correlate_honeyfile_own_pid_survives_even_with_no_host_on_the_evidence():
+    """HoneyFileEvidence.host_id is optional (None is a valid "unknown"
+    value, same as every other field here) - honey-file's own PID is still
+    real, single-source evidence about THAT touch regardless, so it must
+    not be silently discarded just because host_id wasn't set."""
+    result = correlate_honeyfile(_hf(host_id=None, process_id=3699), None)
+    assert result.outcome == "possible_link"
+    assert "3699" in result.note
 
 
 def test_default_correlation_window_is_120_seconds():
@@ -228,23 +289,92 @@ def test_threat_intel_unavailable_does_not_block_the_rest_of_the_decision():
 
 
 def test_confirmed_same_process_would_be_high_risk_and_containment_eligible():
-    """Documents the doc's own rule for the one outcome
-    correlate_honeyfile() cannot produce today (see its own test above) -
-    verified directly against final_detection_model() by constructing the
-    HoneyFileCorrelation outcome through the private seam, so the mapping
-    itself is proven even though live traffic can't reach it yet."""
+    """Documents the doc's own rule for the mapping, via the private-seam
+    check this test originally used (kept: still a valid, more minimal
+    proof of the mapping function's own branch in isolation)."""
     from backend.risk_fusion import HoneyFileCorrelation
 
-    # final_detection_model() always recomputes its own correlation
-    # internally, so this test instead calls correlate_honeyfile()'s
-    # sibling check directly against the tier-mapping logic by asserting
-    # the documented contract in final_detection_model()'s own docstring -
-    # a confirmed_same_process outcome, were one ever produced, maps to
-    # high_risk/containment_eligible=True. Exercised here via a focused
-    # unit check on the mapping function's branch, not by fabricating a
-    # fake correlate_honeyfile() result (that would require monkeypatching
-    # a module-level call, more fragile than this docstring-level proof).
     assert HoneyFileCorrelation("confirmed_same_process", "x").outcome == "confirmed_same_process"
+
+
+def test_confirmed_same_process_is_reachable_for_real_end_to_end_as_of_2026_12_01():
+    """UPDATE: the test above originally documented this as unreachable
+    via real inputs ("were one ever produced"), proving only the private
+    seam. As of the 2026-12-01 fix (HoneyFileEvidence.process_id, M3's own
+    Falco correlation), it IS reachable through the real public API, end
+    to end - this test proves that directly, through final_detection_model()
+    itself, not the private seam."""
+    verdict = final_detection_model(
+        _ml(anomaly_score=0.9, host_id="airdr-target", process_id=3699),
+        NO_MATCH,
+        _hf(host_id="airdr-target", process_id=3699),
+    )
+    assert verdict.correlation.outcome == "confirmed_same_process"
+    assert verdict.tier == "high_risk"
+    assert verdict.containment_eligible is True
+
+
+# ---------------------------------------------------------------------------
+# Real gap closed 2026-12-02 ("wire-threat-intel-into-honeyfile-fusion"):
+# all 3 signals (M2/ML, M3/honey-file, M4/threat-intel) landing in ONE
+# decision. Before this fix, a real malicious-hash match (ti_matched=True)
+# was accepted as a parameter but never let anything escalate past
+# Suspicious when a process had already been identified - it was computed
+# and silently discarded. These tests prove the new row directly.
+# ---------------------------------------------------------------------------
+
+
+def test_honeyfile_plus_threat_intel_match_on_the_identified_process_is_high_risk():
+    """Honey-file identifies a process (M3's own PID), and that exact
+    process's binary hash comes back malicious (M4) - no ML signal
+    involved at all. Two independent signals (one behavioral PID
+    identification, one externally-verified-bad indicator) converging on
+    the same process - escalates exactly like confirmed_same_process,
+    unconditionally containment-eligible (not gated by
+    allow_single_signal_containment - see this row's own implementation
+    comment for why)."""
+    verdict = final_detection_model(
+        None,
+        MATCH,
+        _hf(host_id="airdr-target", process_id=3699),
+    )
+    assert verdict.tier == "high_risk"
+    assert verdict.containment_eligible is True
+    assert "threat-intel confirmed malicious" in verdict.note
+
+
+def test_ml_plus_threat_intel_match_on_the_identified_process_is_high_risk_even_without_honeyfile():
+    """Same corroboration, via ML's own PID instead of honey-file's -
+    proves the new row isn't honey-file-specific; it applies to ANY
+    identified process, matching confirmed_same_process's own posture."""
+    verdict = final_detection_model(
+        _ml(anomaly_score=0.9, process_id=3699),
+        MATCH,
+        None,
+    )
+    assert verdict.tier == "high_risk"
+    assert verdict.containment_eligible is True
+
+
+def test_threat_intel_match_with_no_identified_process_stays_on_the_lone_ioc_row():
+    """A malicious hash match with nothing to attach it to (no PID from
+    either ML or honey-file) must NOT escalate - there is no process to
+    contain. Confirms the new row didn't regress the pre-existing lone-IOC
+    behavior (test_threat_intel_match_only_is_suspicious_not_containment_
+    eligible, above)."""
+    verdict = final_detection_model(None, MATCH, _hf(process_id=None))
+    assert verdict.tier == "suspicious"
+    assert verdict.containment_eligible is False
+
+
+def test_honeyfile_plus_threat_intel_clean_result_is_unchanged():
+    """A clean (non-matching) threat-intel result on an identified
+    process must behave exactly as if threat-intel had never been
+    consulted at all - no new escalation path fires for a miss."""
+    with_clean_ti = final_detection_model(None, NO_MATCH, _hf(host_id="airdr-target", process_id=3699))
+    without_ti = final_detection_model(None, None, _hf(host_id="airdr-target", process_id=3699))
+    assert with_clean_ti.tier == without_ti.tier == "suspicious"
+    assert with_clean_ti.containment_eligible == without_ti.containment_eligible is False
 
 
 # ---------------------------------------------------------------------------

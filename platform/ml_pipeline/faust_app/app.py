@@ -417,6 +417,22 @@ def _build_trigger_payload(fused: Dict[str, Any]) -> Dict[str, Any]:
     }
     if fused.get("process_id") is not None:
         payload["process_id"] = fused["process_id"]
+    # process_name (2026-12-01 fix - real gap found live: dashboard honeyfile
+    # alerts showed "Not captured" for every honeyfile touch, even ones with
+    # a resolved PID). `fuse()` itself never extracts process_name from
+    # ml_detection (only host_id/process_id/detection_id/anomaly_score - see
+    # backend/risk_fusion.py's fuse()), so it's not on `fused` directly; this
+    # callsite's own `ml_detection` dict (score_events()'s real output) is
+    # the one place it actually lives. Mirrors ansible-devops-staff's
+    # run_m3_watcher.py post_to_arm() fix - the honeyfile_triggered path from
+    # M3 has no ml_detection at all, so ProcessActivityCell (dashboard/src/
+    # components/Badges.tsx) now falls back to this exact top-level field
+    # when ml_detection.process_name is absent. Added here too (not just
+    # M3) so this path never silently regresses to the same gap if a future
+    # change ever stops attaching the full ml_detection object.
+    ml_detection = fused.get("ml_detection") or {}
+    if ml_detection.get("process_name"):
+        payload["process_name"] = ml_detection["process_name"]
     if fused.get("detection_id") is not None:
         payload["detection_id"] = fused["detection_id"]
     if fused.get("indicator"):

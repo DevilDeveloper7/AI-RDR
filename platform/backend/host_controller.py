@@ -185,6 +185,27 @@ class HostController(ABC):
         this API would leave StaticHoneyFileReader reporting a permanently
         wrong present=True for a file that's actually gone."""
 
+    # ---- Threat-intel process-hash lookup (task "wire-threat-intel-into-
+    # honeyfile-fusion", 2026-12-02) - purely-additive, same category as the
+    # two sections above: a read-only lookup ARM's honeyfile path needs to
+    # give risk_fusion.final_detection_model() a real ThreatIntelResult
+    # instead of the hardcoded None it used before this task.
+    @abstractmethod
+    def hash_process_binary(self, host: str, pid: int) -> Optional[str]:
+        """SHA-256 of the still-resident process's own executable
+        (`/proc/<pid>/exe`), for a real threat-intel hash lookup against
+        the process M3's own Falco correlation already resolved a PID for
+        - never the honeyfile decoy's own content, which is fixed bait text
+        with no malware signature to check.
+
+        Returns None (never raises) whenever there is nothing to hash: the
+        process has already exited, permission is denied, or any other
+        read failure - same "a normal race/absence, not an error" contract
+        freeze_process() already documents for a PID that's gone by the
+        time containment gets to it. Only a genuine execution-channel
+        failure (dead SSH transport, etc.) should still raise, matching
+        every other method on this class."""
+
     # ---- reverse actions (6 reversible actions in Table 6.4.1b) ----
     @abstractmethod
     def release_host(self, host: str) -> None:
@@ -411,6 +432,19 @@ class SSHHostController(HostController):
     def unfreeze_process(self, host: str, pid: int) -> None:
         self._exec(host, f"sudo kill -CONT {int(pid)}")
 
+    def hash_process_binary(self, host: str, pid: int) -> Optional[str]:
+        # Same "RuntimeError here means absence, not a real failure"
+        # reading freeze_process() already documents: sha256sum exits
+        # non-zero (raising via _exec/_run) for a PID that's already
+        # exited or an unreadable /proc/<pid>/exe just as readily as for
+        # any other missing-file case - no need to distinguish those here.
+        try:
+            out = self._exec(host, f"sudo sha256sum /proc/{int(pid)}/exe 2>/dev/null")
+        except RuntimeError:
+            return None
+        line = out.strip()
+        return line.split()[0] if line else None
+
     def block_ip_hash(self, host: str, value: str) -> None:
         if _looks_like_ip(value):
             self._exec(host, f"sudo iptables -A INPUT -s {value} -j DROP")
@@ -615,6 +649,9 @@ class ProxmoxHostController(HostController):
 
     def unfreeze_process(self, host: str, pid: int) -> None:
         self._not_implemented("unfreeze_process")
+
+    def hash_process_binary(self, host: str, pid: int) -> Optional[str]:
+        self._not_implemented("hash_process_binary")
 
     def block_ip_hash(self, host: str, value: str) -> None:
         self._not_implemented("block_ip_hash")

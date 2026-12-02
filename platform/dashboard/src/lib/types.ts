@@ -55,6 +55,17 @@ export interface Trigger {
   risk_tier?: 'low' | 'medium' | 'high' | 'critical';
   signals?: string[];
   process_id?: number | null;
+  // process_name (2026-12-01 fix) - real gap found live: a honeyfile_
+  // triggered alert from M3 (ansible-devops-staff's run_m3_watcher.py) has
+  // no ml_detection at all (it was never ML-scored), so Badges.tsx's
+  // ProcessActivityCell rendered "Not captured" for EVERY honeyfile touch
+  // even when M3 had already correlated a real PID/exe via Falco - process_
+  // id showed correctly (it was already top-level) but the name never did,
+  // since ProcessActivityCell only ever read ml_detection.process_name.
+  // Backend now also sets this top-level field when available (both
+  // run_m3_watcher.py's post_to_arm() and ml_pipeline/faust_app/app.py's
+  // _build_trigger_payload()); ProcessActivityCell falls back to it.
+  process_name?: string | null;
   // detection_id (real gap found live, 2026-11-15) - same id as
   // ml_detection.detection_id below and the live event stream's own
   // Detection.detection_id; see that field's own comment. Present for

@@ -162,9 +162,16 @@ export function ResponsePage() {
                     honest "not captured" fallback otherwise, same
                     convention as FeatureRow's null handling below, never
                     a silent re-fallback to entity/host. */}
-                {mlDetection?.process_name ? (
+                {/* Real gap found live, 2026-12-01: a honeyfile_triggered
+                    alert from M3 has no mlDetection at all, so this showed
+                    "Not captured" even when M3 had already correlated a
+                    real process name via Falco. Same fallback Badges.tsx's
+                    ProcessActivityCell now uses - trigger.process_name is
+                    the same top-level field process_id already relied on
+                    for exactly this reason. */}
+                {(mlDetection?.process_name ?? action.trigger.process_name) ? (
                   <>
-                    {mlDetection.process_name}
+                    {mlDetection?.process_name ?? action.trigger.process_name}
                     {action.trigger.process_id != null ? ` (PID ${action.trigger.process_id})` : ''}
                   </>
                 ) : (

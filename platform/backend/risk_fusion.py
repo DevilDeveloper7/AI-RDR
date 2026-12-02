@@ -1820,31 +1820,55 @@ class SklearnZeroDaySource(ZeroDaySource):
 # ship an unapproved safety-logic change. Until that follow-up lands,
 # `detection_model` below is informational/dashboard-facing only.
 #
-# Real, disclosed structural limit found while building this: "confirmed
-# same-process" (the doc's only true-attribution outcome) requires the
-# SAME PID to appear in >=2 INDEPENDENT PID-bearing signals. Today this
-# codebase has exactly ONE live PID-bearing source - `ml_detection`
-# (`process_id` from `backend/ml_scoring.py`'s windowing, ultimately
-# auditd's own `pid=`). Threat-intel matches an IP/hash, never a PID; M1
-# monitoring isn't modeled as an independent PID source separate from the
-# ML path here. So `correlate_honeyfile()` below can only ever return
-# "possible_link" or "no_link" against REAL data today, never
-# "confirmed_same_process" - that outcome is implemented correctly (for a
-# future second independent PID-bearing source) but is, honestly,
-# currently dead code against live traffic. Disclosed, not hidden.
+# UPDATE, 2026-12-01: the paragraph above ("honey-file carries no PID...
+# exactly ONE live PID-bearing source") was true when this section was
+# first written but is now STALE - ansible-devops-staff's
+# run_m3_watcher.py gained its own real PID attribution on 2026-11-29
+# (`_correlate_with_falco()`, querying Falco's own eBPF process fields for
+# the same touch M3 observed), and that PID now reaches this module too
+# (backend/arm.py's `_honeyfile_detection_model()` passes `trigger.get(
+# "process_id")` into `HoneyFileEvidence.process_id` below - the real gap
+# this exact fix closes, found live 2026-12-01 investigating why the
+# dashboard always showed "no corroborating PID-bearing signal" even when
+# M3 HAD already resolved a real PID).
+#
+# `correlate_honeyfile()` therefore now has TWO possible PID-bearing
+# signals, not one: `honeyfile_evidence.process_id` (M3's own direct,
+# single-touch Falco correlation - real attribution for the SAME event,
+# not a coarse proxy) and `ml_detection.process_id` (the separate,
+# windowed ML path's own process_id, a coarse host/time proxy as before).
+# "confirmed_same_process" is reachable for real now: when both signals
+# independently agree on the same PID. When only M3's own PID is known
+# (the common case - the ML path's 30s+ window usually hasn't closed yet
+# by the time M3's sub-second trigger reaches ARM), that's "possible_link"
+# on a REAL, direct attribution, not the old "no PID-bearing signal at
+# all" - still honestly not independently CONFIRMED (one source only),
+# but a materially different and more accurate claim than before this
+# fix. honeyfile_evidence.process_id defaults to None, so any caller that
+# doesn't pass it (older tests, a future M3-less honey-file source)
+# degrades to exactly the pre-2026-12-01 behavior below, unchanged.
 # ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class HoneyFileEvidence:
     """One honey-file detection's own evidence, shaped for the correlation
-    step below - deliberately carries NO process_id field at all (not an
-    optional one left None): M3's real output (backend/playbooks.py's
-    `_pb04_steps`, backend/irdp/event_source.py's `RawEvent`) has never
-    captured a PID for a honey-file access, and giving this dataclass an
-    optional pid field would invite a future caller to populate it from
-    some unrelated source and have it silently treated as process
-    attribution - exactly the mistake the source doc's §3.6 warns against.
+    step below.
+
+    `process_id` (added 2026-12-01): UPDATE to this class's own original
+    docstring, which used to say honey-file evidence "deliberately carries
+    NO process_id field at all... M3's real output has never captured a
+    PID for a honey-file access." That was true when this class was first
+    written but is now stale - ansible-devops-staff's run_m3_watcher.py
+    gained real PID attribution on 2026-11-29 via `_correlate_with_falco()`
+    (querying Falco's own eBPF process fields for the SAME touch M3
+    observed, not a guess). This field carries exactly that - a real,
+    single-touch process identification tied to the honey-file event
+    itself - distinct from `ml_detection.process_id`'s own coarse host/time
+    proxy in `correlate_honeyfile()` below. Optional, defaulting to None:
+    a caller that can't resolve one (M3's own correlation window missing a
+    match, or any future honey-file source with no PID at all) degrades to
+    exactly the pre-2026-12-01 behavior, not a crash or a fabricated value.
 
     triggered - True iff a honey-file alert actually fired for this entity.
                 False is the normal "no honey-file activity" case.
@@ -1854,12 +1878,15 @@ class HoneyFileEvidence:
                 payload sets `trigger_timestamp` from the real alert, not
                 "now").
     file_path - the touched decoy's path, when known.
+    process_id - the honey-file watcher's OWN correlated PID for this exact
+                 touch (M3's Falco correlation today), when resolved.
     """
 
     triggered: bool
     host_id: Optional[str] = None
     timestamp: Optional[str] = None
     file_path: Optional[str] = None
+    process_id: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -1868,18 +1895,24 @@ class HoneyFileCorrelation:
 
     outcome - one of:
         "confirmed_same_process" - the same PID appears in >=2 independent
-            PID-bearing signals. Structurally unreachable via honey-file
-            alone (it never carries a PID) - kept as a named outcome this
-            function's own contract documents, so a future second
-            PID-bearing source can produce it without a signature change,
-            but `correlate_honeyfile()` never returns it today (see the
-            module-level note above).
-        "possible_link" - honey-file evidence and a PID-bearing signal
-            share a host, within the correlation window - corroborating
-            context only, explicitly NOT process attribution.
-        "no_link" - no honey-file evidence, no PID-bearing signal to
-            correlate against, a different host, or outside the
-            correlation window.
+            PID-bearing signals. UPDATE 2026-12-01: reachable for real now
+            that `HoneyFileEvidence.process_id` exists (M3's own Falco
+            correlation) - when it agrees with `ml_detection.process_id`,
+            that's two independent sources confirming the same process.
+            Previously documented as structurally unreachable via
+            honey-file alone (true before that field existed); see the
+            module-level note above for the full history.
+        "possible_link" - EITHER (a) honey-file's own correlated PID
+            (HoneyFileEvidence.process_id) was resolved, a real single-
+            source attribution for this exact touch, just not
+            independently confirmed by a second signal; OR (b, the
+            original/pre-2026-12-01 meaning) honey-file evidence and a
+            separate PID-bearing signal share a host, within the
+            correlation window - corroborating context only, explicitly
+            NOT process attribution. `note` always says which.
+        "no_link" - no honey-file evidence, no PID-bearing signal of
+            EITHER kind to correlate against, a different host, or
+            outside the correlation window.
     note - human-readable explanation, for the dashboard/case-explanation
            fields the doc's §8 describes ("same host and window only -
            process NOT confirmed").
@@ -1928,15 +1961,47 @@ def correlate_honeyfile(
     *,
     window_seconds: float = DEFAULT_HONEYFILE_CORRELATION_WINDOW_SECONDS,
 ) -> HoneyFileCorrelation:
-    """The doc's §3.2/§3.6 correlation rule, applied to the one real
-    PID-bearing signal this codebase has today (`ml_detection`). Never
-    raises - a missing/unparseable timestamp degrades to "can't disprove a
-    link" (see below), never a crash, matching every other real function
-    in this module's never-raise discipline.
+    """The doc's §3.2/§3.6 correlation rule.
+
+    UPDATE, 2026-12-01: originally written against the one real PID-
+    bearing signal this codebase had at the time (`ml_detection`) -
+    `honeyfile_evidence.process_id` is a second, independent one now (see
+    `HoneyFileEvidence`'s own docstring for the full history: M3's own
+    Falco correlation, added 2026-11-29, reaches this function via
+    backend/arm.py's `_honeyfile_detection_model()` as of this fix).
+    Checked FIRST, before the original ml_detection-only path below, which
+    stays byte-for-byte unchanged for a caller that never resolves one
+    (`honeyfile_evidence.process_id is None` - the only case that still
+    reaches it). Never raises - a missing/unparseable timestamp degrades
+    to "can't disprove a link" (see below), never a crash, matching every
+    other real function in this module's never-raise discipline.
     """
     if honeyfile_evidence is None or not honeyfile_evidence.triggered:
         return HoneyFileCorrelation("no_link", "no honey-file evidence for this entity")
 
+    hf_pid = honeyfile_evidence.process_id
+    if hf_pid is not None:
+        ml_host = ml_detection.get("host_id") if ml_detection else None
+        ml_pid = ml_detection.get("process_id") if ml_detection else None
+        same_host = (
+            honeyfile_evidence.host_id is None or ml_host is None or honeyfile_evidence.host_id == ml_host
+        )
+        if same_host and ml_pid is not None and hf_pid == ml_pid:
+            return HoneyFileCorrelation(
+                "confirmed_same_process",
+                f"honey-file's own Falco-correlated PID {hf_pid} matches the separate ML-scored "
+                "window's PID - two independent PID-bearing signals agree on the same process",
+            )
+        return HoneyFileCorrelation(
+            "possible_link",
+            f"honey-file access directly correlated with PID {hf_pid} via Falco's own eBPF process "
+            "attribution (M3's inotify watcher) - a real, single-source process identification for "
+            "this exact touch, not yet independently confirmed by a second signal",
+        )
+
+    # honeyfile_evidence.process_id is None - the pre-2026-12-01 path,
+    # unchanged: fall back to the coarse host/time proxy against
+    # ml_detection, the only PID-bearing signal available in that case.
     ml_host = ml_detection.get("host_id") if ml_detection else None
     ml_pid = ml_detection.get("process_id") if ml_detection else None
     if ml_host is None or ml_pid is None:
@@ -1966,9 +2031,11 @@ def correlate_honeyfile(
             )
 
     # Same host, within window (or timestamps unavailable to disprove it) -
-    # a possible link. NEVER "confirmed_same_process": honey-file carries
-    # no PID of its own, so the strongest this function can ever say is the
-    # doc's own coarse host/time proxy - never true process attribution.
+    # a possible link. NEVER "confirmed_same_process" in THIS branch
+    # specifically: it's only reached when honey-file's own process_id is
+    # None, so the strongest this path can say is the doc's own coarse
+    # host/time proxy - never true process attribution. (The hf_pid-is-not-
+    # None branch above this one can reach confirmed_same_process for real.)
     return HoneyFileCorrelation(
         "possible_link",
         f"honey-file access on {ml_host} within {window_seconds:.0f}s of PID {ml_pid}'s activity window - "
@@ -2061,14 +2128,36 @@ def final_detection_model(
             -> suspicious ("a lone, context-free IOC is Suspicious +
                Review" - §5.2), not containment-eligible
 
+        threat-intel match on a PID a PID-bearing signal (ML or honey-
+        file) already identified (added 2026-12-02 - see this row's own
+        implementation comment for the full reasoning)
+            -> high_risk, containment-eligible unconditionally (same
+               posture as confirmed_same_process below, not gated by
+               allow_single_signal_containment - a verified-bad external
+               indicator is not an evadable single behavioral heuristic)
+
         confirmed_same_process (>= 2 independent PID-bearing signals share
-        the same PID - NOT reachable via honey-file alone; see the
-        module-level note on why this never fires against today's real
-        signals)
+        the same PID - reachable for real as of 2026-12-01 via
+        HoneyFileEvidence.process_id/M3's own Falco correlation; see the
+        module-level note above for the full history)
             -> high_risk, containment-eligible (through the existing
                human-approval gate for disruptive playbooks - this
                function never bypasses that, it only decides tier/
                eligibility)
+
+    Scope note, 2026-12-01: `containment_eligible`'s own condition (a) in
+    the "everything else lands in Suspicious" branch below still checks
+    `ml_has_pid` specifically, not honey-file's own `process_id` too -
+    deliberately left as-is here. This fix's own scope is the correlation
+    OUTCOME/note (why the dashboard always said "no corroborating PID-
+    bearing signal" even when M3 had one) - widening condition (a) itself
+    to also recognize a single-source M3 PID is a real, separate policy
+    question (same category as `allow_single_signal_containment` - see
+    the doc's own §10.2) this task was not asked to resolve, and this
+    field is already disclosed above as informational/dashboard-facing
+    only, not wired into real auto-execution (PB-FAST-CONTAIN's own gate
+    in backend/arm.py checks `trigger.process_id` directly, independent
+    of this verdict entirely).
     """
     correlation = correlate_honeyfile(honeyfile_evidence, ml_detection, window_seconds=correlation_window_seconds)
 
@@ -2084,6 +2173,36 @@ def final_detection_model(
             containment_eligible=True,
             correlation=correlation,
             note="confirmed same-process corroboration across independent PID-bearing signals",
+        )
+
+    # Real gap closed 2026-12-02 ("wire-threat-intel-into-honeyfile-
+    # fusion"): threat_intel_result was always accepted as a parameter
+    # here, but until this fix nothing below ever let ti_matched escalate
+    # past Suspicious when a process HAD been identified - a real
+    # malicious-hash match (M4, against the exact process honeyfile/ML
+    # already flagged) was computed and then silently discarded by the
+    # fallthrough logic just below. A verified-bad external indicator on
+    # an identified process is at least as strong a corroborating signal
+    # as a second independent PID-bearing BEHAVIORAL source
+    # (confirmed_same_process, just above) - backend/aicm.py's own
+    # reasoning already treats an external, verified-bad threat-intel
+    # indicator as "a materially stronger linking signal" than host/time
+    # proximity alone, so this bypasses allow_single_signal_containment
+    # the same way confirmed_same_process does, not the lesser "single
+    # evadable behavioral signal" gate below - ground truth from an
+    # external authority is not an evadable heuristic.
+    #
+    # Deliberately requires a PID to already be identified (by ML or by
+    # honeyfile's own process_id - either one): a threat-intel match with
+    # no process to contain stays on the existing "lone IOC" row further
+    # below, since there is nothing to act on yet.
+    honeyfile_has_pid = bool(honeyfile_evidence and honeyfile_evidence.process_id is not None)
+    if ti_matched and (ml_has_pid or honeyfile_has_pid):
+        return DetectionModelVerdict(
+            tier="high_risk",
+            containment_eligible=True,
+            correlation=correlation,
+            note=f"threat-intel confirmed malicious ({threat_intel_result.indicator}) on an identified process - independently corroborated",
         )
 
     if not honeyfile_triggered and not ml_above_threshold and not ti_matched:
@@ -2103,13 +2222,18 @@ def final_detection_model(
     # either on its own.
     containment_eligible = (ml_above_threshold and ml_has_pid and allow_single_signal_containment)
 
-    if honeyfile_triggered and correlation.outcome == "possible_link":
-        note = (
-            "honey-file + ML signal, same host/window only (possible link, not confirmed): "
-            + correlation.note
-        )
-    elif honeyfile_triggered:
-        note = "honey-file access with no corroborating PID-bearing signal - no process identified: " + correlation.note
+    if honeyfile_triggered:
+        # Real gap fixed 2026-12-01: this used to hardcode "honey-file +
+        # ML signal..." / "no corroborating PID-bearing signal..." prefixes
+        # that assumed the only possible PID-bearing source was
+        # ml_detection - wrong as of M3's own Falco correlation (see
+        # correlate_honeyfile()'s own docstring). correlation.note is now
+        # self-descriptive for every outcome (M3-direct possible_link,
+        # ML-proxy possible_link, confirmed_same_process, or genuine
+        # no_link) - no caller-side prefix needed, and the old prefixes
+        # would actively mislead for an M3-only PID (no ML signal involved
+        # at all).
+        note = correlation.note
     elif ml_above_threshold:
         note = f"single ML signal (anomaly_score={ml_score:.2f}) - evadable, not independently corroborated"
     else:

@@ -14,7 +14,7 @@ import re
 import uuid
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
 from .. import actions
 from ..host_controller import HostController
@@ -160,6 +160,73 @@ def _track_b_known_sample_match(group: List[RawEvent]) -> Optional[ThreatIntelRe
                 source="track_b_known_sample",
             )
     return None
+
+
+# Real gap found live, 2026-12-02 (Track B LockBit detonation trace): the
+# trigger loop below used to call threat_intel_client.lookup(),
+# network_signal_source.check() and zero_day_source.check() one after
+# another, plainly sequentially. None of the three reads another's
+# result, so that ordering bought nothing - it only added their full
+# latencies TOGETHER onto every single detection's path to fuse()/the ARM
+# trigger, on top of the ~85s window-close latency already measured on
+# the live Faust path (a separate, already-disclosed gap - see
+# ml_pipeline/faust_app/app.py). Same "I/O-bound calls overlap, even on
+# one vCPU" reasoning `_score_m2_and_rewrite()`'s own ThreadPoolExecutor
+# already uses for M2 below - applied here to Risk Fusion's OWN signal
+# gathering instead, strictly upstream of fuse()/the trigger (M2's pool
+# is untouched and still separate/later/display-only).
+_SIGNAL_CHECK_MAX_WORKERS = 3
+
+
+def _lookup_ip_threat_intel(client: ThreatIntelClient, ips: Set[str]) -> Optional[ThreatIntelResult]:
+    """Same early-break-on-first-match behavior the original inline `ips`
+    loop had - pulled out only so it can be submitted as one job to the
+    signal pool in `_gather_detection_signals()` below."""
+    result: Optional[ThreatIntelResult] = None
+    for ip in ips:
+        result = client.lookup({"ip": ip})
+        if result.matched:
+            break
+    return result
+
+
+def _gather_detection_signals(
+    detection: Dict[str, Any],
+    group: List[RawEvent],
+    threat_intel_client: ThreatIntelClient,
+    network_signal_source: Optional[NetworkSignalSource],
+    zero_day_source: Optional[ZeroDaySource],
+) -> Tuple[Optional[ThreatIntelResult], Optional[Any], Optional[Any]]:
+    """Runs this one detection's threat-intel/network-signal/zero-day
+    checks CONCURRENTLY (see `_SIGNAL_CHECK_MAX_WORKERS`'s own comment for
+    why) and waits for all three before returning. Preserves the original
+    sequential version's exact short-circuits: Track B's own known-sample
+    match (`_track_b_known_sample_match()` - free, local, no network) still
+    skips the IP lookup entirely once it already matched, and a detection
+    with no src_ip/dest_ip at all still submits no threat-intel job - this
+    changes nothing about WHAT gets called or with what arguments, only
+    that the independent calls no longer wait on each other.
+    """
+    track_b_match = _track_b_known_sample_match(group)
+    ips: Set[str] = (
+        set()
+        if track_b_match is not None
+        else {raw.src_ip for raw in group if raw.src_ip} | {raw.dest_ip for raw in group if raw.dest_ip}
+    )
+
+    with ThreadPoolExecutor(max_workers=_SIGNAL_CHECK_MAX_WORKERS) as pool:
+        futures = {}
+        if track_b_match is None and ips:
+            futures["threat_intel"] = pool.submit(_lookup_ip_threat_intel, threat_intel_client, ips)
+        if network_signal_source is not None:
+            futures["network_signal"] = pool.submit(network_signal_source.check, detection.get("host_id"))
+        if zero_day_source is not None:
+            futures["zero_day"] = pool.submit(zero_day_source.check, detection)
+
+        resolved = {name: future.result() for name, future in futures.items()}
+
+    threat_intel_result = track_b_match if track_b_match is not None else resolved.get("threat_intel")
+    return threat_intel_result, resolved.get("network_signal"), resolved.get("zero_day")
 
 
 def _score_one_m2(
@@ -505,31 +572,13 @@ def process_batch(
             group = by_host_process.get((detection.get("host_id"), detection.get("process_id")), [])
             honey_file_triggered = any(raw.honey_file_triggered for raw in group)
 
-            # Track B's own known-staged-sample check first (see
-            # _track_b_known_sample_match()'s own docstring) - a free,
-            # local, no-network check, same "cheap check before an
-            # expensive/real one" shape as the IP loop's own early-break.
-            # A match here means `matched=True` is already settled, so the
-            # real IP lookup below is skipped entirely for this group -
-            # not because IP data wouldn't also be worth checking, but
-            # because there is nothing left for it to add: fuse() only
-            # ever reads `matched`/`indicator`, and both are already set.
-            threat_intel_result = _track_b_known_sample_match(group)
-            if threat_intel_result is None:
-                ips = {raw.src_ip for raw in group if raw.src_ip} | {raw.dest_ip for raw in group if raw.dest_ip}
-                for ip in ips:
-                    result = client.lookup({"ip": ip})
-                    threat_intel_result = result
-                    if result.matched:
-                        break
-
-            network_signal_result = None
-            if network_signal_source is not None:
-                network_signal_result = network_signal_source.check(detection.get("host_id"))
-
-            zero_day_result = None
-            if zero_day_source is not None:
-                zero_day_result = zero_day_source.check(detection)
+            # Threat-intel/network-signal/zero-day: three independent
+            # checks, run concurrently - see `_gather_detection_signals()`'s
+            # own docstring (and `_SIGNAL_CHECK_MAX_WORKERS`'s module-level
+            # comment) for why this is no longer three sequential calls.
+            threat_intel_result, network_signal_result, zero_day_result = _gather_detection_signals(
+                detection, group, client, network_signal_source, zero_day_source,
+            )
 
             fused = fuse(
                 detection,

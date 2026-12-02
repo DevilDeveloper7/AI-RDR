@@ -198,9 +198,14 @@ from .pathpredict import (
 from . import shap_explain
 from .risk_fusion import (
     DEFAULT_THRESHOLD,
+    CachedThreatIntelClient,
     InProcessTriggerSender,
+    M4ThreatIntelClient,
     NullThreatIntelListingReader,
+    OpenSearchThreatIntelCache,
     OpenSearchThreatIntelListingReader,
+    RealVirusTotalClient,
+    ThreatIntelClient,
     ThreatIntelListingReader,
 )
 from .storage_health import NullStorageHealthReader, OpenSearchStorageHealthReader, StorageHealthReader
@@ -607,6 +612,39 @@ def _default_threat_intel_listing_reader() -> Optional[ThreatIntelListingReader]
     )
 
 
+def _default_threat_intel_client() -> Optional[ThreatIntelClient]:
+    # Task "wire-threat-intel-into-honeyfile-fusion" (2026-12-02) - ARM's
+    # own honeyfile path needs the same real threat-intel backend M2's
+    # fuse() path already gets (ml_pipeline/faust_app/app.py, wired via
+    # ml_pipeline/worker/worker.py's build_threat_intel_client()). That
+    # function can't be imported directly here: ml_pipeline/worker/
+    # worker.py itself imports FROM backend.app, so importing it back
+    # would be a circular import. Same selection logic, duplicated
+    # deliberately rather than restructured, reading the same plain env
+    # vars that function's own docstring already documents (M4 preferred
+    # when configured; VirusTotal, cached the same way run_irdp.py's own
+    # poll path already does, as the fallback; None - a real, supported
+    # mode, same as every other _default_*() helper in this file - when
+    # neither is configured).
+    m4_url = os.environ.get("M4_THREAT_INTEL_URL")
+    if m4_url:
+        return M4ThreatIntelClient(base_url=m4_url)
+
+    vt_key = os.environ.get("VIRUSTOTAL_API_KEY")
+    ti_host = os.environ.get("THREAT_INTEL_OPENSEARCH_HOST")
+    ti_user = os.environ.get("THREAT_INTEL_OPENSEARCH_USER")
+    ti_password = os.environ.get("THREAT_INTEL_OPENSEARCH_PASSWORD")
+    if not (vt_key and ti_host and ti_user and ti_password):
+        return None
+    cache = OpenSearchThreatIntelCache(
+        host=ti_host,
+        username=ti_user,
+        password=ti_password,
+        port=int(os.environ.get("THREAT_INTEL_OPENSEARCH_PORT", "9200")),
+    )
+    return CachedThreatIntelClient(RealVirusTotalClient(api_key=vt_key), cache)
+
+
 def create_app(
     controller: Optional[HostController] = None,
     arm_instance: Optional[ARM] = None,
@@ -625,6 +663,7 @@ def create_app(
     system_health_reader: Optional[SystemHealthReader] = None,
     host_health_reader: Optional[HostHealthReader] = None,
     threat_intel_listing_reader: Optional[ThreatIntelListingReader] = None,
+    threat_intel_client: Optional[ThreatIntelClient] = None,
     honeyfile_registry_path: Optional[Path] = None,
     **arm_kwargs: Any,
 ) -> Flask:
@@ -700,6 +739,7 @@ def create_app(
         response_audit_writer=response_audit_writer,
         event_bus=live_event_bus,
         event_writer=live_event_writer,
+        threat_intel_client=threat_intel_client or _default_threat_intel_client(),
         **arm_kwargs,
     )
     app.config["ARM"] = arm

@@ -115,7 +115,15 @@ export function detectionTypeLabel(trigger: Trigger): string {
 // shortened from ResponsePage's own "Not captured for this alert" to fit
 // a dense table row, full wording kept in the title tooltip.
 export function ProcessActivityCell({ action }: { action: ActionRecord }) {
-  const processName = action.trigger.ml_detection?.process_name;
+  // Real gap found live, 2026-12-01: a honeyfile_triggered alert posted
+  // directly by M3 (ansible-devops-staff's run_m3_watcher.py) has no
+  // ml_detection at all - it was never ML-scored - so this always rendered
+  // "Not captured" for honeyfile touches even when M3 had already
+  // correlated a real process name via Falco. trigger.process_name is the
+  // same top-level field process_id already used for exactly this reason;
+  // ml_detection.process_name (a genuinely ML-scored detection) still wins
+  // when both are present, since it carries the fuller, scored record.
+  const processName = action.trigger.ml_detection?.process_name ?? action.trigger.process_name;
   const pid = action.trigger.process_id != null ? ` (PID ${action.trigger.process_id})` : '';
   // window_start_at (real gap found 2026-11-07, user-reported): the real
   // auditd/Wazuh timestamp this activity was FIRST observed, distinct

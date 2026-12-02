@@ -26,7 +26,14 @@ from backend.irdp.checkpoint import InMemoryCheckpointStore
 from backend.irdp.event_source import RawEvent
 from backend.irdp.pipeline import run_once
 from backend.m2_client import M2Client, M2Result
-from backend.risk_fusion import NetworkSignalResult, ThreatIntelResult, ZeroDayResult
+from backend.risk_fusion import (
+    NetworkSignalResult,
+    NetworkSignalSource,
+    ThreatIntelClient,
+    ThreatIntelResult,
+    ZeroDayResult,
+    ZeroDaySource,
+)
 from backend.tests.fakes import (
     FakeEventSource,
     FakeEventWriter,
@@ -911,6 +918,84 @@ def test_run_once_scores_m2_concurrently_across_a_batchs_detections(writer, chec
     elapsed = time.monotonic() - start
 
     assert result["m2_scores_attached"] == 2
+    assert elapsed < delay_seconds * 1.5
+
+
+class _SlowThreatIntelClient(ThreatIntelClient):
+    """Sleeps `delay_seconds` inside every `lookup()` call before returning
+    a fixed, benign result - used (with `_SlowNetworkSignalSource` and
+    `_SlowZeroDaySource` below) to prove `_gather_detection_signals()`
+    actually runs one detection's threat-intel/network-signal/zero-day
+    checks CONCURRENTLY, not one after another."""
+
+    def __init__(self, delay_seconds: float) -> None:
+        self.delay_seconds = delay_seconds
+
+    def lookup(self, indicators):
+        import time
+
+        time.sleep(self.delay_seconds)
+        return ThreatIntelResult(matched=False, source="slow-fake")
+
+
+class _SlowNetworkSignalSource(NetworkSignalSource):
+    """Sleeps `delay_seconds` inside every `check()` call - see
+    `_SlowThreatIntelClient`'s own docstring."""
+
+    def __init__(self, delay_seconds: float) -> None:
+        self.delay_seconds = delay_seconds
+
+    def check(self, host_id):
+        import time
+
+        time.sleep(self.delay_seconds)
+        return NetworkSignalResult(matched=False, source="slow-fake")
+
+
+class _SlowZeroDaySource(ZeroDaySource):
+    """Sleeps `delay_seconds` inside every `check()` call - see
+    `_SlowThreatIntelClient`'s own docstring."""
+
+    def __init__(self, delay_seconds: float) -> None:
+        self.delay_seconds = delay_seconds
+
+    def check(self, ml_detection):
+        import time
+
+        time.sleep(self.delay_seconds)
+        return ZeroDayResult(matched=False, source="slow-fake")
+
+
+def test_run_once_gathers_detection_signals_concurrently_not_serially(writer, checkpoint_store):
+    """ORDINARY_EVENT alone scores into exactly 1 detection with a real
+    src_ip, so all 3 of threat_intel_client.lookup()/network_signal_source.
+    check()/zero_day_source.check() get called for it (confirmed by the
+    sibling tests above, each exercising one of these in isolation). If
+    `_gather_detection_signals()` still ran them SERIALLY, 3 calls at
+    `delay_seconds` each would take >= 3 * delay_seconds wall-clock; run
+    CONCURRENTLY (this task's whole point), it should take closer to one
+    delay_seconds, not three. Same generous 1.5x-one-delay threshold
+    `test_run_once_scores_m2_concurrently_across_a_batchs_detections` above
+    already uses, for the same jitter-robustness reason."""
+    import time
+
+    delay_seconds = 0.2
+    source = FakeEventSource([ORDINARY_EVENT])
+    trigger_sender = FakeTriggerSender()
+
+    start = time.monotonic()
+    run_once(
+        source,
+        checkpoint_store,
+        writer,
+        threat_intel_client=_SlowThreatIntelClient(delay_seconds),
+        trigger_sender=trigger_sender,
+        network_signal_source=_SlowNetworkSignalSource(delay_seconds),
+        zero_day_source=_SlowZeroDaySource(delay_seconds),
+    )
+    elapsed = time.monotonic() - start
+
+    assert len(trigger_sender.sent) == 1
     assert elapsed < delay_seconds * 1.5
 
 

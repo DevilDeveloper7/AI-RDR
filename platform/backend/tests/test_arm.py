@@ -6,7 +6,8 @@ Proxmox access.
 
 from backend.arm import ARM, TokenBucket, effective_risk_tier
 from backend.detections import InMemoryDetectionStore
-from backend.tests.fakes import FakeEventWriter
+from backend.risk_fusion import ThreatIntelResult
+from backend.tests.fakes import FakeEventWriter, FakeThreatIntelClient
 
 
 def test_effective_risk_tier_treats_honeyfile_triggered_flag_as_critical():
@@ -742,6 +743,74 @@ def test_honeyfile_trigger_with_pid_correlation_isolates_when_policy_allows(tmp_
     record = arm.store.get(result["action_id"])
     assert record["trigger"]["detection_model"]["containment_eligible"] is True
     assert record["trigger"]["detection_model"]["correlation"]["outcome"] == "possible_link"
+
+
+def test_honeyfile_trigger_asks_threat_intel_about_the_resolved_pid_and_escalates(tmp_path, controller):
+    """Task "wire-threat-intel-into-honeyfile-fusion" (2026-12-02) - the
+    real gap this closes: _honeyfile_detection_model() used to hardcode
+    threat_intel_result=None, so M4 was never asked on this path at all.
+    With a threat_intel_client configured and M3's own resolved PID on
+    the trigger, ARM must (a) hash that exact process via the controller
+    (never the honeyfile decoy's own content), (b) look that hash up, and
+    (c) let a real match escalate the stored detection_model - no
+    allow_single_signal_containment flag needed, since a verified-bad
+    external indicator isn't the single-evadable-behavioral-signal case
+    that flag gates (see risk_fusion.final_detection_model()'s own new
+    decision-table row)."""
+    controller.process_hashes[("airdr-target", 3699)] = "a" * 64
+    threat_intel_client = FakeThreatIntelClient(
+        ThreatIntelResult(matched=True, indicator="a" * 64, source="fake")
+    )
+    arm = ARM(
+        controller=controller,
+        audit_log_path=tmp_path / "audit_log.jsonl",
+        allow_list_path=tmp_path / "critical_assets.yml",
+        trigger_dedupe_db_path=tmp_path / "trigger_dedupe.sqlite3",
+        threat_intel_client=threat_intel_client,
+    )
+
+    result = arm.handle_trigger(
+        {
+            "host": "airdr-target",
+            "entity": "wire-ti-1",
+            "signals": ["honeyfile"],
+            "process_id": 3699,
+        }
+    )
+
+    assert threat_intel_client.calls == [{"hash": "a" * 64}]
+    assert ("hash_process_binary", ("airdr-target", 3699)) in controller.calls
+
+    assert result["status"] == "pending_approval"
+    approved = arm.approve(result["action_id"])
+    actions_taken = [r["action"] for r in approved["results"]]
+    assert "isolate_host" in actions_taken
+
+    record = arm.store.get(result["action_id"])
+    detection_model = record["trigger"]["detection_model"]
+    assert detection_model["tier"] == "high_risk"
+    assert detection_model["containment_eligible"] is True
+    assert detection_model["threat_intel"] == {"matched": True, "indicator": "a" * 64, "source": "fake"}
+
+
+def test_honeyfile_trigger_with_no_threat_intel_client_is_unchanged(arm, controller):
+    """Backward compatibility: no threat_intel_client configured (today's
+    default everywhere this isn't explicitly wired) must produce byte-
+    for-byte the same detection_model as before this task - no
+    `threat_intel` key at all, same as every pre-existing test in this
+    file that never set one."""
+    result = arm.handle_trigger(
+        {
+            "host": "airdr-target",
+            "entity": "wire-ti-2",
+            "signals": ["honeyfile"],
+            "process_id": 3699,
+        }
+    )
+
+    record = arm.store.get(result["action_id"])
+    assert "threat_intel" not in record["trigger"]["detection_model"]
+    assert ("hash_process_binary", ("airdr-target", 3699)) not in controller.calls
 
 
 # ---------------------------------------------------------------------------
