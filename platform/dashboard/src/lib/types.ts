@@ -86,6 +86,16 @@ export interface Trigger {
   [key: string]: unknown;
 }
 
+// corroborated_by (task "fast-path freeze", 2026-12-02) - stamped on a
+// PB-FAST-FREEZE record's own corroboration_status=="confirmed" case, the
+// later, slower trigger that actually confirmed it (backend/arm.py's
+// ARM._confirm_fast_freeze()).
+export interface CorroboratedBy {
+  entity?: string;
+  risk_tier?: string;
+  detection_id?: string;
+}
+
 export interface ActionRecord {
   action_id: string;
   playbook_id: string;
@@ -102,6 +112,21 @@ export interface ActionRecord {
   denial_reason?: string;
   denied_at?: string;
   executed_at?: string;
+  // Task "fast-path freeze" (2026-12-02) - present ONLY on PB-FAST-FREEZE
+  // records (backend/arm.py's ARM.handle_fast_freeze_signal()/
+  // _confirm_fast_freeze()/sweep_expired_fast_freezes()). `status` itself
+  // stays "executed" for the whole lifecycle of one of these records - on
+  // purpose, so the existing approve/deny/undo state machine (and this
+  // file's own ActionStatus vocabulary above) never has to change - these
+  // additional fields are what actually distinguish "frozen, still
+  // verifying" from "resolved" for display. See components/Badges.tsx's
+  // own ResponseStateBadge, the real consumer of all 5 of these.
+  pending_corroboration?: boolean;
+  corroboration_status?: 'pending' | 'confirmed' | 'cleared_no_corroboration';
+  corroboration_deadline?: string;
+  confirmed_at?: string;
+  cleared_at?: string;
+  corroborated_by?: CorroboratedBy;
 }
 
 export interface ListActionsParams {

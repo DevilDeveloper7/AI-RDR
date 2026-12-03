@@ -14,7 +14,7 @@
 import { useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 
-import { detectionTypeLabel, ProcessActivityCell, SeverityBadge, StatusBadge } from '../components/Badges';
+import { detectionTypeLabel, ProcessActivityCell, ResponseStateBadge, SeverityBadge } from '../components/Badges';
 import { PageHeader } from '../components/PageHeader';
 import { useActions } from '../lib/queries';
 import type { ActionStatus } from '../lib/types';
@@ -257,7 +257,7 @@ export function AlertsPage() {
                       </td>
                       <td className="mono">{new Date(a.created_at).toLocaleString()}</td>
                       <td>
-                        <StatusBadge status={a.status} />
+                        <ResponseStateBadge action={a} />
                       </td>
                       <td>
                         <button

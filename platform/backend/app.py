@@ -39,6 +39,17 @@ gated and why):
                                         signals, process_id, ...}
                                         [no auth - service-to-service,
                                         see backend/auth.py's docstring]
+  POST /api/arm/fast_freeze          - raw, pre-corroboration signal (task
+                                        "fast-path freeze", 2026-12-02):
+                                        {host, entity, process_id,
+                                        trigger_timestamp} - see
+                                        backend/arm.py's own
+                                        handle_fast_freeze_signal()
+                                        [no auth - service-to-service]
+  POST /api/arm/sweep_fast_freezes   - releases expired fast-freeze records
+                                        with no corroboration - meant for an
+                                        external timer, not a human
+                                        [no auth - service-to-service]
   POST /api/actions/<action_id>/approve  [auth required, any role]
   POST /api/actions/<action_id>/deny     [auth required, any role]
   POST /api/actions/<action_id>/undo     [auth required, any role]
@@ -890,6 +901,28 @@ def create_app(
         result = arm.handle_trigger(payload)
         status_code = 400 if result.get("status") == "rejected" else 200
         return jsonify(result), status_code
+
+    # Task "fast-path freeze" (2026-12-02) - see backend/arm.py's own
+    # _FAST_FREEZE_PLAYBOOK_ID module comment for the full design. Same
+    # service-to-service, unauthenticated scope as POST /api/arm/trigger
+    # just above: this one's real caller is ml_pipeline/faust_app/app.py's
+    # `ingest()` agent, not a dashboard session.
+    @app.post("/api/arm/fast_freeze")
+    def fast_freeze() -> Any:
+        payload: Dict[str, Any] = request.get_json(force=True, silent=True) or {}
+        result = arm.handle_fast_freeze_signal(payload)
+        status_code = 400 if result.get("status") == "rejected" else 200
+        return jsonify(result), status_code
+
+    # Intended caller is an external timer (this project's own established
+    # "systemd-timer-triggered oneshot hits a stateless endpoint" shape,
+    # e.g. ansible-devops-staff's airdr-zeek-shipper.service), not a human -
+    # same unauthenticated, service-to-service scope as the two routes just
+    # above. Safe to call on any cadence, by more than one caller at once -
+    # see ARM.sweep_expired_fast_freezes()'s own docstring.
+    @app.post("/api/arm/sweep_fast_freezes")
+    def sweep_fast_freezes() -> Any:
+        return jsonify(arm.sweep_expired_fast_freezes()), 200
 
     @app.post("/api/actions/<action_id>/approve")
     @require_auth()

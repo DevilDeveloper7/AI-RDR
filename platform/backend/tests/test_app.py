@@ -154,11 +154,11 @@ def test_approve_unknown_action_id_is_404(client):
 def test_list_actions_filter_by_status(client):
     client.post(
         "/api/arm/trigger",
-        json={"host": "airdr-target", "entity": "app-e5", "risk_tier": "medium", "process_id": 5},
+        json={"host": "airdr-target", "entity": "app-e5", "risk_tier": "medium", "process_id": 5, "signals": ["ml_anomaly", "threat_intel"]},
     )
     client.post(
         "/api/arm/trigger",
-        json={"host": "airdr-target", "entity": "app-e6", "risk_tier": "critical", "process_id": 6},
+        json={"host": "airdr-target", "entity": "app-e6", "risk_tier": "critical", "process_id": 6, "signals": ["ml_anomaly", "threat_intel"]},
     )
 
     pending = client.get("/api/actions?status=pending_approval").get_json()["actions"]

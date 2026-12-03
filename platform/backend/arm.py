@@ -59,11 +59,14 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import json
+import os
+import re
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import requests
 import yaml
@@ -118,6 +121,113 @@ _LOG_ONLY_PLAYBOOK_NAME = "Passive Monitoring (Log Only)"
 _FAST_CONTAIN_PLAYBOOK_ID = "PB-FAST-CONTAIN"
 _FAST_CONTAIN_PLAYBOOK_NAME = "Automated Process Containment (Freeze/Kill)"
 
+# Task "fast-path freeze" (2026-12-02) - a SECOND, EARLIER fast path, in
+# front of _fast_contain_process() above, not a replacement for it.
+# _fast_contain_process() already freezes-or-kills in ~0ms, but only once
+# handle_trigger() has a FULL fused trigger (risk_tier/honeyfile/threat-
+# intel) to select a playbook from - and today that fused trigger only ever
+# exists after score_window()'s 30s Faust window closes, which the real
+# 2026-12-02 LockBit detonation trace measured at ~86s after the payload
+# actually started (ml_pipeline/faust_app/app.py's own WINDOW_SIZE_SECONDS/
+# WINDOW_EXPIRES_SECONDS latency), by which point a short-lived encryptor
+# process is long dead and whatever's left to contain is unrelated host
+# noise (the same already-documented "wrong process" bug - see that
+# module's _HOST_BURST_MIN_DISTINCT_ENTITIES comment).
+#
+# This path instead reacts to a narrow RAW signal straight off Falco - no
+# ML scoring, no window-close wait (see ml_pipeline/faust_app/app.py's own
+# `_is_fast_ransomware_burst()`/`ingest()` for the Falco-side half) - and
+# ONLY EVER freezes (never kills) on that raw signal alone, exactly
+# matching this project's own standing "no single weak signal reaches a
+# destructive tier" discipline (compare the 2026-11-11 "honeyfile alone
+# never auto-isolates" decision `allow_single_signal_containment` encodes).
+# The record it creates starts `pending_corroboration=True` and must then
+# be resolved one of two ways, both automatic:
+#   - CONFIRMED: a real, slower trigger for the SAME entity later arrives
+#     through the ordinary handle_trigger() path and corroborates (tier
+#     high/critical, or honeyfile) - see _reconcile_fast_freeze()/
+#     _confirm_fast_freeze() below. Only then does this path escalate to
+#     terminate_process(), i.e. the SAME freeze-then-kill shape
+#     _fast_contain_process() already uses, just split across the time it
+#     actually takes corroboration to arrive instead of happening
+#     synchronously in one call.
+#   - CLEARED: nothing corroborates before FAST_FREEZE_CORROBORATION_
+#     WINDOW_SECONDS elapses - sweep_expired_fast_freezes() calls undo()
+#     (completely unmodified - same REVERSAL_HANDLERS dispatch
+#     _fast_contain_process()'s own records already reuse) to release the
+#     process automatically, so a false-positive burst self-heals instead
+#     of leaving a legitimate process frozen indefinitely.
+# status="executed" from creation, same reason _fast_contain_process()'s
+# own docstring already gives: it's what lets the existing undo() work on
+# this record completely unmodified. `pending_corroboration`/
+# `corroboration_deadline`/`corroboration_status` are additional fields on
+# top of that, not a new status value - the status machine itself
+# (pending_approval/executed/denied/undone) is untouched by this task.
+_FAST_FREEZE_PLAYBOOK_ID = "PB-FAST-FREEZE"
+_FAST_FREEZE_PLAYBOOK_NAME = "Raw-Signal Fast Freeze (Pending Corroboration)"
+
+# Disabled 2026-12-02, same session this was built and first tested live:
+# a real detonation (run_id=1796242153) showed every one of the 14 fast-
+# freeze fires landing 37-95s AFTER the payload itself had already
+# finished running - none during its real 3.3s execution window - and
+# the one that DID get corroborated (PID 10849, Falco proc.pname
+# "systemd") turned out to be the same "wrong process" noise the slow ML
+# path already mis-fires on (see docs/security/airdr-falco-kafka-faust-
+# implementation-status-2026-11-19.md's own §3d for the full write-up),
+# not the real payload. PROTOTYPE - do not re-enable without first
+# resolving that §3d's own open questions (burst-window-vs-Kafka-
+# backpressure timing; whether this payload shape even produces a
+# RULE_SUSPICIOUS_DELETE event at all). Read fresh on every call (not
+# cached at import time) purely so a test can monkeypatch os.environ
+# without reimporting this module - a real operator still needs a normal
+# service restart (airdr-flask.service's own EnvironmentFile=) to change
+# this live, same as any other env var in this codebase.
+def _fast_freeze_enabled() -> bool:
+    return os.environ.get("FAST_FREEZE_ENABLED", "0") == "1"
+
+
+# Phase 2 of the "local agent instead of Faust/Kafka" redesign (docs/
+# security/airdr-falco-kafka-faust-implementation-status-2026-11-19.md
+# §3f/§3g): ansible-devops-staff's run_fast_local_watcher.py, running ON
+# airdr-target itself, now performs the SIGSTOP locally (zero network
+# hop - the entire reason that watcher exists) and reports the already-
+# completed result here, instead of asking ARM to freeze remotely over
+# SSH. Deliberately a SEPARATE env var from FAST_FREEZE_ENABLED above,
+# not a reuse of it: that flag ALSO gates ml_pipeline/faust_app/app.py's
+# own Kafka-side burst-only heuristic, already proven live (§3d) to
+# never catch a real payload (37-95s too late, every real fire was
+# noise) - turning this new, local-origin path on must never silently
+# re-enable that already-disproven one too. Same "read fresh, not
+# cached at import time" reasoning as _fast_freeze_enabled() above.
+def _record_pid(record: Dict[str, Any]) -> Optional[int]:
+    pid = (record.get("trigger") or {}).get("process_id")
+    try:
+        return int(pid) if pid is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _local_fast_freeze_enabled() -> bool:
+    return os.environ.get("LOCAL_FAST_FREEZE_ENABLED", "0") == "1"
+
+# Judgment call, no real incident data to tune this precisely (same
+# disclosed-guess category as DEFAULT_TRIGGER_DEDUPE_WINDOW_SECONDS/
+# PathPredict's DEFAULT_DECAY) - picked with real margin over the
+# 2026-12-02 LockBit trace's own measured worst case (first ML detection
+# at T+86s, the escalation that actually fired at T+131s), so a real
+# corroborating detection almost never arrives after this window already
+# gave up and released the process.
+FAST_FREEZE_CORROBORATION_WINDOW_SECONDS = 240.0
+
+# A corroborating trigger must independently reach at least "high" on its
+# own merits (or be a honeyfile trigger - handled separately below via
+# effective_risk_tier()) - "medium"/"low"/log-only is not treated as
+# confirmation, same "no single weak signal" principle FAST_FREEZE_
+# PLAYBOOK_ID's own comment above states. This mirrors _FAST_CONTAIN_
+# PLAYBOOK_IDS's own tier scope (PB-01/PB-03), just read off the SLOWER
+# trigger that arrives later to confirm the fast path's own earlier guess.
+_FAST_FREEZE_CORROBORATING_TIERS = frozenset({"high", "critical"})
+
 # Which playbooks get the fast-contain treatment - critical (PB-01), high
 # (PB-03), and honey-file (PB-04), per the module docstring.
 #
@@ -140,6 +250,41 @@ _FAST_CONTAIN_PLAYBOOK_NAME = "Automated Process Containment (Freeze/Kill)"
 # kind, fast-contain included - this only changes the case where a PID
 # genuinely is present.
 _FAST_CONTAIN_PLAYBOOK_IDS = frozenset({"PB-01", "PB-03", "PB-04"})
+
+# Experiment V3 (2026-12-03, F19 in docs/security/airdr-fast-freeze-
+# signal-limit-*.md): PB-FAST-CONTAIN (SSH SIGSTOP -> kill -9) used to
+# fire on ANY PB-01/03/04 trigger. In LockBit run 7 it killed postfix
+# `cleanup` twice on ml_anomaly + host_burst - and host_burst is on for
+# ~24% of windows on airdr-target (F17), so that is effectively ML alone.
+# The automatic kill now needs the quorum plan's rule (§3.4): two or more
+# INDEPENDENT malicious groups, at least one of them ML or threat intel.
+# host_burst is a host-wide context signal, not a vote about this
+# process, so it never counts. Anything short of that still gets its
+# PB-01/03/04 record for a human (pending_approval), just no auto-kill.
+# A process the fast local watcher already froze is unaffected: its
+# PB-FAST-FREEZE case decides (see handle_trigger).
+_CONTAIN_VOTE_GROUPS = {
+    "ml_anomaly": "ml",
+    "zero_day_anomaly": "ml",
+    "threat_intel": "ti",
+    "network_signal": "network",
+    "honeyfile": "decoy",
+}
+
+
+def fast_contain_quorum(trigger: Dict[str, Any]) -> Tuple[bool, List[str]]:
+    """(allowed, independent malicious groups) for an automatic kill."""
+    groups = {_CONTAIN_VOTE_GROUPS[s] for s in (trigger.get("signals") or []) if s in _CONTAIN_VOTE_GROUPS}
+    if trigger.get("honeyfile_triggered"):
+        groups.add("decoy")
+    # A decoy touch with a real pid keeps its own fast-contain path - an
+    # explicit operator decision of 2026-11-29 (see _FAST_CONTAIN_PLAYBOOK_IDS
+    # and test_honeyfile_with_pid_now_also_gets_fast_containment); this
+    # experiment only targets kills whose sole votes are ML (+ host_burst)
+    # or threat intel alone.
+    if "decoy" in groups:
+        return True, sorted(groups)
+    return (len(groups) >= 2 and bool(groups & {"ml", "ti"})), sorted(groups)
 
 # Denial-reason vocabulary (task "human-feedback training loop", 2026-10-15;
 # planning/human-feedback-training-loop-spec.md). ONLY "false_positive" is a
@@ -177,6 +322,30 @@ def compute_action_id(playbook_id: str, entity: str, host: str, trigger_timestam
     explicit timestamp will NOT dedupe - documented, not silently wrong."""
     raw = f"{playbook_id}{entity}{host}{trigger_timestamp}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def _epoch_to_iso(epoch_seconds: float) -> str:
+    """Task "fast-path freeze" (2026-12-02) - `corroboration_deadline` is
+    stored/returned as a plain ISO-8601 string, same convention every other
+    timestamp field on an ActionRecord already uses (created_at/
+    executed_at/etc., all `actions.now_iso()`-shaped) and what the
+    dashboard already expects (dashboard/src/lib/types.ts has no concept of
+    a bare epoch float anywhere). `self._clock()` itself stays epoch-float
+    (same injectable-clock convention TriggerDedupeStore's own `clock`
+    param already uses, and what `time.time()` actually returns) - this is
+    purely a display-and-wire-format conversion at the two points that
+    need it (`ARM.handle_fast_freeze_signal()`/`ARM.sweep_expired_fast_
+    freezes()`), not a change to how time is measured internally. Correct
+    for a TEST's injected, non-real-wall-clock epoch float too (e.g.
+    `1000.0`) - `datetime.fromtimestamp()` only needs a valid float, never
+    a real "now", and the resulting ISO string still compares correctly
+    against another one built the same way, which is all
+    `sweep_expired_fast_freezes()` needs from it."""
+    return datetime.fromtimestamp(epoch_seconds, tz=timezone.utc).isoformat()
+
+
+def _iso_to_epoch(iso_timestamp: str) -> float:
+    return datetime.fromisoformat(iso_timestamp).timestamp()
 
 
 # ---------------------------------------------------------------------------
@@ -438,6 +607,74 @@ class TokenBucket:
             tokens -= 1
             self._state[key] = (tokens, last)
             return True
+
+
+TRIGGER_STALE_THRESHOLD_SECONDS = 600.0
+"""Disclosed judgment call (real incident found live 2026-12-03): a
+`faust-app` restart forces Faust to recover its `entity_windows` table from
+its own changelog topic (`airdr-faust-entity-windows-changelog`), and once
+that changelog has accumulated a large backlog of already-expired windows
+(e.g. left over from the systemd-ambient-activity explosion, before that
+exclusion fix landed - see `FAUST_LEVEL_AMBIENT_PROCESS_NAMES`'s own
+comment), recovery replays that entire backlog into the table. Faust then
+closes every one of those long-expired windows for real, and each closed
+window still fires a genuine `trigger_arm()` call - with `created_at` set
+to right now, but the window's own `ml_detection.window_start_at` sometimes
+hours old. Found live: a single restart flooded `ai-rdr-arm-action-state`
+with 42,000+ backlog-replay triggers in ~12 minutes (757 of them sitting in
+`pending_approval`), burying genuinely new alerts under hours-old noise on
+the dashboard - which is exactly what a human operator (or this project's
+own demo) would see as "the dashboard is showing stale alerts". 600s (10
+minutes) comfortably covers this project's real end-to-end latency (Falco
+capture -> Faust's own 30s tumbling window -> scoring -> this call, normally
+well under a minute even under load) while reliably catching backlog
+replay, which the live incident showed running hours behind wall-clock."""
+
+
+def _trigger_age_seconds(trigger: Dict[str, Any]) -> Optional[float]:
+    """How many wall-clock seconds old this trigger's own evidence is -
+    read from `trigger["ml_detection"]["window_start_at"]`, the same field
+    `correlate_honeyfile()` (backend/risk_fusion.py) already treats as "the
+    real event time" for honey-file correlation, reused here for the same
+    reason: `trigger.get("trigger_timestamp")` is useless for this (see
+    `handle_trigger()`'s own line just below - it's always "now", never the
+    original detection's own time, for every real caller today).
+
+    Returns `None` - never a false "not stale" via some sentinel like 0 -
+    when `ml_detection`/`window_start_at` is missing or unparseable (e.g. a
+    honey-file-only trigger with no ML-scored window at all): staleness
+    must be actively DISPROVEN by a real, parseable timestamp, never
+    assumed from an absent one, so an absent/bad timestamp always falls
+    through to "treat as not stale" at the call site below.
+
+    Same "Z"/offset-colon/fractional-second-count defensiveness as
+    `_parse_iso_ts()` (backend/risk_fusion.py) and `_parse_ts()`
+    (backend/ml_scoring.py) - `window_start_at` is produced by the exact
+    same Falco-sourced code path those two already have to handle
+    (real Falco timestamps carry nanosecond-precision, 9-digit fractional
+    seconds, which bare `datetime.fromisoformat()` rejects - the SAME
+    pad-or-truncate-to-6-digits fix those two already needed, duplicated
+    locally rather than importing either of those modules' own private
+    helpers across the boundary). Missing this step is not hypothetical:
+    found live 2026-12-03, minutes after this guard's own first deploy -
+    every real backlog-replay trigger's `window_start_at` carries this
+    same 9-digit fraction, so without this normalization every one of
+    them raised `ValueError` here, was silently treated as "not stale",
+    and sailed straight through the guard this function exists to be."""
+    ml_detection = trigger.get("ml_detection") or {}
+    window_start_at = ml_detection.get("window_start_at")
+    if not window_start_at:
+        return None
+    try:
+        normalized = window_start_at.replace("Z", "+00:00")
+        normalized = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", normalized)
+        normalized = re.sub(r"\.(\d+)", lambda m: "." + (m.group(1) + "000000")[:6], normalized)
+        parsed = datetime.fromisoformat(normalized)
+    except (ValueError, TypeError, AttributeError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - parsed).total_seconds()
 
 
 DEFAULT_TRIGGER_DEDUPE_DB_PATH = Path(__file__).resolve().parent / "arm_trigger_dedupe.sqlite3"
@@ -860,6 +1097,7 @@ class ARM:
         threat_intel_client: Optional[ThreatIntelClient] = None,
         allow_single_signal_containment: bool = False,
         honeyfile_correlation_window_seconds: float = DEFAULT_HONEYFILE_CORRELATION_WINDOW_SECONDS,
+        clock: Any = time.time,
     ):
         self.controller = controller
         self.store = action_store or InMemoryActionStore()
@@ -908,6 +1146,13 @@ class ARM:
         self.threat_intel_client = threat_intel_client
         self.allow_single_signal_containment = allow_single_signal_containment
         self.honeyfile_correlation_window_seconds = honeyfile_correlation_window_seconds
+        # Task "fast-path freeze" (2026-12-02) - injectable, defaulting to
+        # the real `time.time`, same reasoning TriggerDedupeStore's own
+        # `clock` param already gives: a test driving
+        # sweep_expired_fast_freezes()'s deadline logic needs to move time
+        # forward deterministically, never by actually sleeping for
+        # FAST_FREEZE_CORROBORATION_WINDOW_SECONDS.
+        self._clock = clock
 
     def _honeyfile_threat_intel_result(self, host: str, process_id: Optional[int]):
         """Task "wire-threat-intel-into-honeyfile-fusion" (2026-12-02) -
@@ -1012,6 +1257,36 @@ class ARM:
         if not host or not entity:
             return {"status": "rejected", "reason": "trigger missing required 'host' (and/or 'entity')"}
 
+        # Stale-backlog-replay guard (see TRIGGER_STALE_THRESHOLD_SECONDS'
+        # own comment for the real incident this closes) - deliberately the
+        # very first thing after the host/entity check, before fast-freeze
+        # reconciliation/dedup/the ActionStore: a trigger whose own evidence
+        # is hours old should never reconcile an open fast-freeze, consume a
+        # dedup/rate-limit slot, or produce a dashboard-visible record -
+        # none of that is "wrong" for this trigger specifically, it's just
+        # not a live detection. Still audited (so this is traceable, not a
+        # silent drop) via a dedicated event, distinct from every other
+        # audit event this function writes below.
+        age_seconds = _trigger_age_seconds(trigger)
+        if age_seconds is not None and age_seconds > TRIGGER_STALE_THRESHOLD_SECONDS:
+            self.audit.write(
+                {
+                    "event": "trigger_stale_dropped",
+                    "entity": entity,
+                    "host": host,
+                    "age_seconds": age_seconds,
+                }
+            )
+            return {
+                "status": "dropped_stale",
+                "reason": (
+                    f"trigger evidence is {age_seconds:.0f}s old (> "
+                    f"{TRIGGER_STALE_THRESHOLD_SECONDS:.0f}s threshold) - a backlog replay, not a "
+                    "live detection"
+                ),
+                "age_seconds": age_seconds,
+            }
+
         # trigger_timestamp is part of the idempotency key on purpose - see
         # compute_action_id()'s docstring. Computed before honey-file
         # correlation below (task "wire-honeyfile-into-fusion") since the
@@ -1027,6 +1302,19 @@ class ARM:
             # build_steps/the stored ActionRecord) sees the enriched
             # version; the caller's original trigger payload is untouched.
             trigger = {**trigger, "detection_model": self._honeyfile_detection_model(trigger, host, trigger_timestamp)}
+
+        # Task "fast-path freeze" (2026-12-02) - see _FAST_FREEZE_PLAYBOOK_ID's
+        # own module-level comment for the full design. Deliberately BEFORE
+        # the dedup/rate-limit checks just below: whether THIS trigger's own
+        # dashboard record gets deduped/rate-limited is a separate, noise-
+        # control concern from whether it's real new evidence that should
+        # resolve an already-open fast-freeze - a redelivered/rate-limited
+        # trigger still carries a real (if repeated) signal worth checking
+        # against. Idempotent either way (confirming an already-confirmed,
+        # or already-cleared, record is a safe no-op - see
+        # _reconcile_fast_freeze()'s own docstring), so running it on every
+        # call, dedup outcome notwithstanding, is never wrong.
+        self._reconcile_fast_freeze(trigger, entity, host)
 
         # Real gap found live (2026-11-15): a "low" tier trigger (no
         # playbook) used to return here immediately, before ever reaching
@@ -1197,7 +1485,37 @@ class ARM:
         # no automatic action of any kind, fast-path included.
         pid = trigger.get("process_id")
         if effective_playbook_id in _FAST_CONTAIN_PLAYBOOK_IDS and pid is not None and not allow_listed:
-            self._fast_contain_process(trigger, host, entity, trigger_timestamp, int(pid))
+            open_cases = self._fast_freeze_cases_for(host, int(pid))
+            if open_cases:
+                # Live finding 2026-12-03 (LockBit runs 5/6, watcher armed):
+                # the process was already cgroup-frozen + BPF write-denied on
+                # the host; this path then sent its own SSH SIGSTOP, saw no
+                # "T" state (a cgroup-frozen task never shows T), reported
+                # the freeze as failed and fell through to kill -9 - a
+                # second, vote-less kill path racing the fast-freeze case,
+                # and one that would equally kill a BENIGN process the
+                # watcher froze. The case owns the decision now
+                # (_reconcile_fast_freeze above already ran on this same
+                # trigger); this trigger is recorded on it as evidence.
+                self._record_fast_freeze_evidence(open_cases, trigger, effective_playbook_id)
+            else:
+                allowed, groups = fast_contain_quorum(trigger)
+                if allowed:
+                    self._fast_contain_process(trigger, host, entity, trigger_timestamp, int(pid))
+                else:
+                    record["fast_containment"] = {"withheld": True, "reason": "no_quorum", "groups": groups}
+                    self.store.put(record)
+                    self.audit.write(
+                        {
+                            "event": "fast_containment_withheld_no_quorum",
+                            "action_id": action_id,
+                            "playbook_id": effective_playbook_id,
+                            "entity": entity,
+                            "host": host,
+                            "signals": trigger.get("signals") or [],
+                            "groups": groups,
+                        }
+                    )
 
         if auto_execute:
             self._execute(record)
@@ -1265,6 +1583,339 @@ class ARM:
                 "host": host,
             }
         )
+
+    def handle_fast_freeze_signal(self, trigger: Dict[str, Any]) -> Dict[str, Any]:
+        """Entry point for the raw, pre-corroboration fast path - see
+        `_FAST_FREEZE_PLAYBOOK_ID`'s own module-level comment for the full
+        design. Called from `POST /api/arm/fast_freeze` (backend/app.py),
+        with two real callers today, distinguished by whether `trigger`
+        carries `local_freeze_verified`:
+        - `ml_pipeline/faust_app/app.py`'s `ingest()` agent (no
+          `local_freeze_verified` key at all) - the original Kafka-side
+          design, gated on `_fast_freeze_enabled()`. This call REMOTELY
+          freezes via `actions.freeze_process()` below.
+        - `ansible-devops-staff`'s `run_fast_local_watcher.py`, running ON
+          the target host itself (`local_freeze_verified` is a real bool) -
+          phase 2 of the "local agent" redesign (§3f/§3g of the
+          implementation-status doc). That watcher already performed the
+          SIGSTOP locally (zero network hop) before this call; this path
+          skips `actions.freeze_process()` entirely and simply records
+          the already-completed result, gated on the SEPARATE
+          `_local_fast_freeze_enabled()` (see that function's own
+          docstring for why it is not the same flag).
+        Neither path is routed through `handle_trigger()`/`select_playbook()`
+        at all, deliberately: this signal has no `risk_tier` of its own and
+        must never be force-fit into that tier lattice.
+
+        Unlike `_fast_contain_process()`, this NEVER escalates to
+        `terminate_process()` on a failed freeze - there is no slower,
+        corroborating signal yet to justify a non-reversible action on
+        (see the module comment's own "no single weak signal reaches a
+        destructive tier" reasoning). A freeze that fails to verify is
+        still recorded, honestly, as a failed/pending result; if a real
+        corroborating trigger later arrives for this same entity, the
+        ORDINARY `_fast_contain_process()` path (already wired into
+        `handle_trigger()`) takes over and may terminate then, on real
+        corroborated evidence.
+
+        Dedup/allow-list follow the exact same shape `_fast_contain_process()`
+        already establishes: its own `compute_action_id()` namespace (this
+        playbook_id, not PB-FAST-CONTAIN's), redelivery-safe, and a
+        critical asset gets no automatic freeze at all - shared by both
+        origins above, since (entity, host, trigger_timestamp) already
+        disambiguates them.
+
+        PROTOTYPE, disabled by default (2026-12-02) - see
+        `_fast_freeze_enabled()`'s/`_local_fast_freeze_enabled()`'s own
+        module-level comments for why. A disabled call is a pure no-op:
+        never freezes, never stores a record, never writes an audit event -
+        indistinguishable from this endpoint not existing at all, which is
+        deliberate (each caller is ALSO gated the same way on its own side,
+        so this is defense in depth for an unauthenticated, service-to-
+        service endpoint, not the only thing standing between a raw signal
+        and a real freeze)."""
+        local_freeze_verified = trigger.get("local_freeze_verified")
+        if local_freeze_verified is not None:
+            if not _local_fast_freeze_enabled():
+                return {"status": "disabled"}
+        elif not _fast_freeze_enabled():
+            return {"status": "disabled"}
+
+        host = trigger.get("host")
+        entity = trigger.get("entity") or host
+        pid = trigger.get("process_id")
+        if not host or not entity or pid is None:
+            return {
+                "status": "rejected",
+                "reason": "fast-freeze trigger requires 'host' (and/or 'entity') and 'process_id'",
+            }
+        pid = int(pid)
+
+        trigger_timestamp = trigger.get("trigger_timestamp") or actions.now_iso()
+        action_id = compute_action_id(_FAST_FREEZE_PLAYBOOK_ID, entity, host, trigger_timestamp)
+
+        existing = self.store.get(action_id)
+        if existing is not None:
+            return {"status": "deduped", "action_id": action_id, "existing_status": existing["status"]}
+
+        if host_is_allow_listed(host, self.allow_list):
+            self.audit.write(
+                {
+                    "event": "fast_freeze_suppressed_allow_listed",
+                    "action_id": action_id,
+                    "entity": entity,
+                    "host": host,
+                }
+            )
+            return {"status": "suppressed", "reason": "allow_listed", "action_id": action_id}
+
+        if local_freeze_verified is not None:
+            # Already performed, locally, by the caller - build the SAME
+            # result shape actions.freeze_process() returns (action/
+            # target/status/reversible/detail) purely so undo()'s
+            # REVERSAL_HANDLERS dispatch (keyed on result["action"]) and
+            # _reverse_freeze_process() (reads result["target"]["host"]/
+            # ["pid"]) work completely unmodified - release still goes
+            # over SSH via the ordinary remote path, since latency never
+            # mattered for THAT half.
+            freeze_result: Dict[str, Any] = {
+                "action": "freeze_process",
+                "target": {"host": host, "pid": pid},
+                "status": "success" if local_freeze_verified else "failed",
+                "timestamp": actions.now_iso(),
+                "reversible": True,
+                "detail": {
+                    "freeze_verified": bool(local_freeze_verified),
+                    "origin": "local_watcher",
+                    "error": trigger.get("local_freeze_error"),
+                },
+            }
+        else:
+            freeze_result = actions.freeze_process(self.controller, host, pid)
+        now = self._clock()
+        record: Dict[str, Any] = {
+            "action_id": action_id,
+            "playbook_id": _FAST_FREEZE_PLAYBOOK_ID,
+            "playbook_name": _FAST_FREEZE_PLAYBOOK_NAME,
+            "entity": entity,
+            "host": host,
+            "trigger": trigger,
+            "trigger_timestamp": trigger_timestamp,
+            "created_at": actions.now_iso(),
+            "executed_at": actions.now_iso(),
+            "status": "executed",
+            "results": [freeze_result],
+            "allow_listed": False,
+            "pending_corroboration": True,
+            "corroboration_status": "pending",
+            "corroboration_deadline": _epoch_to_iso(now + FAST_FREEZE_CORROBORATION_WINDOW_SECONDS),
+        }
+        self.store.put(record)
+        if self.event_bus is not None:
+            self.event_bus.publish({"type": "action_created", "action_id": action_id})
+        self.audit.write(
+            {
+                "event": "fast_freeze_pending_corroboration",
+                "action_id": action_id,
+                "results": record["results"],
+                "playbook_id": _FAST_FREEZE_PLAYBOOK_ID,
+                "entity": entity,
+                "host": host,
+            }
+        )
+        return {
+            "status": "frozen_pending_corroboration",
+            "action_id": action_id,
+            "results": record["results"],
+        }
+
+    def _reconcile_fast_freeze(self, trigger: Dict[str, Any], entity: str, host: str) -> None:
+        """Checks every still-open (`pending_corroboration=True`) fast-freeze
+        record for `entity` against THIS incoming, slower trigger - the
+        other half of `handle_fast_freeze_signal()`'s design (see that
+        method's own docstring and `_FAST_FREEZE_PLAYBOOK_ID`'s module-level
+        comment).
+
+        Corroboration bar, deliberately the SAME tier scope
+        `_FAST_CONTAIN_PLAYBOOK_IDS` already uses for PB-01/PB-03 (high/
+        critical), plus honeyfile (handled via `effective_risk_tier()`,
+        which already folds a honeyfile trigger's real containment-
+        eligibility into "critical"/"high" - see that function's own
+        docstring): a "medium"/"low"/log-only trigger for the same entity
+        is real information but not, on its own, enough to justify
+        escalating a reversible freeze into a non-reversible kill - it
+        simply changes nothing here, leaving the record open for either a
+        STRONGER signal to still confirm it, or the deadline sweep
+        (`sweep_expired_fast_freezes()`) to eventually release it.
+
+        A no-op (not an error) when there is no open record for this
+        entity at all - the overwhelmingly common case, since this runs on
+        EVERY trigger, fast-freeze-originated or not."""
+        tier = effective_risk_tier(trigger)
+        if tier not in _FAST_FREEZE_CORROBORATING_TIERS:
+            return
+        pid = trigger.get("process_id")
+        for record in self.store.all():
+            if (
+                record.get("playbook_id") == _FAST_FREEZE_PLAYBOOK_ID
+                and record.get("host") == host
+                and record.get("pending_corroboration")
+                and (
+                    record.get("entity") == entity
+                    # Same host + same PID also matches (2026-12-03): the
+                    # watcher, Faust and M3 each build their own entity
+                    # string, and an exact-string-only match let a
+                    # corroborating signal miss the case it belongs to.
+                    or (pid is not None and _record_pid(record) == int(pid))
+                )
+            ):
+                self._confirm_fast_freeze(record, trigger, tier)
+
+    def _fast_freeze_cases_for(self, host: str, pid: int) -> List[Dict[str, Any]]:
+        """Every fast-freeze case (open OR already confirmed) for this exact
+        host + PID. Confirmed cases count too: the process was already
+        killed by the case, a second kill path adds nothing. Released/undone
+        cases do not - the process is running normally again."""
+        return [
+            r
+            for r in self.store.all()
+            if r.get("playbook_id") == _FAST_FREEZE_PLAYBOOK_ID
+            and r.get("host") == host
+            and _record_pid(r) == pid
+            and r.get("status") == "executed"
+        ]
+
+    def _record_fast_freeze_evidence(
+        self, cases: List[Dict[str, Any]], trigger: Dict[str, Any], playbook_id: str
+    ) -> None:
+        """Appends a slower trigger to each case it concerns as evidence
+        (first step towards the per-PID quorum: these become its votes)."""
+        vote = {
+            "at": actions.now_iso(),
+            "playbook_id": playbook_id,
+            "risk_tier": trigger.get("risk_tier"),
+            "signals": trigger.get("signals"),
+            "detection_id": trigger.get("detection_id"),
+            "source": trigger.get("source"),
+            "ml_score": (trigger.get("ml_detection") or {}).get("anomaly_score"),
+            "ml_label": (trigger.get("ml_detection") or {}).get("predicted_label"),
+        }
+        for case in cases:
+            fresh = self.store.get(case["action_id"])
+            if fresh is None:
+                continue
+            fresh["evidence"] = [*fresh.get("evidence", []), vote]
+            self.store.put(fresh)
+            if self.event_bus is not None:
+                self.event_bus.publish({"type": "action_updated", "action_id": fresh["action_id"]})
+            self.audit.write(
+                {
+                    "event": "fast_containment_deferred_to_fast_freeze_case",
+                    "action_id": fresh["action_id"],
+                    "playbook_id": playbook_id,
+                    "entity": fresh.get("entity"),
+                    "host": fresh.get("host"),
+                    "evidence": vote,
+                }
+            )
+
+    def _confirm_fast_freeze(self, record: Dict[str, Any], trigger: Dict[str, Any], corroborating_tier: str) -> None:
+        """Escalates one open fast-freeze record to `terminate_process()` -
+        called only from `_reconcile_fast_freeze()` above, once a real,
+        corroborating trigger has actually arrived. Re-fetches `record` by
+        its own `action_id` before mutating (defensive against acting on a
+        stale `all()` snapshot if anything else touched it in between -
+        same care `undo()`/`approve()` already take by reading fresh from
+        `self.store` rather than trusting a caller-held reference)."""
+        action_id = record["action_id"]
+        fresh = self.store.get(action_id)
+        if fresh is None or not fresh.get("pending_corroboration"):
+            return  # already resolved (confirmed or cleared) since the caller's own snapshot
+
+        pid = fresh["trigger"].get("process_id")
+        terminate_result = actions.terminate_process(self.controller, fresh["host"], int(pid))
+        fresh["results"] = [*fresh["results"], terminate_result]
+        fresh["pending_corroboration"] = False
+        fresh["corroboration_status"] = "confirmed"
+        fresh["confirmed_at"] = actions.now_iso()
+        fresh["corroborated_by"] = {
+            "entity": trigger.get("entity"),
+            "risk_tier": corroborating_tier,
+            "detection_id": trigger.get("detection_id"),
+        }
+        self.store.put(fresh)
+        if self.event_bus is not None:
+            self.event_bus.publish({"type": "action_updated", "action_id": action_id})
+        self.audit.write(
+            {
+                "event": "fast_freeze_confirmed",
+                "action_id": action_id,
+                "results": fresh["results"],
+                "playbook_id": _FAST_FREEZE_PLAYBOOK_ID,
+                "entity": fresh["entity"],
+                "host": fresh["host"],
+            }
+        )
+
+    def sweep_expired_fast_freezes(self) -> Dict[str, Any]:
+        """Releases every fast-freeze record whose `corroboration_deadline`
+        has passed with nothing ever confirming it - the automatic
+        "release" half of `_FAST_FREEZE_PLAYBOOK_ID`'s own design, so a
+        false-positive raw burst self-heals instead of leaving a legitimate
+        process frozen indefinitely.
+
+        No dedicated scheduler lives in this process (same reasoning this
+        project already applies elsewhere - e.g. `airdr-zeek-shipper.service`,
+        a systemd-timer-triggered oneshot, not a long-lived loop): intended
+        to be called periodically by an external timer hitting
+        `POST /api/arm/sweep_fast_freezes` (backend/app.py), the same
+        "timer calls a stateless endpoint" shape this project's own
+        ansible-devops-staff playbooks already use elsewhere. Safe to call
+        as often as that timer likes, and safe for more than one caller to
+        hit concurrently (gunicorn's multi-process worker model): `undo()`
+        below already re-reads `status` before acting, so a record this
+        call already released is simply skipped by a second, racing call,
+        never double-released or erroring.
+
+        Reuses `undo()` completely unmodified for the actual release - same
+        REVERSAL_HANDLERS dispatch `_fast_contain_process()`'s own records
+        already rely on - then stamps the fast-freeze-specific bookkeeping
+        (`pending_corroboration`/`corroboration_status`) on top, since
+        `undo()` itself only knows about the status machine it already
+        owns (pending_approval/executed/.../undone), not this task's
+        additional fields."""
+        now = self._clock()
+        cleared: List[str] = []
+        for record in self.store.all():
+            deadline = record.get("corroboration_deadline")
+            if (
+                record.get("playbook_id") != _FAST_FREEZE_PLAYBOOK_ID
+                or not record.get("pending_corroboration")
+                or deadline is None
+                or now < _iso_to_epoch(deadline)
+            ):
+                continue
+
+            action_id = record["action_id"]
+            self.undo(action_id)
+
+            fresh = self.store.get(action_id)
+            if fresh is None:
+                continue
+            fresh["pending_corroboration"] = False
+            fresh["corroboration_status"] = "cleared_no_corroboration"
+            fresh["cleared_at"] = actions.now_iso()
+            self.store.put(fresh)
+            self.audit.write(
+                {
+                    "event": "fast_freeze_cleared_no_corroboration",
+                    "action_id": action_id,
+                    "entity": fresh["entity"],
+                    "host": fresh["host"],
+                }
+            )
+            cleared.append(action_id)
+        return {"cleared": cleared}
 
     def _execute(self, record: Dict[str, Any]) -> None:
         playbook = playbooks.PLAYBOOKS[record["playbook_id"]]

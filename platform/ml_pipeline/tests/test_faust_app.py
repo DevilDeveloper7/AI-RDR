@@ -567,3 +567,290 @@ def test_arm_trigger_endpoint_matches_worker_convention(monkeypatch: pytest.Monk
 
     monkeypatch.setenv("ARM_TRIGGER_URL", "http://10.20.0.66:9000/")
     assert faust_app.arm_trigger_endpoint() == "http://10.20.0.66:9000/api/arm/trigger"
+
+
+# ---------------------------------------------------------------------------
+# Task "fast-path freeze" (2026-12-02) - the raw, pre-window-close burst
+# signature and its HTTP push to ARM's own /api/arm/fast_freeze. See
+# backend/arm.py's own ARM.handle_fast_freeze_signal()/_FAST_FREEZE_
+# PLAYBOOK_ID for the other (ARM-side) half of this feature; this file only
+# covers the pure, independently-testable pieces on THIS side, same
+# boundary test_score_window_produces_one_detection_with_real_score/
+# test_post_detection_sends_exact_trigger_payload_to_arm_endpoint already
+# draw around score_window()/post_detection() above - `ingest()` itself
+# (the Faust agent these pieces are wired into) needs a live stream and is
+# not unit-tested directly anywhere in this file either.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _reset_fast_burst_module_state():
+    """`_fast_burst_activity`/`_fast_fired_entities` are plain module-level
+    dicts (see their own docstrings for why - ephemeral, single-process
+    state). Cleared before every test in this file so no test's burst
+    history or fire-cooldown leaks into another's."""
+    faust_app._fast_burst_activity.clear()
+    faust_app._fast_fired_entities.clear()
+    yield
+    faust_app._fast_burst_activity.clear()
+    faust_app._fast_fired_entities.clear()
+
+
+def test_record_fast_burst_event_counts_writes_and_deletes_separately():
+    faust_app._record_fast_burst_event("airdr-target", 100, faust_app.RULE_WRITE_OPEN, now=0.0)
+    faust_app._record_fast_burst_event("airdr-target", 100, faust_app.RULE_WRITE_OPEN, now=0.1)
+    writes, deletes = faust_app._record_fast_burst_event(
+        "airdr-target", 100, faust_app.RULE_SUSPICIOUS_DELETE, now=0.2
+    )
+    assert writes == 2
+    assert deletes == 1
+
+
+def test_record_fast_burst_event_prunes_events_outside_the_window():
+    faust_app._record_fast_burst_event("airdr-target", 100, faust_app.RULE_WRITE_OPEN, now=0.0)
+    # Well past _FAST_BURST_WINDOW_SECONDS (2.0) later - the first event
+    # must no longer count.
+    writes, deletes = faust_app._record_fast_burst_event(
+        "airdr-target", 100, faust_app.RULE_WRITE_OPEN, now=10.0
+    )
+    assert writes == 1
+    assert deletes == 0
+
+
+def test_record_fast_burst_event_different_pids_tracked_independently():
+    faust_app._record_fast_burst_event("airdr-target", 100, faust_app.RULE_WRITE_OPEN, now=0.0)
+    writes, deletes = faust_app._record_fast_burst_event(
+        "airdr-target", 200, faust_app.RULE_WRITE_OPEN, now=0.0
+    )
+    assert writes == 1  # pid 200's own count, not pid 100's
+
+
+def test_is_fast_ransomware_burst_requires_both_write_and_delete_activity():
+    """The narrow signature's whole point - see this section's module-level
+    comment: a write-only burst (an ordinary I/O-heavy process) must never
+    trip this on its own."""
+    assert faust_app._is_fast_ransomware_burst(write_count=50, delete_count=0) is False
+    assert faust_app._is_fast_ransomware_burst(write_count=0, delete_count=50) is False
+    assert (
+        faust_app._is_fast_ransomware_burst(
+            write_count=faust_app._FAST_BURST_MIN_WRITE_EVENTS,
+            delete_count=faust_app._FAST_BURST_MIN_DELETE_EVENTS,
+        )
+        is True
+    )
+
+
+def test_should_fast_fire_once_then_suppressed_within_cooldown():
+    assert faust_app._should_fast_fire("airdr-target:100", cooldown_seconds=60.0, now=0.0) is True
+    # Same entity, well within the cooldown - must not fire again.
+    assert faust_app._should_fast_fire("airdr-target:100", cooldown_seconds=60.0, now=1.0) is False
+
+
+def test_should_fast_fire_again_after_cooldown_elapses():
+    assert faust_app._should_fast_fire("airdr-target:100", cooldown_seconds=60.0, now=0.0) is True
+    assert faust_app._should_fast_fire("airdr-target:100", cooldown_seconds=60.0, now=61.0) is True
+
+
+def test_should_fast_fire_different_entities_are_independent():
+    assert faust_app._should_fast_fire("airdr-target:100", cooldown_seconds=60.0, now=0.0) is True
+    assert faust_app._should_fast_fire("airdr-target:200", cooldown_seconds=60.0, now=0.0) is True
+
+
+def test_post_fast_freeze_sends_the_expected_payload():
+    session = _FakeSession()
+    endpoint = "http://10.20.0.63:5000/api/arm/fast_freeze"
+
+    asyncio.run(faust_app.post_fast_freeze(session, "airdr-target", 7814, "airdr-target:7814", endpoint))
+
+    assert len(session.calls) == 1
+    url, payload = session.calls[0]
+    assert url == endpoint
+    assert payload["host"] == "airdr-target"
+    assert payload["entity"] == "airdr-target:7814"
+    assert payload["process_id"] == 7814
+    assert payload["signal"] == "raw_fast_burst"
+    assert "trigger_timestamp" in payload
+    assert "process_name" not in payload  # omitted, never sent as null, when not given
+
+
+def test_post_fast_freeze_includes_process_name_when_given():
+    """Real gap found live on the first post-deploy real detonation: a
+    cleared fast-freeze ActionRecord carried only a bare process_id, no
+    name - identifying which (if any) of several frozen entities was the
+    real payload needed a separate detection-feed cross-reference by hand.
+    """
+    session = _FakeSession()
+    endpoint = "http://10.20.0.63:5000/api/arm/fast_freeze"
+
+    asyncio.run(
+        faust_app.post_fast_freeze(
+            session, "airdr-target", 7814, "airdr-target:7814", endpoint, process_name="track_b_payload_123"
+        )
+    )
+
+    _, payload = session.calls[0]
+    assert payload["process_name"] == "track_b_payload_123"
+
+
+def test_post_fast_freeze_raises_on_http_error_status():
+    session = _FakeSession(status=500)
+    endpoint = "http://10.20.0.63:5000/api/arm/fast_freeze"
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(faust_app.post_fast_freeze(session, "airdr-target", 7814, "airdr-target:7814", endpoint))
+
+
+def test_fast_freeze_endpoint_matches_arm_trigger_endpoint_convention(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ARM_TRIGGER_URL", raising=False)
+    assert faust_app.fast_freeze_endpoint() == "http://10.20.0.63:5000/api/arm/fast_freeze"
+
+    monkeypatch.setenv("ARM_TRIGGER_URL", "http://10.20.0.66:9000/")
+    assert faust_app.fast_freeze_endpoint() == "http://10.20.0.66:9000/api/arm/fast_freeze"
+
+
+def test_fast_freeze_enabled_defaults_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """PROTOTYPE, disabled by default (2026-12-02) - see backend/arm.py's
+    own _fast_freeze_enabled()/this module's own FAST_FREEZE_ENABLED
+    comment for why. Computed once at import time (unlike ARM's own
+    per-call check - this process needs restarting to pick up a changed
+    value anyway, since Faust agents start once at worker startup), so
+    proving the toggle actually works needs a real re-import, not just
+    monkeypatching os.environ and reading the already-imported constant."""
+    import importlib
+
+    monkeypatch.delenv("FAST_FREEZE_ENABLED", raising=False)
+    reloaded = importlib.reload(faust_app)
+    assert reloaded.FAST_FREEZE_ENABLED is False
+
+    monkeypatch.setenv("FAST_FREEZE_ENABLED", "1")
+    reloaded = importlib.reload(faust_app)
+    try:
+        assert reloaded.FAST_FREEZE_ENABLED is True
+    finally:
+        # Leave the module in its default (disabled) state for every
+        # OTHER test in this file/process - re-importing a module is a
+        # real, process-wide side effect, not scoped to this test alone.
+        monkeypatch.delenv("FAST_FREEZE_ENABLED", raising=False)
+        importlib.reload(faust_app)
+
+
+def test_faust_level_ambient_process_names_excludes_systemd():
+    """Regression test for the 2026-12-03 Faust-backlog investigation:
+    systemd (a never-exiting PID) must be in this exclusion set, or its
+    own entity_windows key re-accumulates and gets scored forever,
+    exactly the mechanism that drove the consumer group to a 627K+
+    message backlog with zero commits in 35+ minutes on the live
+    deployment."""
+    assert "systemd" in faust_app.FAUST_LEVEL_AMBIENT_PROCESS_NAMES
+
+
+def test_ingest_skips_ambient_process_events_before_any_table_work(monkeypatch):
+    """ingest() must skip a FAUST_LEVEL_AMBIENT_PROCESS_NAMES event before
+    touching entity_windows or fast-freeze tracking at all - not just
+    before the final score, which would still pay the per-event Table
+    read/write cost this fix exists to avoid. Drives the agent's real
+    loop body directly against a hand-built async iterator (same
+    no-live-broker-needed approach this file's other agent-adjacent
+    tests already use), rather than asserting on faust internals."""
+
+    class _FakeWindowSet:
+        def value(self):
+            return []
+
+        def __iadd__(self, other):
+            raise AssertionError("entity_windows must not be touched for an excluded process name")
+
+    class _FakeEntityWindows(dict):
+        def __getitem__(self, key):
+            return _FakeWindowSet()
+
+    async def _one_event_stream():
+        event = _write_open_event(
+            "2026-12-03T00:00:00.000Z",
+            hostname="airdr-target",
+            pid=4535,
+            fd_name="/var/log/foo",
+            cmdline="/usr/lib/systemd/systemd",
+        )
+        event.output_fields["proc.pname"] = "systemd"
+        yield event
+
+    class _FakeStream:
+        def group_by(self, *_args, **_kwargs):
+            return _one_event_stream()
+
+    monkeypatch.setattr(faust_app, "entity_windows", _FakeEntityWindows())
+    monkeypatch.setattr(faust_app, "_record_fast_burst_event", lambda *a, **k: (_ for _ in ()).throw(
+        AssertionError("fast-freeze burst tracking must not run for an excluded process name")
+    ))
+
+    # faust_app.ingest is a Faust Agent (the @app.agent(...) decorator),
+    # not the plain async function - .fun is that decorator's own
+    # documented escape hatch back to the undecorated coroutine, same
+    # reasoning as calling any other agent's raw body directly in a test
+    # with no live broker.
+    asyncio.run(faust_app.ingest.fun(_FakeStream()))
+
+
+# ---------------------------------------------------------------------------
+# RULE_RENAME mapping (live finding 2026-12-03: the broad rename rule fell
+# back to "write" with file_path=None, so rename_rate was always 0)
+# ---------------------------------------------------------------------------
+
+
+def _rename_event(ts: str, *, pid: int, old: str, new: str) -> FalcoEvent:
+    return FalcoEvent(
+        output=f"{ts}: Notice AIRDR broad rename ...",
+        priority="Notice",
+        rule=faust_app.RULE_RENAME,
+        time=ts,
+        hostname="airdr-target",
+        output_fields={
+            "proc.exe": "/tmp/track_b_payload",
+            "proc.pid": pid,
+            "proc.pname": "sh",
+            "evt.arg.oldpath": old,
+            "evt.arg.newpath": new,
+        },
+    )
+
+
+def test_rename_rule_maps_to_rename_syscall_with_new_path() -> None:
+    raw = faust_app._falco_event_to_raw_event(
+        _rename_event("2026-12-03T10:08:17.200000000Z", pid=4951,
+                      old="/srv/db-data/base/4/2600", new="/srv/db-data/base/4/2600.798d4466d5588808")
+    )
+    assert raw.kind == "fs_event"
+    assert raw.auditd_syscall == "rename"
+    assert raw.file_path == "/srv/db-data/base/4/2600.798d4466d5588808"
+
+
+def test_every_broad_falco_rule_has_an_explicit_mapping() -> None:
+    # A rule nobody mapped silently scores as "write" - the exact way the
+    # rename rule went unseen. Exec is handled separately (not fs_event).
+    for rule in (faust_app.RULE_SUSPICIOUS_DELETE, faust_app.RULE_WRITE_OPEN,
+                 faust_app.RULE_HONEYFILE_ACCESS, faust_app.RULE_RENAME):
+        assert rule in faust_app._RULE_TO_AUDITD_SYSCALL
+
+
+def test_unmapped_rule_still_falls_back_to_write_and_logs_once(caplog: pytest.LogCaptureFixture) -> None:
+    faust_app._unknown_rules_logged.discard("AIRDR some future rule")
+    event = _write_open_event("2026-12-03T10:00:00.000000000Z", hostname="airdr-target", pid=1,
+                              fd_name="/root/x", cmdline="x", rule="AIRDR some future rule")
+    with caplog.at_level("WARNING"):
+        assert faust_app._falco_event_to_raw_event(event).auditd_syscall == "write"
+        faust_app._falco_event_to_raw_event(event)
+    assert sum("Unmapped Falco rule" in r.message for r in caplog.records) == 1
+
+
+def test_rename_burst_now_produces_nonzero_rename_rate() -> None:
+    from backend.ml_scoring import build_live_windows
+    events = [
+        _rename_event(f"2026-12-03T10:08:17.{200000 + i * 1000:06d}000Z", pid=4951,
+                      old=f"/srv/db-data/f{i}", new=f"/srv/db-data/f{i}.798d4466d5588808")
+        for i in range(29)
+    ]
+    windows = build_live_windows([faust_app._falco_event_to_raw_event(e) for e in events])
+    row = windows.row(0, named=True)
+    assert row["rename_rate"] > 0
+    assert row["new_extension_rate"] > 0

@@ -7,6 +7,7 @@ RocksDB/clean-shutdown deployment note.
 from __future__ import annotations
 
 import asyncio
+import logging
 import ipaddress
 import os
 import re
@@ -33,6 +34,8 @@ from ml_pipeline.faust_app.records import (
     WindowRange,
 )
 from ml_pipeline.worker.worker import build_threat_intel_client
+
+logger = logging.getLogger(__name__)
 
 # Must run before `entity_windows` (below) ever processes a real window -
 # see faust_window_close_patch.py's own docstring for the real bug this
@@ -150,6 +153,28 @@ WINDOW_EXPIRES_SECONDS = 5
 # even a deliberate burst test used only 4-50).
 MAX_EVENTS_PER_WINDOW = 1000
 
+# Faust-level ambient-process exclusion (2026-12-03, "investigate the
+# Faust backlog" finding - a direct follow-up to the 2026-11-18 incident
+# MAX_EVENTS_PER_WINDOW above fixes). Falco's own airdr_known_infra_proc
+# rule-level macro (playbooks/ubuntu/deploy_falco_ransomware_rules_update.yml
+# in infra/ansible-devops-staff) excludes a short list (wazuh-*/zeek/
+# postgres/xtables-*) at the CAPTURE layer, for a different reason (reduce
+# Falco's own ambient alert noise) - it does not include systemd, which is
+# not noisy at the capture layer but IS the single highest-volume
+# entity_windows key confirmed live: systemd (PID 4535 on airdr-target)
+# never exits, so its (hostname, pid) key in this Table never ages out
+# and gets a brand-new 30-second window scored by the real RF/XGBoost
+# ensemble forever, for activity that is never going to be ransomware.
+# Confirmed live (2026-12-03): with the Faust consumer group stuck
+# behind a 627K+ message backlog on the entity-repartition topic (zero
+# commits in 35+ minutes, CPU pegged near 100%), this is the filter that
+# actually reduces PER-WINDOW SCORING VOLUME - MAX_EVENTS_PER_WINDOW only
+# caps how big any one window gets, not how many windows get created and
+# scored in the first place. Deliberately a short, evidence-driven list
+# (not a guess at every long-lived daemon that might exist) - add
+# another name here only on the same kind of live confirmation.
+FAUST_LEVEL_AMBIENT_PROCESS_NAMES = frozenset({"systemd"})
+
 
 # ---------------------------------------------------------------------------
 # Falco rule vocabulary (Contract A: "rule" is one of exactly these 3
@@ -171,6 +196,11 @@ RULE_PROCESS_EXEC = "AIRDR Any new process execution outside known-infra (broad,
 # to ARM's existing honeyfile special-case (select_playbook()/
 # effective_risk_tier() in backend/arm.py), not reinvented here.
 RULE_HONEYFILE_ACCESS = "AIRDR Honeyfile access"
+# Added 2026-12-03 (ansible-devops-staff deploy_falco_ransomware_rules_update.yml):
+# pure rename()/renameat()/renameat2() visibility. Its paths are in
+# output_fields["evt.arg.oldpath"/"evt.arg.newpath"] - fd.name is empty for
+# renames (Falco fills fd.* from an fd, a rename has none).
+RULE_RENAME = "AIRDR Any file rename outside known-infra (broad, no path scoping)"
 
 # RawEvent.auditd_syscall only understands read/write/rename/delete
 # (backend/irdp/normalize.py's own _AUDITD_SYSCALL_TO_TIER1_EVENT_TYPE) -
@@ -187,7 +217,14 @@ _RULE_TO_AUDITD_SYSCALL = {
     # on that fallback so this mapping is visible at a glance rather than
     # implicit.
     RULE_HONEYFILE_ACCESS: "write",
+    # Live finding 2026-12-03: before this entry the rename rule fell back
+    # to "write" with file_path=None, so rename_rate was 0 and v5 scored a
+    # real (frozen) LockBit 0.47-0.49 benign; mapped correctly the same
+    # events score 0.71 (tests/test_faust_rename_mapping.py).
+    RULE_RENAME: "rename",
 }
+
+_unknown_rules_logged: set = set()
 
 
 def _parse_falco_time(ts: str) -> float:
@@ -360,14 +397,28 @@ def _falco_event_to_raw_event(event: FalcoEvent) -> RawEvent:
             raw_message=event.output,
         )
 
-    syscall = _RULE_TO_AUDITD_SYSCALL.get(event.rule, "write")
+    syscall = _RULE_TO_AUDITD_SYSCALL.get(event.rule)
+    if syscall is None:
+        # Still the safe "write" fallback, but no longer silent: a new rule
+        # that nobody mapped is exactly how the rename rule went unseen.
+        syscall = "write"
+        if event.rule not in _unknown_rules_logged:
+            _unknown_rules_logged.add(event.rule)
+            logger.warning("Unmapped Falco rule %r - scored as auditd_syscall='write'", event.rule)
+    file_path = output_fields.get("fd.name")
+    if syscall == "rename":
+        # The renamed-TO path carries the new (e.g. random ransomware)
+        # extension that new_extension_rate/unique_extensions_touched read.
+        file_path = output_fields.get("evt.arg.newpath") or file_path
+    elif not file_path and event.rule == RULE_HONEYFILE_ACCESS:
+        file_path = output_fields.get("evt.arg.newpath") or output_fields.get("evt.arg.oldpath")
     return RawEvent(
         kind="fs_event",
         timestamp=event.time,
         host_id=event.hostname,
         process_id=process_id,
         process_name=process_name,
-        file_path=output_fields.get("fd.name"),
+        file_path=file_path,
         auditd_syscall=syscall,
         honey_file_triggered=(event.rule == RULE_HONEYFILE_ACCESS),
     )
@@ -708,6 +759,166 @@ def _record_and_count_host_burst(host_id: str, process_id: Optional[int], now: O
     return len(per_host)
 
 
+# ---------------------------------------------------------------------------
+# Fast-path freeze (task "fast-path freeze", 2026-12-02) - see
+# backend/arm.py's own _FAST_FREEZE_PLAYBOOK_ID module comment for the ARM
+# side of this. `score_window()` below only ever runs once `entity_windows`'
+# 30s tumbling window CLOSES - the real 2026-12-02 LockBit detonation trace
+# measured that at ~86s after the payload actually started, by which point
+# a short-lived encryptor process (that trace's own real sample ran 1.8s
+# total) is long gone. This reacts to the SAME raw Falco events `ingest()`
+# below already sees, in real time, with no window-close wait at all - a
+# narrow, cheap, purely local check that costs nothing extra per event and
+# fires within low single-digit seconds of a real burst actually starting.
+#
+# Deliberately narrower than "N writes in T seconds" alone: a legitimate,
+# I/O-heavy process (a backup job, log rotation, a build) can write a lot
+# very fast too, but rarely also deletes/renames what it JUST wrote within
+# the same couple of seconds the way an encrypt-then-replace-the-original
+# ransomware loop does. Requiring BOTH RULE_WRITE_OPEN and RULE_SUSPICIOUS_
+# DELETE activity, clustered together, keeps this a high-precision trigger
+# for FREEZING (reversible) rather than a trigger for anything destructive -
+# ARM's own handle_fast_freeze_signal() never kills on this alone either;
+# see that function's own docstring.
+# ---------------------------------------------------------------------------
+
+#: Judgment call, no real incident data to tune this precisely (same
+#: disclosed-guess category as _HOST_BURST_WINDOW_SECONDS/DEFAULT_THRESHOLD
+#: above) - 2 real seconds is generous margin over the granularity Falco
+#: events actually arrive at (sub-second, per the 2026-11-19 latency
+#: investigation this module's own WINDOW_EXPIRES_SECONDS comment cites),
+#: while still requiring genuinely-clustered, not merely same-window,
+#: activity. _FAST_BURST_MIN_WRITE_EVENTS/_FAST_BURST_MIN_DELETE_EVENTS are
+#: deliberately low - the real 2026-12-02 trace's own sample produced
+#: thousands of write/delete-shaped events in 1.8s total, so these
+#: thresholds are easy for genuine ransomware to cross almost immediately
+#: while still requiring more than one single event of each kind.
+_FAST_BURST_WINDOW_SECONDS = 2.0
+_FAST_BURST_MIN_WRITE_EVENTS = 5
+_FAST_BURST_MIN_DELETE_EVENTS = 2
+
+#: Plain in-process state, same "ephemeral, acceptable to lose on restart"
+#: reasoning _host_file_activity above already states - (host, pid) ->
+#: [(monotonic_time, rule), ...] within the last _FAST_BURST_WINDOW_SECONDS.
+_fast_burst_activity: Dict[Tuple[str, int], List[Tuple[float, str]]] = defaultdict(list)
+
+#: entity key str ("host:pid") -> monotonic fire time, so one real burst
+#: doesn't re-POST /api/arm/fast_freeze on every subsequent qualifying
+#: event for the same already-frozen process. ARM's own dedupe
+#: (compute_action_id keyed on trigger_timestamp) already protects the
+#: backend from a literal duplicate action, but this avoids even sending
+#: the redundant HTTP call. Cooldown deliberately matches backend/arm.py's
+#: own FAST_FREEZE_CORROBORATION_WINDOW_SECONDS (duplicated, not imported
+#: across the module boundary - importing backend.arm here would pull its
+#: SSH-based HostController/paramiko dependency into this container for no
+#: reason, same "duplicate a small constant instead of reaching across an
+#: unrelated module boundary" convention _FILE_BEHAVIOR_MASK's own comment
+#: above already establishes): a given pid is never re-fired while its
+#: ARM-side record would still be open anyway.
+_fast_fired_entities: Dict[str, float] = {}
+_FAST_FIRE_COOLDOWN_SECONDS = 240.0
+
+# Disabled 2026-12-02, same session this was built and first tested live
+# against a real detonation (run_id=1796242153) - see backend/arm.py's own
+# _fast_freeze_enabled() module-level comment and docs/security/airdr-
+# falco-kafka-faust-implementation-status-2026-11-19.md's §3d for the
+# full real-test write-up (every fire landed 37-95s after the payload had
+# already finished, none overlapping the real payload). PROTOTYPE - read
+# once, here, not re-checked per event (unlike ARM's own per-call check):
+# this process would need restarting to pick up a changed value anyway
+# (Faust agents are started once at worker startup), so there is no
+# correctness reason to re-read it on every single Falco event.
+FAST_FREEZE_ENABLED = os.environ.get("FAST_FREEZE_ENABLED", "0") == "1"
+
+
+def _record_fast_burst_event(host: str, pid: int, rule: str, now: Optional[float] = None) -> Tuple[int, int]:
+    """Records this event into (host, pid)'s short real-time activity
+    window, prunes anything older than _FAST_BURST_WINDOW_SECONDS (deleting
+    the key entirely once it empties, so this dict stays bounded to
+    currently-active pids rather than growing for every pid ever seen), and
+    returns (write_count, delete_count) within that window right now,
+    including this event."""
+    now = time.monotonic() if now is None else now
+    key = (host, pid)
+    activity = _fast_burst_activity[key]
+    activity.append((now, rule))
+    cutoff = now - _FAST_BURST_WINDOW_SECONDS
+    activity[:] = [(t, r) for (t, r) in activity if t >= cutoff]
+    if not activity:
+        del _fast_burst_activity[key]
+        return 0, 0
+    writes = sum(1 for _, r in activity if r == RULE_WRITE_OPEN)
+    deletes = sum(1 for _, r in activity if r == RULE_SUSPICIOUS_DELETE)
+    return writes, deletes
+
+
+def _is_fast_ransomware_burst(write_count: int, delete_count: int) -> bool:
+    """The narrow raw signature itself - see this section's own module-
+    level comment for why BOTH thresholds, not either alone."""
+    return write_count >= _FAST_BURST_MIN_WRITE_EVENTS and delete_count >= _FAST_BURST_MIN_DELETE_EVENTS
+
+
+def _should_fast_fire(entity: str, cooldown_seconds: float = _FAST_FIRE_COOLDOWN_SECONDS, now: Optional[float] = None) -> bool:
+    """Returns True (and records the fire) only if `entity` hasn't already
+    been fast-fired within `cooldown_seconds`. Prunes stale entries on
+    every call - same no-separate-cleanup-timer shape
+    `_record_and_count_host_burst()` above already uses."""
+    now = time.monotonic() if now is None else now
+    stale = [k for k, t in _fast_fired_entities.items() if now - t > cooldown_seconds]
+    for k in stale:
+        del _fast_fired_entities[k]
+    if entity in _fast_fired_entities:
+        return False
+    _fast_fired_entities[entity] = now
+    return True
+
+
+def fast_freeze_endpoint() -> str:
+    """Same `ARM_TRIGGER_URL`-base-plus-fixed-suffix shape
+    `arm_trigger_endpoint()` below already uses, just a different real
+    route (`/api/arm/fast_freeze`, backend/app.py) - never a second,
+    differently-named env var for the same ARM host."""
+    base_url = os.environ.get("ARM_TRIGGER_URL", "http://10.20.0.63:5000")
+    return f"{base_url.rstrip('/')}/api/arm/fast_freeze"
+
+
+async def post_fast_freeze(
+    session: aiohttp.ClientSession,
+    host: str,
+    pid: int,
+    entity: str,
+    endpoint: str,
+    process_name: Optional[str] = None,
+) -> None:
+    """The actual HTTP call for one fast-freeze signal - split out from
+    `ingest()`'s own body for the same direct-unit-testability reason
+    `post_detection()` below already is.
+
+    `process_name` (task "fast-path freeze" follow-up, 2026-12-02; real
+    gap found live on the first post-deploy real detonation: a cleared
+    fast-freeze ActionRecord carried only a bare `process_id` - no name,
+    no exe path - so identifying which of several frozen-and-released
+    entities, if any, was the real payload required cross-referencing a
+    separate detection feed by hand after the fact. Conditional on
+    presence (same convention `backend.risk_fusion._arm_payload()` already
+    uses for `indicator`/`detection_id`) - `ingest()`'s own caller reads
+    this straight off `proc.pname`, the SAME Falco field `_falco_event_to_
+    raw_event()` already uses for every other process_name, so it's never
+    missing in practice, just optional here for callers (tests) that don't
+    care."""
+    payload: Dict[str, Any] = {
+        "host": host,
+        "entity": entity,
+        "process_id": pid,
+        "signal": "raw_fast_burst",
+        "trigger_timestamp": _iso_millis(time.time()),
+    }
+    if process_name:
+        payload["process_name"] = process_name
+    async with session.post(endpoint, json=payload) as resp:
+        resp.raise_for_status()
+
+
 async def score_window(key: Tuple[Tuple[str, int], Tuple[float, float]], events: List[FalcoEvent]) -> None:
     """`on_window_close` callback for `entity_windows` (Track 3's core
     logic).
@@ -957,6 +1168,12 @@ async def ingest(stream: faust.StreamT) -> None:
     `_entity_key` (co-partitioning constraint - see module docstring) and
     accumulates each entity's events into `entity_windows`.
 
+    Events from `FAUST_LEVEL_AMBIENT_PROCESS_NAMES` (see that constant's
+    own comment) are skipped before any of that work, not filtered out
+    downstream - the 2026-12-03 Faust-backlog investigation found this is
+    where the actual consumer-loop cost needs to be avoided, not just the
+    resulting entity_windows growth.
+
     `entity_windows[key] += [event]`, NOT `entity_windows[key].append(event)`
     (the redesign plan doc's own code sketch) - **real bug found and fixed
     here**, confirmed directly against the installed faust-streaming==0.15.4
@@ -984,17 +1201,48 @@ async def ingest(stream: faust.StreamT) -> None:
     fixes that; see its own docstring.
     Faust needs a stable name to create the internal repartition topic
     it uses to actually shuffle events by key.
+
+    Task "fast-path freeze" (2026-12-02): also runs every event through
+    `_record_fast_burst_event()`/`_is_fast_ransomware_burst()` (see that
+    section's own module-level comment) and, the moment a real burst
+    trips, POSTs straight to ARM's `/api/arm/fast_freeze` - no window-close
+    wait. One `aiohttp.ClientSession` for the agent's whole lifetime, same
+    reuse convention `trigger_arm()` below already establishes. Awaited
+    inline (not fire-and-forget): the ONE entity actually bursting pays a
+    little extra per-event latency on this one call, a disclosed, deliberate
+    trade - same "a failed/slow... send surfacing as an error is more
+    visible than a silently-dropped one" reasoning `post_detection()`'s own
+    docstring already states, and still astronomically faster than waiting
+    for the window to close at all.
     """
-    async for event in stream.group_by(_entity_key_str, name="entity"):
-        key = _entity_key(event)
-        # MAX_EVENTS_PER_WINDOW guard (see that constant's own comment) -
-        # `.value()` is a plain read of the WindowSet's current
-        # accumulated list, confirmed safe/side-effect-free against the
-        # installed faust-streaming's own WindowSet implementation -
-        # distinct from `+=`, which is the only operation that actually
-        # writes back into the window.
-        if len(entity_windows[key].value()) < MAX_EVENTS_PER_WINDOW:
-            entity_windows[key] += [event]
+    endpoint = fast_freeze_endpoint()
+    async with aiohttp.ClientSession() as session:
+        async for event in stream.group_by(_entity_key_str, name="entity"):
+            # FAUST_LEVEL_AMBIENT_PROCESS_NAMES guard (see that constant's
+            # own comment) - skipped before any Table read/write or
+            # fast-freeze tracking, not just before entity_windows
+            # accumulation, since the whole point is to cut this entity's
+            # per-event processing cost out of the consumer loop entirely.
+            if event.output_fields.get("proc.pname") in FAUST_LEVEL_AMBIENT_PROCESS_NAMES:
+                continue
+            key = _entity_key(event)
+            # MAX_EVENTS_PER_WINDOW guard (see that constant's own comment) -
+            # `.value()` is a plain read of the WindowSet's current
+            # accumulated list, confirmed safe/side-effect-free against the
+            # installed faust-streaming's own WindowSet implementation -
+            # distinct from `+=`, which is the only operation that actually
+            # writes back into the window.
+            if len(entity_windows[key].value()) < MAX_EVENTS_PER_WINDOW:
+                entity_windows[key] += [event]
+
+            host, pid = key
+            if FAST_FREEZE_ENABLED and pid != -1 and event.rule in (RULE_WRITE_OPEN, RULE_SUSPICIOUS_DELETE):
+                writes, deletes = _record_fast_burst_event(host, pid, event.rule)
+                if _is_fast_ransomware_burst(writes, deletes):
+                    entity_str = _entity_key_str(event)
+                    if _should_fast_fire(entity_str):
+                        process_name = event.output_fields.get("proc.pname")
+                        await post_fast_freeze(session, host, pid, entity_str, endpoint, process_name=process_name)
 
 
 async def post_detection(session: aiohttp.ClientSession, detection: Detection, endpoint: str) -> None:

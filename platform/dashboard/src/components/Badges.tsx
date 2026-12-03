@@ -12,6 +12,8 @@
 // decisions" already settled this: using the design's labels here would
 // imply response states (freeze/thaw/isolate as independently-tracked
 // stages) the backend genuinely doesn't have.
+import { useEffect, useState } from 'react';
+
 import type { ActionRecord, ActionStatus, Trigger } from '../lib/types';
 import { Icon } from '../lib/icons';
 
@@ -89,6 +91,86 @@ export function StatusBadge({ status }: { status: ActionStatus }) {
     <Tag tone={STATUS_TONE[status]} icon={STATUS_ICON[status]}>
       {STATUS_LABELS[status]}
     </Tag>
+  );
+}
+
+// Task "fast-path freeze" (2026-12-02) - this file's own top comment
+// explains why the team design's "Frozen·verifying/Thawed/Isolated"
+// labels were rejected for the GENERAL status vocabulary above: the
+// backend didn't track those as real, independently-tracked stages. For
+// PB-FAST-FREEZE records specifically, it now genuinely does
+// (backend/arm.py's `pending_corroboration`/`corroboration_status` -
+// "pending"/"confirmed"/"cleared_no_corroboration") - so this is an
+// ADDITIVE badge, scoped to exactly that one playbook_id, not a change to
+// StatusBadge/ActionStatus/STATUS_LABELS above or to what any OTHER
+// playbook's "executed" status means.
+const FAST_FREEZE_PLAYBOOK_ID = 'PB-FAST-FREEZE';
+
+// Live "releases in Xs" countdown, ticking locally from `deadline` (a
+// plain ISO timestamp - backend/arm.py's own `_epoch_to_iso()`) - no
+// polling, no extra backend call: the deadline itself never changes once
+// the record is created, only the client's own idea of "now" does.
+function FreezeCountdown({ deadline }: { deadline: string }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, []);
+
+  const remainingSeconds = Math.ceil((new Date(deadline).getTime() - now) / 1000);
+  if (remainingSeconds <= 0) {
+    return <span className="mut" style={{ fontSize: 12 }}>resolving…</span>;
+  }
+  const minutes = Math.floor(remainingSeconds / 60);
+  const seconds = remainingSeconds % 60;
+  const formatted = minutes > 0 ? `${minutes}m ${seconds}s` : `${seconds}s`;
+  return (
+    <span className="mut" style={{ fontSize: 12 }}>
+      releases automatically in {formatted} unless confirmed
+    </span>
+  );
+}
+
+// The real consumer of ActionRecord's 5 fast-freeze-only fields (lib/
+// types.ts) - every OTHER playbook falls straight through to the
+// unmodified StatusBadge above, zero behavior change for them.
+export function ResponseStateBadge({ action }: { action: ActionRecord }) {
+  if (action.playbook_id !== FAST_FREEZE_PLAYBOOK_ID) {
+    return <StatusBadge status={action.status} />;
+  }
+
+  // `action.status` (not `corroboration_status`) is the authoritative
+  // "is this actually released" check - `sweep_expired_fast_freezes()`'s
+  // own auto-release AND a human clicking "Release process now" below
+  // both go through the same real `undo()` (backend/arm.py), which only
+  // ever sets `status`, never `corroboration_status` (it has no idea this
+  // field exists - a manual release must show "released" here too, not
+  // keep showing a stale "pending" countdown just because
+  // corroboration_status was never updated for THAT path).
+  if (action.status === 'undone') {
+    return (
+      <Tag tone="gr" icon="minus">
+        Thawed · released
+      </Tag>
+    );
+  }
+  if (action.corroboration_status === 'confirmed') {
+    return (
+      <Tag tone="ok" icon="check">
+        Isolated · confirmed
+      </Tag>
+    );
+  }
+  // "pending" (or, defensively, any unrecognized/missing value - a record
+  // this old or this malformed is still genuinely frozen right now, never
+  // treated as resolved by default).
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+      <Tag tone="high" icon="clock">
+        Frozen · verifying
+      </Tag>
+      {action.corroboration_deadline && <FreezeCountdown deadline={action.corroboration_deadline} />}
+    </div>
   );
 }
 

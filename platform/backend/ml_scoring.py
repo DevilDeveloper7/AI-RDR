@@ -30,6 +30,7 @@ the problem instead of manufacturing structure it doesn't need.
 from __future__ import annotations
 
 import logging
+import os
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
@@ -82,7 +83,7 @@ downstream table that might ever pool rows from both."""
 
 
 def _parse_ts(ts: str) -> datetime:
-    """Mirrors backend/irdp/normalize.py's own private `_parse_ts`
+    r"""Mirrors backend/irdp/normalize.py's own private `_parse_ts`
     exactly (deliberately duplicated rather than imported - this module's
     instructions explicitly authorize importing `_infer_tier1_event_type`
     from that module, not every private symbol in it; this function is
@@ -108,10 +109,26 @@ def _parse_ts(ts: str) -> datetime:
     ambient Falco traffic flowed through for the first time). Truncate to
     microsecond precision before parsing - this pipeline's own windowing
     only needs millisecond-scale resolution, so the precision lost here
-    is not meaningful."""
+    is not meaningful.
+
+    Third real bug, found live 2026-12-02 ("check the stack is actually
+    live" investigation): the fix above only ever matched 7+ digit
+    fractions (`\d{6}\d+` requires at least one digit AFTER the 6 it
+    captures) - it silently passed through any OTHER non-standard digit
+    count untouched. A real Falco timestamp with a 5-digit fraction
+    (`.53581`, confirmed live: `'2026-12-02T21:19:24.53581+00:00'`) still
+    crashed `datetime.fromisoformat()` on Python 3.10 the exact same way,
+    taking the faust-app container down again (RestartCount=2 on the live
+    container at the time this was found) - Python 3.10 accepts only
+    exactly 0, 3, or 6 fractional digits, and 1/2/4/5 digits were never
+    covered by the first fix. Replaced with a pad-or-truncate to exactly
+    6 digits (microseconds) for ANY fractional digit count, 1 or more -
+    strictly more general than (and replaces) the truncate-only regex
+    above, so no fractional-digit count can reach this function unhandled
+    again."""
     ts = ts.replace("Z", "+00:00")
     ts = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", ts)
-    ts = re.sub(r"\.(\d{6})\d+", r".\1", ts)
+    ts = re.sub(r"\.(\d+)", lambda m: "." + (m.group(1) + "000000")[:6], ts)
     return datetime.fromisoformat(ts)
 
 
@@ -367,6 +384,28 @@ def build_live_windows(events: Sequence[RawEvent], *, window_sec: int = WINDOW_S
 # ---------------------------------------------------------------------------
 
 
+# Added after a real live crash (2026-12-02, "check the stack is actually
+# live" investigation): score_windows() used to call _load_models()/
+# ensemble_proba() unconditionally, with no try/except. A real model
+# failure (or, before this flag existed, no way to deliberately take ML
+# offline for a comparison test) propagated straight up through
+# score_window() in ml_pipeline/faust_app/app.py uncaught, crashing the
+# WHOLE Faust worker's window-cleanup service - confirmed live, a
+# different root cause (an unrelated _parse_ts isoformat edge case) but
+# the exact same unguarded-model-call shape. backend/risk_fusion.py's own
+# fuse() already documents that `ml_detection["anomaly_score"]` may be
+# "absent or None to represent 'no ML signal available for this entity'"
+# (the corroboration table's 3rd row) - Risk Fusion was already built to
+# degrade gracefully; ml_scoring.py just never had a path that produced
+# that shape instead of crashing. Same env-var-flag convention as
+# backend/arm.py's own _fast_freeze_enabled(): read fresh on every call
+# (not cached at import time) so a test can monkeypatch os.environ without
+# reimporting this module - a real operator still needs a normal service
+# restart (the Faust worker's own EnvironmentFile=) to change this live.
+def _ml_disabled() -> bool:
+    return os.environ.get("AIRDR_ML_DISABLED", "0") == "1"
+
+
 @lru_cache(maxsize=1)
 def _load_models(registry_dir: str = str(REGISTRY_DIR)) -> Tuple[Any, Any]:
     """Loads the real rf_model.joblib/xgb_model.joblib from the v4 registry,
@@ -495,11 +534,27 @@ def score_windows(windows: pl.DataFrame, *, threshold: float = DEFAULT_THRESHOLD
     is visible, not silent. Both extra keys are omitted entirely (never
     present-as-None) on every row that wasn't overridden, matching this
     module's own `m2`-omission convention in backend/irdp/pipeline.py.
+
+    ML-disabled / model-unavailable fallback (`_ml_disabled()`'s own
+    comment has the full incident): when `AIRDR_ML_DISABLED=1`, or when
+    `_load_models()`/`ensemble_proba()` itself raises, this still returns
+    one row per window - never an empty list, and never a crash - with
+    `anomaly_score: None`, `predicted_label: "unknown"`,
+    `confidence_level: "unavailable"`, and `ml_unavailable_reason` set
+    (`"disabled_by_flag"` or `"model_error: <str(exc)>"`). Every other
+    field (host_id/process_id/window_index/the raw feature columns) is
+    identical either way, since none of them depend on the model at all.
+    This is deliberately the exact shape `backend/risk_fusion.py`'s
+    `fuse()` already documents as its own 3rd corroboration-table row -
+    rule-based signals (threat-intel/honeyfile/burst) still flow through
+    `fuse()` normally on this path, they just can never reach the
+    `ml_above_threshold`-gated tiers on their own (same corroboration
+    requirement that already applies when a real model scores a window
+    low).
     """
     if windows.is_empty():
         return []
 
-    rf, xgb = _load_models()
     cols = FEATURE_COLUMNS + ["sample_id", "process_id", "window_index"]
     pdf = windows.select(cols).to_pandas()
     has_identity_cols = {"process_name", "user_id", "window_start_at"}.issubset(windows.columns)
@@ -534,11 +589,33 @@ def score_windows(windows: pl.DataFrame, *, threshold: float = DEFAULT_THRESHOLD
             return []
 
     X = to_feature_matrix(pdf)
-    scores = ensemble_proba(rf, xgb, X)
+
+    scores: Optional[Sequence[float]] = None
+    ml_unavailable_reason: Optional[str] = None
+    if _ml_disabled():
+        ml_unavailable_reason = "disabled_by_flag"
+    else:
+        try:
+            rf, xgb = _load_models()
+            scores = ensemble_proba(rf, xgb, X)
+        except Exception as exc:  # noqa: BLE001 - deliberately broad, see _ml_disabled()'s own comment: ANY model failure must degrade, not crash the whole Faust worker
+            log.error(
+                "score_windows() ML model unavailable (%s) - falling back to rule-based-only scoring for this batch (%d window(s))",
+                exc,
+                len(pdf),
+            )
+            ml_unavailable_reason = f"model_error: {exc}"
 
     results: List[Dict[str, Any]] = []
     for i in range(len(pdf)):
-        anomaly_score = float(scores[i])
+        if scores is not None:
+            anomaly_score: Optional[float] = float(scores[i])
+            predicted_label = predicted_label_for(anomaly_score, threshold=threshold)
+            confidence_level = confidence_level_for(anomaly_score, threshold=threshold)
+        else:
+            anomaly_score = None
+            predicted_label = "unknown"
+            confidence_level = "unavailable"
         encryption_rate = pdf.iloc[i]["encryption_rate"]
         file_mod_rate = pdf.iloc[i]["file_mod_rate"]
         process_id = pdf.iloc[i]["process_id"]
@@ -553,8 +630,8 @@ def score_windows(windows: pl.DataFrame, *, threshold: float = DEFAULT_THRESHOLD
                 "feature_window_seconds": WINDOW_SEC,
                 "encryption_rate": None if pd.isna(encryption_rate) else float(encryption_rate),
                 "anomaly_score": anomaly_score,
-                "predicted_label": predicted_label_for(anomaly_score, threshold=threshold),
-                "confidence_level": confidence_level_for(anomaly_score, threshold=threshold),
+                "predicted_label": predicted_label,
+                "confidence_level": confidence_level,
                 # Denormalized entity/window identifiers - not in the SDD's
                 # abbreviated primary-fields list for this index either (see
                 # module docstring), added for the same reason backend/irdp/
@@ -601,6 +678,8 @@ def score_windows(windows: pl.DataFrame, *, threshold: float = DEFAULT_THRESHOLD
             }
         )
         row_result = results[-1]
+        if ml_unavailable_reason is not None:
+            row_result["ml_unavailable_reason"] = ml_unavailable_reason
 
         # Live dashboard attribution only (see build_live_windows()'s own
         # docstring) - omitted entirely, not present-as-None, when this

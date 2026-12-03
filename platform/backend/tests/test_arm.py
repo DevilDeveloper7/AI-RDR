@@ -4,10 +4,25 @@ allow-list, and undo. Uses FakeHostController exclusively - no live SSH/
 Proxmox access.
 """
 
-from backend.arm import ARM, TokenBucket, effective_risk_tier
+import json
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from backend.arm import (
+    ARM,
+    FAST_FREEZE_CORROBORATION_WINDOW_SECONDS,
+    TRIGGER_STALE_THRESHOLD_SECONDS,
+    TokenBucket,
+    effective_risk_tier,
+)
 from backend.detections import InMemoryDetectionStore
 from backend.risk_fusion import ThreatIntelResult
 from backend.tests.fakes import FakeEventWriter, FakeThreatIntelClient
+
+
+def _iso(dt: datetime) -> str:
+    return dt.isoformat().replace("+00:00", "Z")
 
 
 def test_effective_risk_tier_treats_honeyfile_triggered_flag_as_critical():
@@ -340,7 +355,7 @@ def test_idempotency_same_trigger_twice_dedupes(arm, controller):
         "host": "airdr-target",
         "entity": "e9",
         "risk_tier": "critical",
-        "process_id": 9,
+        "process_id": 9, "signals": ["ml_anomaly", "threat_intel"],
         "trigger_timestamp": "2026-09-28T00:00:00+00:00",
     }
     first = arm.handle_trigger(trigger)
@@ -367,7 +382,7 @@ def test_rate_limit_rejects_burst_for_same_entity(tmp_path, controller):
         allow_list_path=tmp_path / "critical_assets.yml",
         trigger_dedupe_db_path=tmp_path / "trigger_dedupe.sqlite3",
     )
-    base = {"host": "airdr-target", "entity": "flapping-entity", "risk_tier": "critical", "process_id": 1}
+    base = {"host": "airdr-target", "entity": "flapping-entity", "risk_tier": "critical", "process_id": 1, "signals": ["ml_anomaly", "threat_intel"]}
 
     first = arm.handle_trigger({**base, "trigger_timestamp": "t1"})
     second = arm.handle_trigger({**base, "trigger_timestamp": "t2"})  # different action_id - not a dedupe case
@@ -586,7 +601,7 @@ def test_handle_trigger_publishes_action_created_for_a_pending_action(tmp_path, 
     q = bus.subscribe()
 
     result = arm.handle_trigger(
-        {"host": "airdr-target", "entity": "eb1", "risk_tier": "critical", "process_id": 1}
+        {"host": "airdr-target", "entity": "eb1", "risk_tier": "critical", "process_id": 1, "signals": ["ml_anomaly", "threat_intel"]}
     )
 
     # Two events now, not one (task "automated process containment",
@@ -840,7 +855,7 @@ def _fast_contain_record(arm, main_action_id):
 
 
 def test_critical_trigger_fires_fast_containment_freeze_succeeds(arm, controller):
-    trigger = {"host": "airdr-target", "entity": "fc1", "risk_tier": "critical", "process_id": 50}
+    trigger = {"host": "airdr-target", "entity": "fc1", "risk_tier": "critical", "process_id": 50, "signals": ["ml_anomaly", "threat_intel"]}
     result = arm.handle_trigger(trigger)
 
     fast = _fast_contain_record(arm, result["action_id"])
@@ -863,7 +878,7 @@ def test_critical_trigger_fires_fast_containment_freeze_succeeds(arm, controller
 def test_high_tier_pb03_also_fires_fast_containment(arm, controller):
     """Scope check: PB-03 (high) gets the same treatment as PB-01
     (critical), not just critical."""
-    trigger = {"host": "airdr-target", "entity": "fc2", "risk_tier": "high", "process_id": 51}
+    trigger = {"host": "airdr-target", "entity": "fc2", "risk_tier": "high", "process_id": 51, "signals": ["ml_anomaly", "threat_intel"]}
     result = arm.handle_trigger(trigger)
 
     assert result["playbook_id"] == "PB-03"
@@ -874,7 +889,7 @@ def test_high_tier_pb03_also_fires_fast_containment(arm, controller):
 
 def test_fast_containment_falls_back_to_terminate_when_freeze_unsuccessful(arm, controller):
     controller.freeze_succeeds = False  # process already gone, or didn't stop
-    trigger = {"host": "airdr-target", "entity": "fc3", "risk_tier": "critical", "process_id": 52}
+    trigger = {"host": "airdr-target", "entity": "fc3", "risk_tier": "critical", "process_id": 52, "signals": ["ml_anomaly", "threat_intel"]}
     result = arm.handle_trigger(trigger)
 
     fast = _fast_contain_record(arm, result["action_id"])
@@ -895,7 +910,7 @@ def test_undo_releases_a_successfully_frozen_process(arm, controller):
     """The actual "release" action the user asked for: undo() on the
     fast-contain record, unmodified, calls unfreeze_process via the
     standard REVERSAL_HANDLERS dispatch."""
-    trigger = {"host": "airdr-target", "entity": "fc4", "risk_tier": "critical", "process_id": 53}
+    trigger = {"host": "airdr-target", "entity": "fc4", "risk_tier": "critical", "process_id": 53, "signals": ["ml_anomaly", "threat_intel"]}
     result = arm.handle_trigger(trigger)
     fast = _fast_contain_record(arm, result["action_id"])
 
@@ -909,7 +924,7 @@ def test_undo_releases_a_successfully_frozen_process(arm, controller):
 
 def test_undo_reports_a_terminated_fallback_honestly_as_not_reversible(arm, controller):
     controller.freeze_succeeds = False
-    trigger = {"host": "airdr-target", "entity": "fc5", "risk_tier": "critical", "process_id": 54}
+    trigger = {"host": "airdr-target", "entity": "fc5", "risk_tier": "critical", "process_id": 54, "signals": ["ml_anomaly", "threat_intel"]}
     result = arm.handle_trigger(trigger)
     fast = _fast_contain_record(arm, result["action_id"])
 
@@ -1007,7 +1022,7 @@ def test_fast_containment_action_id_is_independently_addressable(arm, controller
     """The two records (main PB-01, fast-contain) must have distinct,
     independently-lookup-able action_ids - not one record with two
     result lists."""
-    trigger = {"host": "airdr-target", "entity": "fc10", "risk_tier": "critical", "process_id": 58}
+    trigger = {"host": "airdr-target", "entity": "fc10", "risk_tier": "critical", "process_id": 58, "signals": ["ml_anomaly", "threat_intel"]}
     result = arm.handle_trigger(trigger)
     fast = _fast_contain_record(arm, result["action_id"])
 
@@ -1025,7 +1040,7 @@ def test_redelivered_trigger_does_not_refire_fast_containment(arm, controller):
         "host": "airdr-target",
         "entity": "fc11",
         "risk_tier": "critical",
-        "process_id": 59,
+        "process_id": 59, "signals": ["ml_anomaly", "threat_intel"],
         "trigger_timestamp": "2026-11-16T00:00:00+00:00",
     }
     arm.handle_trigger(trigger)
@@ -1033,3 +1048,612 @@ def test_redelivered_trigger_does_not_refire_fast_containment(arm, controller):
 
     assert controller.calls == [("freeze_process", ("airdr-target", 59))]  # exactly once
     assert len(arm.store.all()) == 2  # still just the one pair, not two pairs
+
+
+# ---------------------------------------------------------------------------
+# Task "fast-path freeze" (2026-12-02) - ARM.handle_fast_freeze_signal()/
+# _reconcile_fast_freeze()/_confirm_fast_freeze()/sweep_expired_fast_
+# freezes(). See arm.py's own _FAST_FREEZE_PLAYBOOK_ID module comment for
+# the full design: a SECOND, EARLIER fast path than
+# _fast_contain_process() above, reacting to a raw signal with no risk_tier
+# of its own, freezing-only (never killing) until a real, slower trigger
+# either confirms it (escalating to terminate_process) or the deadline
+# sweep releases it.
+#
+# PROTOTYPE, disabled by default in production (2026-12-02, same session
+# this was built and first tested live - see docs/security/airdr-falco-
+# kafka-faust-implementation-status-2026-11-19.md's §3d for the real-test
+# write-up that led to disabling it). `FAST_FREEZE_ENABLED` module-scoped
+# autouse fixture below forces it on for every test in THIS file, so the
+# mechanism itself stays fully tested regardless of the production
+# default - test_fast_freeze_signal_is_a_no_op_when_disabled further down
+# is the one test that explicitly overrides this back to off.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _fast_freeze_enabled_for_tests(monkeypatch):
+    monkeypatch.setenv("FAST_FREEZE_ENABLED", "1")
+
+
+def _arm_with_clock(tmp_path, controller, clock_box):
+    """Same clock-injection shape test_cross_path_dedup_expires_after_window
+    above already uses, just for ARM's own `clock` param instead of
+    TriggerDedupeStore's."""
+    return ARM(
+        controller=controller,
+        audit_log_path=tmp_path / "audit.jsonl",
+        allow_list_path=tmp_path / "critical_assets.yml",
+        trigger_dedupe_db_path=tmp_path / "trigger_dedupe.sqlite3",
+        clock=lambda: clock_box["t"],
+    )
+
+
+def test_fast_freeze_signal_is_a_no_op_when_disabled(arm, controller, monkeypatch):
+    """The production default (this file's own autouse fixture above
+    forces it ON for every OTHER test) - a disabled call must never
+    freeze, never store a record, and be indistinguishable from this
+    endpoint not existing at all."""
+    monkeypatch.setenv("FAST_FREEZE_ENABLED", "0")
+
+    result = arm.handle_fast_freeze_signal(
+        {"host": "airdr-target", "entity": "ff0", "process_id": 69, "trigger_timestamp": "t0"}
+    )
+
+    assert result == {"status": "disabled"}
+    assert controller.calls == []
+    assert arm.store.all() == []
+
+
+def test_local_fast_freeze_report_is_a_no_op_when_local_flag_is_off(arm, controller):
+    """LOCAL_FAST_FREEZE_ENABLED is a SEPARATE gate from FAST_FREEZE_ENABLED
+    (forced on for every test in this file by the autouse fixture above) -
+    a local-origin report (local_freeze_verified present) must stay
+    disabled on its own flag regardless of the OTHER one's state, proving
+    the two paths can never be silently cross-enabled."""
+    result = arm.handle_fast_freeze_signal(
+        {
+            "host": "airdr-target",
+            "entity": "lff0",
+            "process_id": 80,
+            "trigger_timestamp": "t0",
+            "local_freeze_verified": True,
+        }
+    )
+
+    assert result == {"status": "disabled"}
+    assert controller.calls == []
+    assert arm.store.all() == []
+
+
+def test_local_fast_freeze_report_records_a_verified_freeze_without_a_remote_call(
+    arm, controller, monkeypatch
+):
+    """The whole point of the local-origin path: no remote freeze_process()
+    call at all - the watcher on the target host already did the SIGSTOP
+    itself, zero network hop, before this report ever arrives."""
+    monkeypatch.setenv("LOCAL_FAST_FREEZE_ENABLED", "1")
+
+    result = arm.handle_fast_freeze_signal(
+        {
+            "host": "airdr-target",
+            "entity": "lff1",
+            "process_id": 81,
+            "trigger_timestamp": "t0",
+            "local_freeze_verified": True,
+            "trigger_reason": "ransom_note_spray",
+        }
+    )
+
+    assert result["status"] == "frozen_pending_corroboration"
+    assert controller.calls == []
+    record = arm.store.get(result["action_id"])
+    assert record["playbook_id"] == "PB-FAST-FREEZE"
+    assert record["pending_corroboration"] is True
+    assert record["results"] == [
+        {
+            "action": "freeze_process",
+            "target": {"host": "airdr-target", "pid": 81},
+            "status": "success",
+            "timestamp": record["results"][0]["timestamp"],
+            "reversible": True,
+            "detail": {"freeze_verified": True, "origin": "local_watcher", "error": None},
+        }
+    ]
+
+
+def test_local_fast_freeze_report_records_a_failed_verification_honestly(
+    arm, controller, monkeypatch
+):
+    """Same 'no single weak signal reaches a destructive tier' discipline
+    as the remote path: a local freeze that failed to verify (process
+    already gone, SIGSTOP didn't take) is still recorded honestly, never
+    auto-escalated, and still never calls the remote controller."""
+    monkeypatch.setenv("LOCAL_FAST_FREEZE_ENABLED", "1")
+
+    result = arm.handle_fast_freeze_signal(
+        {
+            "host": "airdr-target",
+            "entity": "lff2",
+            "process_id": 82,
+            "trigger_timestamp": "t0",
+            "local_freeze_verified": False,
+            "local_freeze_error": "process exited before SIGSTOP could be confirmed",
+        }
+    )
+
+    assert controller.calls == []
+    record = arm.store.get(result["action_id"])
+    assert record["results"][0]["status"] == "failed"
+    assert record["results"][0]["detail"]["error"] == "process exited before SIGSTOP could be confirmed"
+    assert record["pending_corroboration"] is True
+
+
+def test_local_fast_freeze_report_can_still_be_released_over_the_remote_path(
+    arm, controller, monkeypatch
+):
+    """The release half never needed local speed - undo()'s ordinary
+    REVERSAL_HANDLERS dispatch (SSH unfreeze_process) must work completely
+    unmodified on a locally-originated record, proving the result shape
+    this path builds by hand is fully compatible with the existing
+    reversal machinery, not just superficially similar."""
+    monkeypatch.setenv("LOCAL_FAST_FREEZE_ENABLED", "1")
+
+    result = arm.handle_fast_freeze_signal(
+        {
+            "host": "airdr-target",
+            "entity": "lff3",
+            "process_id": 83,
+            "trigger_timestamp": "t0",
+            "local_freeze_verified": True,
+        }
+    )
+
+    undo_result = arm.undo(result["action_id"])
+
+    assert ("unfreeze_process", ("airdr-target", 83)) in controller.calls
+    assert undo_result["undo_results"] == [{"action": "freeze_process", "status": "reversed"}]
+
+
+def test_fast_freeze_signal_freezes_immediately(arm, controller):
+    result = arm.handle_fast_freeze_signal(
+        {"host": "airdr-target", "entity": "ff1", "process_id": 70, "trigger_timestamp": "t0"}
+    )
+
+    assert result["status"] == "frozen_pending_corroboration"
+    assert controller.calls == [("freeze_process", ("airdr-target", 70))]
+    record = arm.store.get(result["action_id"])
+    assert record["playbook_id"] == "PB-FAST-FREEZE"
+    assert record["status"] == "executed"
+    assert record["pending_corroboration"] is True
+    assert record["corroboration_status"] == "pending"
+    assert record["results"] == [
+        {
+            "action": "freeze_process",
+            "target": {"host": "airdr-target", "pid": 70},
+            "status": "success",
+            "timestamp": record["results"][0]["timestamp"],
+            "reversible": True,
+            "detail": {"freeze_verified": True},
+        }
+    ]
+
+
+def test_fast_freeze_signal_corroboration_deadline_is_a_real_iso_timestamp(arm, controller):
+    """Task "dashboard visibility" (2026-12-02) - the dashboard renders
+    this directly as a live countdown (dashboard/src/components/Badges.tsx's
+    own ResponseStateBadge), same ISO-8601 convention every other
+    ActionRecord timestamp field already uses - never a bare epoch float."""
+    import datetime as dt
+
+    result = arm.handle_fast_freeze_signal(
+        {"host": "airdr-target", "entity": "ff1b", "process_id": 70, "trigger_timestamp": "t0"}
+    )
+    record = arm.store.get(result["action_id"])
+
+    deadline = dt.datetime.fromisoformat(record["corroboration_deadline"])
+    created = dt.datetime.fromisoformat(record["created_at"])
+    assert (deadline - created).total_seconds() == pytest.approx(FAST_FREEZE_CORROBORATION_WINDOW_SECONDS, abs=5)
+
+
+def test_fast_freeze_signal_never_escalates_to_terminate_on_a_failed_freeze(arm, controller):
+    """Unlike _fast_contain_process(), this path has no corroborating
+    evidence yet to justify a non-reversible action on - a failed freeze
+    is reported honestly, not auto-escalated."""
+    controller.freeze_succeeds = False
+    result = arm.handle_fast_freeze_signal(
+        {"host": "airdr-target", "entity": "ff2", "process_id": 71, "trigger_timestamp": "t0"}
+    )
+
+    assert controller.calls == [("freeze_process", ("airdr-target", 71))]  # no terminate_process call
+    record = arm.store.get(result["action_id"])
+    assert record["results"][0]["status"] == "failed"
+    assert record["pending_corroboration"] is True
+
+
+def test_fast_freeze_signal_rejects_a_trigger_missing_process_id(arm, controller):
+    result = arm.handle_fast_freeze_signal({"host": "airdr-target", "entity": "ff3"})
+    assert result["status"] == "rejected"
+    assert controller.calls == []
+
+
+def test_fast_freeze_signal_suppressed_for_an_allow_listed_host(tmp_path, controller):
+    allow_list_path = tmp_path / "critical_assets.yml"
+    allow_list_path.write_text("hosts: ['airdr-target']\n")
+    arm = ARM(
+        controller=controller,
+        audit_log_path=tmp_path / "audit.jsonl",
+        allow_list_path=allow_list_path,
+        trigger_dedupe_db_path=tmp_path / "trigger_dedupe.sqlite3",
+    )
+
+    result = arm.handle_fast_freeze_signal(
+        {"host": "airdr-target", "entity": "ff4", "process_id": 72, "trigger_timestamp": "t0"}
+    )
+
+    assert result["status"] == "suppressed"
+    assert controller.calls == []  # no freeze attempted at all
+
+
+def test_fast_freeze_redelivered_signal_is_deduped(arm, controller):
+    trigger = {"host": "airdr-target", "entity": "ff5", "process_id": 73, "trigger_timestamp": "t0"}
+    arm.handle_fast_freeze_signal(trigger)
+    second = arm.handle_fast_freeze_signal(dict(trigger))
+
+    assert second["status"] == "deduped"
+    assert controller.calls == [("freeze_process", ("airdr-target", 73))]  # exactly once
+
+
+def test_fast_freeze_confirmed_by_a_later_high_tier_trigger_for_the_same_entity(arm, controller):
+    """A high/critical/honeyfile trigger for the SAME entity independently
+    also fires the pre-existing _fast_contain_process() (PB-03/PB-01/PB-04
+    are all in _FAST_CONTAIN_PLAYBOOK_IDS) - both mechanisms are correct on
+    their own and this test doesn't try to suppress that overlap, only
+    asserts on the fast-freeze record's OWN results/state. A second
+    freeze_process attempt on an already-terminated pid is a harmless
+    no-op on a real host (confirmed live in the 2026-12-02 trace: a
+    terminate attempt on an already-gone pid degrades to an honestly
+    reported "No such process" failure, never a crash)."""
+    arm.handle_fast_freeze_signal(
+        {"host": "airdr-target", "entity": "ff6", "process_id": 74, "trigger_timestamp": "fast-t0"}
+    )
+
+    result = arm.handle_trigger(
+        {"host": "airdr-target", "entity": "ff6", "risk_tier": "high", "process_id": 74}
+    )
+
+    assert result["playbook_id"] == "PB-03"  # the ordinary, still-gated record is unaffected
+    fast = next(r for r in arm.store.all() if r["playbook_id"] == "PB-FAST-FREEZE")
+    assert fast["pending_corroboration"] is False
+    assert fast["corroboration_status"] == "confirmed"
+    assert [r["action"] for r in fast["results"]] == ["freeze_process", "terminate_process"]
+    assert ("terminate_process", ("airdr-target", 74)) in controller.calls
+
+
+def test_fast_freeze_confirmed_by_a_critical_trigger(arm, controller):
+    arm.handle_fast_freeze_signal(
+        {"host": "airdr-target", "entity": "ff7", "process_id": 75, "trigger_timestamp": "fast-t0"}
+    )
+    arm.handle_trigger({"host": "airdr-target", "entity": "ff7", "risk_tier": "critical", "process_id": 75})
+
+    fast = next(r for r in arm.store.all() if r["playbook_id"] == "PB-FAST-FREEZE")
+    assert fast["corroboration_status"] == "confirmed"
+
+
+def test_fast_freeze_confirmed_by_a_honeyfile_trigger(arm, controller):
+    """effective_risk_tier() always resolves a honey-file trigger to
+    "high" or "critical" (never lower - see that function's own
+    docstring), so it must corroborate too, the same as an ordinary
+    high/critical risk_tier trigger."""
+    arm.handle_fast_freeze_signal(
+        {"host": "airdr-target", "entity": "ff13", "process_id": 81, "trigger_timestamp": "fast-t0"}
+    )
+    arm.handle_trigger({"host": "airdr-target", "entity": "ff13", "signals": ["honeyfile"], "process_id": 81})
+
+    fast = next(r for r in arm.store.all() if r["playbook_id"] == "PB-FAST-FREEZE")
+    assert fast["corroboration_status"] == "confirmed"
+
+
+def test_fast_freeze_not_confirmed_by_a_medium_tier_trigger(arm, controller):
+    """A weaker signal must never, on its own, escalate a reversible
+    freeze into a kill - see _reconcile_fast_freeze()'s own docstring."""
+    arm.handle_fast_freeze_signal(
+        {"host": "airdr-target", "entity": "ff8", "process_id": 76, "trigger_timestamp": "fast-t0"}
+    )
+    arm.handle_trigger({"host": "airdr-target", "entity": "ff8", "risk_tier": "medium", "process_id": 76})
+
+    fast = next(r for r in arm.store.all() if r["playbook_id"] == "PB-FAST-FREEZE")
+    assert fast["pending_corroboration"] is True
+    assert fast["corroboration_status"] == "pending"
+    assert [r["action"] for r in fast["results"]] == ["freeze_process"]  # no terminate_process
+
+
+def test_fast_freeze_unrelated_entity_trigger_does_not_confirm_it(arm, controller):
+    arm.handle_fast_freeze_signal(
+        {"host": "airdr-target", "entity": "ff9", "process_id": 77, "trigger_timestamp": "fast-t0"}
+    )
+    arm.handle_trigger({"host": "airdr-target", "entity": "some-other-entity", "risk_tier": "critical", "process_id": 999})
+
+    fast = next(r for r in arm.store.all() if r["playbook_id"] == "PB-FAST-FREEZE")
+    assert fast["pending_corroboration"] is True
+
+
+def test_sweep_releases_a_fast_freeze_past_deadline_with_no_corroboration(tmp_path, controller):
+    clock_box = {"t": 1000.0}
+    arm = _arm_with_clock(tmp_path, controller, clock_box)
+    arm.handle_fast_freeze_signal(
+        {"host": "airdr-target", "entity": "ff10", "process_id": 78, "trigger_timestamp": "t0"}
+    )
+
+    clock_box["t"] += FAST_FREEZE_CORROBORATION_WINDOW_SECONDS + 1.0
+    swept = arm.sweep_expired_fast_freezes()
+
+    fast = next(r for r in arm.store.all() if r["playbook_id"] == "PB-FAST-FREEZE")
+    assert swept["cleared"] == [fast["action_id"]]
+    assert fast["pending_corroboration"] is False
+    assert fast["corroboration_status"] == "cleared_no_corroboration"
+    assert fast["status"] == "undone"
+    assert ("unfreeze_process", ("airdr-target", 78)) in controller.calls
+
+
+def test_sweep_does_not_release_before_the_deadline(tmp_path, controller):
+    clock_box = {"t": 1000.0}
+    arm = _arm_with_clock(tmp_path, controller, clock_box)
+    arm.handle_fast_freeze_signal(
+        {"host": "airdr-target", "entity": "ff11", "process_id": 79, "trigger_timestamp": "t0"}
+    )
+
+    clock_box["t"] += FAST_FREEZE_CORROBORATION_WINDOW_SECONDS - 1.0
+    swept = arm.sweep_expired_fast_freezes()
+
+    assert swept["cleared"] == []
+    fast = next(r for r in arm.store.all() if r["playbook_id"] == "PB-FAST-FREEZE")
+    assert fast["pending_corroboration"] is True
+    assert ("unfreeze_process", ("airdr-target", 79)) not in controller.calls
+
+
+def test_sweep_never_releases_an_already_confirmed_fast_freeze(tmp_path, controller):
+    clock_box = {"t": 1000.0}
+    arm = _arm_with_clock(tmp_path, controller, clock_box)
+    arm.handle_fast_freeze_signal(
+        {"host": "airdr-target", "entity": "ff12", "process_id": 80, "trigger_timestamp": "fast-t0"}
+    )
+    arm.handle_trigger({"host": "airdr-target", "entity": "ff12", "risk_tier": "critical", "process_id": 80})
+
+    clock_box["t"] += FAST_FREEZE_CORROBORATION_WINDOW_SECONDS + 1.0
+    swept = arm.sweep_expired_fast_freezes()
+
+    assert swept["cleared"] == []  # already resolved - confirmed, not pending
+    fast = next(r for r in arm.store.all() if r["playbook_id"] == "PB-FAST-FREEZE")
+    assert fast["corroboration_status"] == "confirmed"
+    assert ("unfreeze_process", ("airdr-target", 80)) not in controller.calls
+
+
+# ---------------------------------------------------------------------------
+# Stale-backlog-replay guard (TRIGGER_STALE_THRESHOLD_SECONDS) - real
+# incident found live 2026-12-03: a faust-app restart replayed a huge
+# backlog of long-expired entity_windows, each firing a real trigger_arm()
+# call with today's created_at but an hours-old ml_detection.window_start_at.
+# See that constant's own module-level comment in backend/arm.py for the
+# full incident writeup.
+# ---------------------------------------------------------------------------
+
+
+def _ml_detection_at(window_start_at: str) -> dict:
+    return {
+        "model_version": "v5",
+        "anomaly_score": 0.9,
+        "process_id": 999,
+        "window_start_at": window_start_at,
+    }
+
+
+def test_stale_trigger_is_dropped_before_touching_the_action_store(arm, controller):
+    ancient = datetime.now(timezone.utc) - timedelta(seconds=TRIGGER_STALE_THRESHOLD_SECONDS + 60.0)
+    trigger = {
+        "host": "airdr-target",
+        "entity": "stale-1",
+        "risk_tier": "critical",
+        "process_id": 999,
+        "ml_detection": _ml_detection_at(_iso(ancient)),
+    }
+
+    result = arm.handle_trigger(trigger)
+
+    assert result["status"] == "dropped_stale"
+    assert result["age_seconds"] > TRIGGER_STALE_THRESHOLD_SECONDS
+    assert arm.store.all() == []  # never reached the ActionStore - no dashboard noise
+    assert controller.calls == []  # never reached playbook selection/fast-containment either
+
+
+def test_fresh_trigger_within_threshold_is_handled_normally(arm, controller):
+    recent = datetime.now(timezone.utc) - timedelta(seconds=5.0)
+    trigger = {
+        "host": "airdr-target",
+        "entity": "fresh-1",
+        "risk_tier": "critical",
+        "process_id": 999,
+        "ml_detection": _ml_detection_at(_iso(recent)),
+    }
+
+    result = arm.handle_trigger(trigger)
+
+    assert result["status"] == "pending_approval"
+    assert result["playbook_id"] == "PB-01"
+
+
+def test_trigger_with_no_ml_detection_is_never_treated_as_stale(arm, controller):
+    """Honey-file-only triggers (no ML-scored window at all) have no
+    window_start_at to judge staleness by - _trigger_age_seconds() returns
+    None for them, and handle_trigger() must treat that as "not stale",
+    never as "infinitely stale". Confirms this guard doesn't regress the
+    existing honey-file path."""
+    trigger = {"host": "airdr-target", "entity": "hf-1", "signals": ["honeyfile"]}
+
+    result = arm.handle_trigger(trigger)
+
+    assert result["status"] == "pending_approval"
+    assert result["playbook_id"] == "PB-04"
+
+
+def test_trigger_with_unparseable_window_start_at_is_never_treated_as_stale(arm, controller):
+    trigger = {
+        "host": "airdr-target",
+        "entity": "bad-ts-1",
+        "risk_tier": "critical",
+        "process_id": 999,
+        "ml_detection": _ml_detection_at("not-a-timestamp"),
+    }
+
+    result = arm.handle_trigger(trigger)
+
+    assert result["status"] == "pending_approval"
+
+
+def test_stale_trigger_is_audited_as_a_distinct_event(arm, controller):
+    ancient = datetime.now(timezone.utc) - timedelta(hours=8)
+    trigger = {
+        "host": "airdr-target",
+        "entity": "stale-2",
+        "risk_tier": "critical",
+        "process_id": 999,
+        "ml_detection": _ml_detection_at(_iso(ancient)),
+    }
+
+    arm.handle_trigger(trigger)
+
+    lines = arm.audit.path.read_text().splitlines()
+    events = [json.loads(line)["event"] for line in lines]
+    assert "trigger_stale_dropped" in events
+
+
+def test_stale_trigger_with_real_nanosecond_precision_timestamp_is_still_caught(arm, controller):
+    """Real bug found live 2026-12-03, minutes after this guard's first
+    deploy: every real Falco-sourced window_start_at carries a 9-digit
+    nanosecond fraction (e.g. '2026-12-02T22:36:04.584111026Z'), which
+    bare datetime.fromisoformat() rejects - _trigger_age_seconds() must
+    pad/truncate to 6 digits the same way _parse_ts()/_parse_iso_ts()
+    already do, or every real backlog-replay trigger silently sails
+    through as "unparseable" (confirmed live: pending_approval kept
+    growing after this guard's first deploy)."""
+    trigger = {
+        "host": "airdr-target",
+        "entity": "stale-ns-1",
+        "risk_tier": "high",
+        "process_id": 999,
+        "ml_detection": _ml_detection_at("2026-12-02T22:36:04.584111026Z"),
+    }
+
+    result = arm.handle_trigger(trigger)
+
+    assert result["status"] == "dropped_stale"
+
+
+# ---------------------------------------------------------------------------
+# Fast-freeze case owns the decision (live finding 2026-12-03, LockBit runs
+# 5/6): PB-FAST-CONTAIN must not run a second, vote-less SIGSTOP->kill -9 on a
+# PID the local watcher already froze; watcher/Faust entity strings differ,
+# so host+PID must also match a case.
+# ---------------------------------------------------------------------------
+
+
+def _local_case(arm, monkeypatch, *, entity="airdr-target:4951", pid=4951):
+    monkeypatch.setenv("LOCAL_FAST_FREEZE_ENABLED", "1")
+    return arm.handle_fast_freeze_signal(
+        {"host": "airdr-target", "entity": entity, "process_id": pid,
+         "trigger_timestamp": "trip-t0", "local_freeze_verified": True,
+         "trigger_reason": "ransom_note_spray"}
+    )
+
+
+def test_critical_trigger_on_a_cased_pid_does_not_fire_fast_contain(arm, controller, monkeypatch):
+    _local_case(arm, monkeypatch)
+    # Same entity string as the watcher used: reconcile confirms the case;
+    # PB-FAST-CONTAIN must then stand down instead of adding its own
+    # SIGSTOP + kill -9.
+    arm.handle_trigger(
+        {"host": "airdr-target", "entity": "airdr-target:4951", "risk_tier": "critical",
+         "process_id": 4951, "signals": ["threat_intel", "host_burst"], "source": "faust_stream"}
+    )
+    assert not any(r["playbook_id"] == "PB-FAST-CONTAIN" for r in arm.store.all())
+    assert ("freeze_process", ("airdr-target", 4951)) not in controller.calls
+    # exactly one kill, from the case's own confirmation - not two paths
+    assert controller.calls.count(("terminate_process", ("airdr-target", 4951))) == 1
+    case = next(r for r in arm.store.all() if r["playbook_id"] == "PB-FAST-FREEZE")
+    assert case["corroboration_status"] == "confirmed"
+    assert case["evidence"][0]["signals"] == ["threat_intel", "host_burst"]
+
+
+def test_case_is_matched_by_host_and_pid_when_entity_strings_differ(arm, controller, monkeypatch):
+    _local_case(arm, monkeypatch, entity="airdr-target:4951")
+    arm.handle_trigger(
+        {"host": "airdr-target", "entity": "falco-hostname:4951", "risk_tier": "high", "process_id": 4951}
+    )
+    case = next(r for r in arm.store.all() if r["playbook_id"] == "PB-FAST-FREEZE")
+    assert case["corroboration_status"] == "confirmed"
+    assert not any(r["playbook_id"] == "PB-FAST-CONTAIN" for r in arm.store.all())
+
+
+def test_other_pid_on_same_host_still_gets_ordinary_fast_contain(arm, controller, monkeypatch):
+    _local_case(arm, monkeypatch, pid=4951)
+    arm.handle_trigger(
+        {"host": "airdr-target", "entity": "airdr-target:5000", "risk_tier": "critical", "process_id": 5000, "signals": ["ml_anomaly", "threat_intel"]}
+    )
+    assert any(r["playbook_id"] == "PB-FAST-CONTAIN" for r in arm.store.all())
+    case = next(r for r in arm.store.all() if r["playbook_id"] == "PB-FAST-FREEZE")
+    assert case["pending_corroboration"] is True
+
+
+def test_medium_trigger_on_cased_pid_is_evidence_only(arm, controller, monkeypatch):
+    _local_case(arm, monkeypatch)
+    arm.handle_trigger({"host": "airdr-target", "entity": "airdr-target:4951", "risk_tier": "medium", "process_id": 4951})
+    case = next(r for r in arm.store.all() if r["playbook_id"] == "PB-FAST-FREEZE")
+    assert case["pending_corroboration"] is True
+    # PB-02's own reversible steps (snapshot etc.) still run; nothing kills
+    # or re-freezes the cased PID.
+    assert not any(c[0] in ("terminate_process", "freeze_process") for c in controller.calls)
+
+
+# ---------------------------------------------------------------------------
+# Experiment V3 (2026-12-03): PB-FAST-CONTAIN needs a quorum of independent
+# malicious groups; host_burst never counts. Shapes are the real run 7 ones.
+# ---------------------------------------------------------------------------
+
+
+def test_ml_plus_host_burst_alone_withholds_fast_containment(arm, controller):
+    # Run 7: postfix cleanup (pid 4258) scored 0.659 -> PB-03 high with
+    # [ml_anomaly, host_burst] -> was killed. Now: record for a human only.
+    trigger = {"host": "airdr-target", "entity": "airdr-target:4258", "risk_tier": "high",
+               "signals": ["ml_anomaly", "host_burst"], "process_id": 4258}
+    result = arm.handle_trigger(trigger)
+    assert result["status"] == "pending_approval"
+    assert controller.calls == []
+    assert not [r for r in arm.store.all() if r["playbook_id"] == "PB-FAST-CONTAIN"]
+    main = arm.store.get(result["action_id"])
+    assert main["fast_containment"] == {"withheld": True, "reason": "no_quorum", "groups": ["ml"]}
+
+
+def test_threat_intel_alone_withholds_fast_containment(arm, controller):
+    # Run 7: the payload's parent `sh` (4221) and the sshd that staged the
+    # file (4182) were killed on a hash match alone.
+    trigger = {"host": "airdr-target", "entity": "airdr-target:4221", "risk_tier": "high",
+               "signals": ["threat_intel"], "process_id": 4221}
+    arm.handle_trigger(trigger)
+    assert controller.calls == []
+
+
+def test_ml_plus_threat_intel_still_fast_contains(arm, controller):
+    trigger = {"host": "airdr-target", "entity": "airdr-target:7", "risk_tier": "critical",
+               "signals": ["ml_anomaly", "threat_intel", "host_burst"], "process_id": 7}
+    arm.handle_trigger(trigger)
+    assert controller.calls and controller.calls[0][0] == "freeze_process"
+
+
+def test_fast_contain_quorum_rule():
+    from backend.arm import fast_contain_quorum
+    assert fast_contain_quorum({"signals": ["ml_anomaly", "host_burst"]}) == (False, ["ml"])
+    assert fast_contain_quorum({"signals": ["network_signal", "host_burst"]}) == (False, ["network"])
+    assert fast_contain_quorum({"signals": ["ml_anomaly", "zero_day_anomaly"]}) == (False, ["ml"])
+    assert fast_contain_quorum({"signals": ["ml_anomaly", "network_signal"]}) == (True, ["ml", "network"])
+    assert fast_contain_quorum({"signals": ["threat_intel", "network_signal"]}) == (True, ["network", "ti"])
+    assert fast_contain_quorum({"signals": ["honeyfile"]}) == (True, ["decoy"])

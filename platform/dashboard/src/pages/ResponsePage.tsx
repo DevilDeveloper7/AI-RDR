@@ -28,7 +28,7 @@
 import { useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 
-import { SeverityBadge, StatusBadge, Tag } from '../components/Badges';
+import { ResponseStateBadge, SeverityBadge, Tag } from '../components/Badges';
 import { PageHeader } from '../components/PageHeader';
 import { ShapExplanationPanel } from '../components/ShapExplanationPanel';
 import { useAction, useAlertExplanation, useApproveAction, useDenyAction, useUndoAction } from '../lib/queries';
@@ -199,7 +199,7 @@ export function ResponsePage() {
               </dd>
               <dt>Current state</dt>
               <dd>
-                <StatusBadge status={action.status} />
+                <ResponseStateBadge action={action} />
               </dd>
               {action.human_decision && (
                 <>
@@ -329,16 +329,46 @@ export function ResponsePage() {
             </>
           )}
 
-          {action.status === 'executed' && (
+          {/* Task "fast-path freeze" (2026-12-02) - a PB-FAST-FREEZE record
+              stays status=="executed" for its whole lifecycle (see lib/
+              types.ts's own ActionRecord comment on why), so the generic
+              Undo card below needs to know the difference between "still
+              frozen, waiting on a slower corroborating signal" (Undo =
+              release it right now instead of waiting) and "already
+              confirmed malicious and terminated" (nothing left to undo -
+              termination is non-reversible, same as every other
+              playbook's own terminate_process step). */}
+          {action.playbook_id === 'PB-FAST-FREEZE' && action.corroboration_status === 'confirmed' && (
             <div className="card">
-              <h3>Undo</h3>
+              <div className="pad mut">
+                This process was frozen automatically, then confirmed malicious by a later detection
+                {action.corroborated_by?.risk_tier ? ` (${action.corroborated_by.risk_tier}-tier signal)` : ''} and
+                terminated. Termination is not reversible - no further action available.
+              </div>
+            </div>
+          )}
+
+          {action.status === 'executed' && !(action.playbook_id === 'PB-FAST-FREEZE' && action.corroboration_status === 'confirmed') && (
+            <div className="card">
+              <h3>{action.playbook_id === 'PB-FAST-FREEZE' ? 'Release' : 'Undo'}</h3>
               <div className="pad" style={{ paddingTop: 0 }}>
                 <p className="mut" style={{ marginBottom: 14 }}>
-                  Reverses the reversible parts of this response (results above list which actions were actually
-                  reversible).
+                  {action.playbook_id === 'PB-FAST-FREEZE' ? (
+                    <>
+                      This process is frozen while a slower, corroborating signal (ML scoring, threat intel, or a
+                      honey-file touch) is still awaited. It releases itself automatically if nothing corroborates -
+                      use this to release it right now instead of waiting.
+                    </>
+                  ) : (
+                    'Reverses the reversible parts of this response (results above list which actions were actually reversible).'
+                  )}
                 </p>
                 <button type="button" className="btn" disabled={undo.isPending} onClick={() => undo.mutate(action.action_id)}>
-                  {undo.isPending ? 'Reverting…' : 'Undo response'}
+                  {undo.isPending
+                    ? 'Reverting…'
+                    : action.playbook_id === 'PB-FAST-FREEZE'
+                      ? 'Release process now'
+                      : 'Undo response'}
                 </button>
                 {undo.isError && <p style={{ color: 'var(--primary-red)', fontSize: 13, marginTop: 8 }}>{undo.error.message}</p>}
               </div>
@@ -348,8 +378,13 @@ export function ResponsePage() {
           {(action.status === 'denied' || action.status === 'undone') && (
             <div className="card">
               <div className="pad mut">
-                This alert is already resolved ({action.status === 'denied' ? 'denied' : 'undone'}) - no further action
-                available.
+                {action.status === 'denied' ? (
+                  'This alert is already resolved (denied) - no further action available.'
+                ) : action.playbook_id === 'PB-FAST-FREEZE' ? (
+                  'This process has been released - either nothing corroborated the freeze before its deadline, or it was released manually. No further action available.'
+                ) : (
+                  'This alert is already resolved (undone) - no further action available.'
+                )}
               </div>
             </div>
           )}

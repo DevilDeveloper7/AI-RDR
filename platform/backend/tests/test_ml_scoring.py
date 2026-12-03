@@ -702,3 +702,131 @@ def test_parse_ts_handles_real_falco_nanosecond_fraction():
     assert parsed.year == 2026
     assert parsed.microsecond == 120174
     assert _parse_ts("2026-11-18T20:11:20.972354375Z").microsecond == 972354
+
+
+def test_parse_ts_handles_five_digit_fraction():
+    """Regression test for the real live crash found 2026-12-02 ("check
+    the stack is actually live" investigation): the original nanosecond-
+    truncation fix (see _parse_ts's own docstring, "Second real bug")
+    only matched fractions of 7+ digits. A real Falco timestamp with a
+    5-digit fraction ('2026-12-02T21:19:24.53581+00:00') still crashed
+    datetime.fromisoformat() on Python 3.10 (which accepts only exactly
+    0, 3, or 6 fractional digits) and took the live faust-app container
+    down - confirmed via RestartCount=2 on the real deployed container."""
+    from backend.ml_scoring import _parse_ts
+
+    parsed = _parse_ts("2026-12-02T21:19:24.53581+00:00")
+    assert parsed.year == 2026
+    assert parsed.month == 12
+    assert parsed.day == 2
+    # Padded to microseconds (535810), not truncated/misread.
+    assert parsed.microsecond == 535810
+
+
+@pytest.mark.parametrize(
+    "fraction,expected_microsecond",
+    [
+        ("5", 500000),
+        ("53", 530000),
+        ("5358", 535800),
+        ("53581", 535810),
+        ("535810", 535810),
+        ("972354375", 972354),
+    ],
+)
+def test_parse_ts_handles_every_fractional_digit_count(fraction, expected_microsecond):
+    """Every fractional-second digit count (1 through 9+) must parse
+    without raising - not just the two specific lengths (9-digit
+    nanoseconds, 5-digit) two separate real live incidents happened to
+    surface. Python 3.10's datetime.fromisoformat() only accepts exactly
+    0, 3, or 6 fractional digits natively; this function must normalize
+    every other length to 6 before parsing."""
+    from backend.ml_scoring import _parse_ts
+
+    parsed = _parse_ts(f"2026-12-02T21:19:24.{fraction}+00:00")
+    assert parsed.microsecond == expected_microsecond
+
+
+# ---------------------------------------------------------------------------
+# ML-disabled / model-unavailable fallback (2026-12-02, "check the stack is
+# actually live" investigation - see _ml_disabled()'s own comment in
+# backend/ml_scoring.py for the full incident this closes)
+# ---------------------------------------------------------------------------
+
+
+def test_score_windows_degrades_gracefully_when_ml_disabled(monkeypatch):
+    """AIRDR_ML_DISABLED=1 must make score_windows() skip model inference
+    entirely and still return one row per window - never an empty list,
+    never a crash - with the exact degraded shape backend/risk_fusion.py's
+    fuse() already documents as its own 3rd corroboration-table row."""
+    monkeypatch.setenv("AIRDR_ML_DISABLED", "1")
+    events = _burst_events(8, span_sec=10.0)
+
+    results = score_events(events)
+
+    assert len(results) == 1
+    r = results[0]
+    assert r["anomaly_score"] is None
+    assert r["predicted_label"] == "unknown"
+    assert r["confidence_level"] == "unavailable"
+    assert r["ml_unavailable_reason"] == "disabled_by_flag"
+    # Every non-ML field must still be present and correct - rule-based
+    # downstream consumers (fuse(), PathPredict) must see a fully-formed
+    # row, not a partial one.
+    assert r["host_id"] == "host-1"
+    assert r["process_id"] == 999
+    assert isinstance(r["file_mod_rate"], float)
+    for col in FEATURE_COLUMNS:
+        assert col in r
+
+
+def test_score_windows_degrades_gracefully_on_a_real_model_failure(monkeypatch):
+    """A real _load_models()/ensemble_proba() failure (corrupt registry,
+    missing file, OOM, anything) must produce the SAME degraded shape as
+    the deliberate AIRDR_ML_DISABLED flag, not propagate uncaught - see
+    _ml_disabled()'s own comment for the live incident (an unrelated
+    _parse_ts bug) that crashed the whole Faust worker this way."""
+    import backend.ml_scoring as ml_scoring_module
+
+    def _broken_load_models(*args, **kwargs):
+        raise RuntimeError("simulated: registry file missing")
+
+    monkeypatch.setattr(ml_scoring_module, "_load_models", _broken_load_models)
+    events = _burst_events(8, span_sec=10.0)
+
+    results = score_events(events)
+
+    assert len(results) == 1
+    r = results[0]
+    assert r["anomaly_score"] is None
+    assert r["predicted_label"] == "unknown"
+    assert r["confidence_level"] == "unavailable"
+    assert r["ml_unavailable_reason"] == "model_error: simulated: registry file missing"
+
+
+def test_ml_disabled_fallback_still_lets_threat_intel_reach_high_tier():
+    """End-to-end proof of the user's actual question: with ML
+    genuinely disabled, does a real corroborating signal (threat-intel)
+    still drive risk_tier to something non-trivial, or does losing ML
+    silently flatten everything to 'low'? fuse()'s own corroboration
+    table says a threat-intel match alone (no ML) is risk_tier 'high' -
+    confirm the degraded ml_detection shape this module now produces on
+    the AIRDR_ML_DISABLED path actually reaches that tier, not just that
+    it doesn't crash."""
+    from backend.risk_fusion import ThreatIntelResult, fuse
+
+    degraded_ml_detection = {
+        "host_id": "host-1",
+        "process_id": 999,
+        "anomaly_score": None,
+        "predicted_label": "unknown",
+        "confidence_level": "unavailable",
+        "ml_unavailable_reason": "disabled_by_flag",
+    }
+    ti_result = ThreatIntelResult(matched=True, indicator="1.2.3.4", source="fake")
+
+    fused = fuse(ml_detection=degraded_ml_detection, threat_intel_result=ti_result)
+
+    assert fused["risk_tier"] == "high"
+    assert "threat_intel" in fused["arm_signals"]
+    assert "ml_anomaly" not in fused["arm_signals"]

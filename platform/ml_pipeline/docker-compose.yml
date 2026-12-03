@@ -181,6 +181,12 @@ services:
       THREAT_INTEL_OPENSEARCH_USER: "${THREAT_INTEL_OPENSEARCH_USER:-}"
       THREAT_INTEL_OPENSEARCH_PASSWORD: "${THREAT_INTEL_OPENSEARCH_PASSWORD:-}"
       THREAT_INTEL_OPENSEARCH_PORT: "${THREAT_INTEL_OPENSEARCH_PORT:-9200}"
+      # backend/ml_scoring.py's own _ml_disabled() reads this directly
+      # (same os.environ.get(..., "0") == "1" convention as arm.py's
+      # FAST_FREEZE_ENABLED) - never defaulted to "1" here, so a normal
+      # `docker compose up` with no .env entry behaves exactly as before
+      # this var existed.
+      AIRDR_ML_DISABLED: "${AIRDR_ML_DISABLED:-0}"
       # Preferred over VIRUSTOTAL_API_KEY above when set - see
       # build_threat_intel_client()'s own docstring (ml_pipeline/worker/
       # worker.py). Fixed to the compose service name, not a .env knob -
