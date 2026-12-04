@@ -83,7 +83,7 @@ export function HostsPage() {
     <section className="screen">
       <PageHeader
         title="Hosts"
-        sub="Real reachability per known host - a TCP probe, not a fabricated status"
+        sub="The AI-RDR lab: what runs where, and whether each host answers right now (a TCP probe, not a fabricated status)"
       />
       {isLoading || isError || !data ? (
         <StateMessage loading={isLoading} error={isError ? { message: 'Could not reach the backend.' } : null} />

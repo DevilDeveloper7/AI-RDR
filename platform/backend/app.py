@@ -180,7 +180,9 @@ from functools import wraps
 
 from . import aicm
 from .aicm import CaseStore, OpenSearchCaseStore
-from .arm import ARM, ActionStore, OpenSearchActionStore, OpenSearchResponseAuditWriter, ResponseAuditWriter, effective_risk_tier
+from .arm import ARM, ActionStore, OpenSearchActionStore, OpenSearchResponseAuditWriter, ResponseAuditWriter, effective_risk_tier, related_containment
+from .pipeline_health import RETIRED_COMPONENTS, PipelineHealthReader
+from .threat_intel_matches import threat_intel_matches
 from .auth import DEFAULT_USERS_PATH, InMemoryUserStore, UserStore, YamlUserStore, decode_token, issue_token, verify_password
 from .detections import DetectionStore, InMemoryDetectionStore, OpenSearchDetectionStore
 from .events import EventBus
@@ -674,6 +676,7 @@ def create_app(
     system_health_reader: Optional[SystemHealthReader] = None,
     host_health_reader: Optional[HostHealthReader] = None,
     threat_intel_listing_reader: Optional[ThreatIntelListingReader] = None,
+    pipeline_health_reader: Optional[PipelineHealthReader] = None,
     threat_intel_client: Optional[ThreatIntelClient] = None,
     honeyfile_registry_path: Optional[Path] = None,
     **arm_kwargs: Any,
@@ -831,6 +834,16 @@ def create_app(
     # same harmless degraded-mode convention as every other reader above).
     live_system_health_reader = system_health_reader or _default_system_health_reader() or NullSystemHealthReader()
 
+    # Live pipeline components (2026-12-04) - see pipeline_health.py. The
+    # Kafka default matches host_health.py's own hard-coded inventory.
+    live_pipeline_health_reader = pipeline_health_reader or PipelineHealthReader(
+        latest_detection=lambda: next(iter(live_detection_store.list(limit=1)), None),
+        list_actions=lambda: arm.list_actions(),
+        m4_url=os.environ.get("M4_THREAT_INTEL_URL"),
+        kafka_host=os.environ.get("AIRDR_KAFKA_HOST", "10.20.0.67"),
+        kafka_port=int(os.environ.get("AIRDR_KAFKA_PORT", "9092")),
+    )
+
     # Hosts panel (new - real liveness gap found 2026-11-07: nothing
     # anywhere checked whether a peer airdr-* host or Proxmox node was
     # actually reachable). Unlike every other *_reader above, this one
@@ -987,6 +1000,7 @@ def create_app(
         # fields would be real added complexity for no practical benefit
         # here.
         records = arm.list_actions()
+        all_records = records
 
         status_filter = request.args.get("status")
         if status_filter:
@@ -1061,8 +1075,16 @@ def create_app(
         # the frontend's existing SeverityBadge (reads action.trigger.
         # risk_tier directly, no frontend change needed) show "Critical"
         # for a honey-file trigger instead of a blank dash.
+        # related_containment: the fast-freeze / fast-contain records that
+        # acted on this alert's process (see arm.related_containment()), so
+        # an ML or threat-intel alert no longer reads "nothing has run" while
+        # its PID is already frozen or terminated by a separate case.
         page = [
-            {**r, "trigger": {**r.get("trigger", {}), "risk_tier": effective_risk_tier(r.get("trigger", {}))}}
+            {
+                **r,
+                "trigger": {**r.get("trigger", {}), "risk_tier": effective_risk_tier(r.get("trigger", {}))},
+                "related_containment": related_containment(r, all_records),
+            }
             for r in page
         ]
 
@@ -1183,7 +1205,13 @@ def create_app(
         # configuration presence) - never a fabricated "all green" status;
         # see system_health.py's own module docstring for what each
         # component actually checks and why no new credential was needed.
-        return jsonify(live_system_health_reader.get_system_health())
+        health = live_system_health_reader.get_system_health()
+        # components / retired (2026-12-04): the live Falco -> Kafka ->
+        # Faust -> ARM path and what it replaced. The older flat keys stay
+        # for compatibility.
+        health["components"] = live_pipeline_health_reader.components()
+        health["retired"] = RETIRED_COMPONENTS
+        return jsonify(health)
 
     @app.get("/api/system/hosts")
     @require_auth()
@@ -1216,6 +1244,25 @@ def create_app(
         offset = max(0, offset)
         result = live_threat_intel_listing_reader.list(limit=limit, offset=offset)
         return jsonify(result)
+
+    @app.get("/api/threat-intel/matches")
+    @require_auth()
+    def threat_intel_match_list() -> Any:
+        # 2026-12-04: threat-intel matches on real alerts (alert id,
+        # detection id, indicator, source, abuse.ch details + links) - see
+        # threat_intel_matches.py. Same limit/offset clamping as above.
+        try:
+            limit = int(request.args.get("limit", 50))
+        except (TypeError, ValueError):
+            limit = 50
+        limit = max(1, min(limit, 500))
+        try:
+            offset = int(request.args.get("offset", 0))
+        except (TypeError, ValueError):
+            offset = 0
+        offset = max(0, offset)
+        rows = threat_intel_matches(arm.list_actions())
+        return jsonify({"matches": rows[offset : offset + limit], "total": len(rows)})
 
     @app.get("/api/honeyfiles")
     @require_auth()

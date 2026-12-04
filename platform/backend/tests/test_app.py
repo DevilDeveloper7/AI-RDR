@@ -1899,3 +1899,66 @@ def test_admin_users_returns_usernames_and_roles_never_password_hash(tmp_path):
         users = {u["username"]: u["role"] for u in body["users"]}
         assert users == {"alice": "analyst", "bob": "administrator"}
         assert "password_hash" not in json.dumps(body)
+
+
+def test_list_actions_includes_related_containment_for_each_alert(client, monkeypatch):
+    # Dashboard link (2026-12-04): the list response carries, per alert, the
+    # containment record that acted on its process, even when that record is
+    # filtered out of the page (status=pending_approval here).
+    monkeypatch.setenv("LOCAL_FAST_FREEZE_ENABLED", "1")
+    resp = client.post(
+        "/api/arm/fast_freeze",
+        json={"host": "airdr-target", "entity": "airdr-target:4011", "process_id": 4011,
+              "trigger_timestamp": "trip-t0", "local_freeze_verified": True, "trigger_reason": "ransom_note_spray"},
+    )
+    assert resp.status_code == 200, resp.get_json()
+    trig = client.post(
+        "/api/arm/trigger",
+        json={"host": "airdr-target", "entity": "airdr-target:4011", "risk_tier": "critical", "process_id": 4011,
+              "signals": ["ml_anomaly", "threat_intel"], "source": "faust_stream"},
+    )
+    assert trig.status_code == 200, trig.get_json()
+
+    body = client.get("/api/actions?status=pending_approval").get_json()
+    alert = next(a for a in body["actions"] if a["playbook_id"] == "PB-01")
+    assert [c["state"] for c in alert["related_containment"]] == ["terminated"]
+    assert alert["related_containment"][0]["playbook_id"] == "PB-FAST-FREEZE"
+
+
+def test_threat_intel_matches_endpoint_lists_ti_alerts_with_links(client):
+    sha = "4dc06ecee904b9165fa699b026045c1b6408cc7061df3d2a7bc2b7b4f0879f4d"
+    resp = client.post(
+        "/api/arm/trigger",
+        json={"host": "airdr-target", "entity": "airdr-target:4011", "risk_tier": "critical", "process_id": 4011,
+              "signals": ["ml_anomaly", "threat_intel"], "indicator": sha, "detection_id": "det-1",
+              "threat_intel": {"indicator": sha, "indicator_type": "hash", "source": "m4", "verdict": "malicious",
+                               "sources": ["abusech"], "providers": [{"provider": "abusech", "status": "hit"}]}},
+    )
+    assert resp.status_code == 200
+    _triggered_action(client, entity="other", risk_tier="medium", signals=["ml_anomaly"])
+
+    body = client.get("/api/threat-intel/matches").get_json()
+    assert body["total"] == 1
+    row = body["matches"][0]
+    assert row["alert_id"] == resp.get_json()["action_id"]
+    assert row["detection_id"] == "det-1" and row["indicator"] == sha
+    assert row["details_recorded"] is True and row["verdict"] == "malicious"
+    assert any("bazaar.abuse.ch/sample/" in l["url"] for l in row["links"])
+
+
+def test_system_health_lists_live_components_and_retired_ones(tmp_path):
+    from backend.pipeline_health import PipelineHealthReader
+
+    reader = PipelineHealthReader(
+        latest_detection=lambda: None, list_actions=lambda: [], m4_url=None, kafka_host=None,
+    )
+    app = create_app(
+        controller=FakeHostController(), jwt_secret_key=TEST_JWT_SECRET_KEY,
+        audit_log_path=tmp_path / "audit.jsonl", allow_list_path=tmp_path / "critical_assets.yml",
+        trigger_dedupe_db_path=tmp_path / "trigger_dedupe.sqlite3",
+        honeyfile_registry_path=tmp_path / "custom_honeyfiles.json", pipeline_health_reader=reader,
+    )
+    body = app.test_client().get("/api/system/health", headers=_bearer_header(app)).get_json()
+    assert {c["id"] for c in body["components"]} == {"detection_pipeline", "kafka", "m4_threat_intel", "fast_local_watcher"}
+    assert any("Wazuh" in r["name"] for r in body["retired"])
+    assert "opensearch" in body  # old keys kept

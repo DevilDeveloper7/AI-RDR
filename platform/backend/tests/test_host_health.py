@@ -140,12 +140,20 @@ def test_unreachable_vm_unverifiable_isolation_stays_down():
 def test_isolation_checker_never_consulted_for_proxmox_node_targets():
     # Isolation is a VM-guest concept (Track B locks down a VM, not a
     # hypervisor node) - a down Proxmox node must never be relabeled.
-    checker = FakeHostIsolationChecker({"pve-node-2": True, "pve-node-1": True})
+    checker = FakeHostIsolationChecker({"pve-node-1": True})
     with patch("socket.create_connection", side_effect=OSError("no route to host")):
         results = LocalHostHealthReader(isolation_checker=checker).get_host_health()
-    night920_row = next(r for r in results if r["id"] == "pve-node-2")
-    assert night920_row["status"] == "unreachable"
-    assert "pve-node-2" not in checker.calls
+    node_row = next(r for r in results if r["id"] == "pve-node-1")
+    assert node_row["status"] == "unreachable"
+    assert "pve-node-1" not in checker.calls
+
+
+def test_inventory_matches_the_post_redesign_lab():
+    # 2026-12-04: Kafka and ML hosts are part of the live path; no role still
+    # claims a Wazuh agent/manager, and pve-node-2 hosts no AI-RDR VM any more.
+    ids = {t.id for t in DEFAULT_HOST_TARGETS}
+    assert {"airdr-target", "airdr-kafka", "airdr-ml", "airdr-detect", "airdr-siem", "pve-node-1"} == ids
+    assert not any("Wazuh agent" in t.role or "Wazuh Manager" in t.role for t in DEFAULT_HOST_TARGETS)
 
 
 def test_isolation_checker_never_consulted_when_probe_already_succeeds():
@@ -312,3 +320,9 @@ def test_arm_isolation_action_lister_failure_degrades_cleanly():
     target_row = next(r for r in results if r["id"] == "airdr-target")
     assert target_row["arm_isolation_action_id"] is None
     assert target_row["status"] == "reachable"
+
+
+def test_kafka_host_is_probed_on_ssh_not_the_firewalled_broker_port():
+    kafka = next(t for t in DEFAULT_HOST_TARGETS if t.id == "airdr-kafka")
+    assert kafka.port == 22
+

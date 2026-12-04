@@ -30,6 +30,7 @@ import type {
   StorageHealth,
   SystemHealth,
   ThreatIntelListResponse,
+  ThreatIntelMatchesResponse,
 } from './types';
 
 export const queryClient = new QueryClient();
@@ -145,6 +146,14 @@ export function useThreatIntel(params: { limit?: number; offset?: number } = {})
   return useQuery({
     queryKey: ['threat-intel', params] as const,
     queryFn: () => apiClient.get<ThreatIntelListResponse>(`/api/threat-intel${toQueryString(params)}`),
+  });
+}
+
+// GET /api/threat-intel/matches (2026-12-04) - TI matches on real alerts.
+export function useThreatIntelMatches(params: { limit?: number; offset?: number } = {}) {
+  return useQuery({
+    queryKey: ['threat-intel-matches', params] as const,
+    queryFn: () => apiClient.get<ThreatIntelMatchesResponse>(`/api/threat-intel/matches${toQueryString(params)}`),
   });
 }
 

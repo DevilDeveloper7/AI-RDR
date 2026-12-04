@@ -207,6 +207,87 @@ def _record_pid(record: Dict[str, Any]) -> Optional[int]:
         return None
 
 
+# How far apart an alert and a containment record on the same host + PID may
+# be and still count as the same process (guards against PID reuse). Run 11:
+# the PB-01 alert came 70 s after the PB-FAST-FREEZE case; the case deadline
+# plus max hold is well under this.
+_RELATED_CONTAINMENT_WINDOW_SECONDS = 30 * 60
+
+
+def _parse_iso(value: Any) -> Optional[datetime]:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _containment_state(record: Dict[str, Any]) -> str:
+    """One word for what actually happened to the process: frozen,
+    terminated, released or failed."""
+    if record.get("status") == "undone":
+        return "released"
+    succeeded = {r.get("action") for r in record.get("results") or [] if r.get("status") == "success"}
+    if "terminate_process" in succeeded:
+        return "terminated"
+    if "freeze_process" in succeeded:
+        return "frozen"
+    return "failed"
+
+
+def related_containment(record: Dict[str, Any], records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The PB-FAST-FREEZE / PB-FAST-CONTAIN records that acted on the same
+    process as `record` (same host + PID, close in time), summarised for the
+    dashboard.
+
+    An ML or threat-intel alert (PB-01/PB-03) and the containment of its
+    process are separate records: the watcher's freeze opens its own case,
+    and that case - not the alert - freezes and later kills the PID. Without
+    this link the alert says "nothing has run" while the process is already
+    frozen or dead (seen live in run 11, PID 4011)."""
+    if record.get("playbook_id") in (_FAST_FREEZE_PLAYBOOK_ID, _FAST_CONTAIN_PLAYBOOK_ID):
+        return []
+    pid = _record_pid(record)
+    if pid is None:
+        return []
+    host = record.get("host")
+    created = _parse_iso(record.get("created_at"))
+    related: List[Dict[str, Any]] = []
+    for other in records:
+        if other.get("playbook_id") not in (_FAST_FREEZE_PLAYBOOK_ID, _FAST_CONTAIN_PLAYBOOK_ID):
+            continue
+        if other.get("host") != host or _record_pid(other) != pid:
+            continue
+        other_created = _parse_iso(other.get("created_at"))
+        if created and other_created and abs((other_created - created).total_seconds()) > _RELATED_CONTAINMENT_WINDOW_SECONDS:
+            continue
+        related.append(
+            {
+                "action_id": other.get("action_id"),
+                "playbook_id": other.get("playbook_id"),
+                "playbook_name": other.get("playbook_name"),
+                "state": _containment_state(other),
+                "status": other.get("status"),
+                "corroboration_status": other.get("corroboration_status"),
+                "created_at": other.get("created_at"),
+                "confirmed_at": other.get("confirmed_at"),
+                "results": [
+                    {
+                        "action": r.get("action"),
+                        "status": r.get("status"),
+                        "timestamp": r.get("timestamp"),
+                        "origin": (r.get("detail") or {}).get("origin"),
+                    }
+                    for r in other.get("results") or []
+                ],
+            }
+        )
+    related.sort(key=lambda r: r.get("created_at") or "")
+    return related
+
+
 def _local_fast_freeze_enabled() -> bool:
     return os.environ.get("LOCAL_FAST_FREEZE_ENABLED", "0") == "1"
 

@@ -14,8 +14,9 @@
 // stages) the backend genuinely doesn't have.
 import { useEffect, useState } from 'react';
 
-import type { ActionRecord, ActionStatus, Trigger } from '../lib/types';
+import type { ActionRecord, ActionStatus, ContainmentState, RelatedContainment, Trigger } from '../lib/types';
 import { Icon } from '../lib/icons';
+import { strongestContainment } from '../lib/containment';
 
 type Tone = 'crit' | 'high' | 'med' | 'ok' | 'info' | 'gr';
 
@@ -134,9 +135,44 @@ function FreezeCountdown({ deadline }: { deadline: string }) {
 // The real consumer of ActionRecord's 5 fast-freeze-only fields (lib/
 // types.ts) - every OTHER playbook falls straight through to the
 // unmodified StatusBadge above, zero behavior change for them.
+const CONTAINMENT_LABEL: Record<ContainmentState, string> = {
+  frozen: 'Process frozen',
+  terminated: 'Process terminated',
+  released: 'Process released',
+  failed: 'Containment failed',
+};
+const CONTAINMENT_TONE: Record<ContainmentState, Tone> = { frozen: 'high', terminated: 'ok', released: 'gr', failed: 'crit' };
+const CONTAINMENT_ICON: Record<ContainmentState, string> = { frozen: 'clock', terminated: 'check', released: 'minus', failed: 'xc' };
+
+export function ContainmentBadge({ containment }: { containment: RelatedContainment }) {
+  return (
+    <Tag tone={CONTAINMENT_TONE[containment.state]} icon={CONTAINMENT_ICON[containment.state]}>
+      {CONTAINMENT_LABEL[containment.state]}
+    </Tag>
+  );
+}
+
 export function ResponseStateBadge({ action }: { action: ActionRecord }) {
   if (action.playbook_id !== FAST_FREEZE_PLAYBOOK_ID) {
-    return <StatusBadge status={action.status} />;
+    // 2026-12-04: an ML / threat-intel alert's own status only covers its
+    // own playbook (often still "pending approval"). Show what actually
+    // happened to the process too, from the linked containment case, so
+    // the list doesn't say "pending" for a process that is already dead.
+    const containment = strongestContainment(action.related_containment);
+    const withheld = !containment && action.fast_containment?.withheld;
+    if (!containment && !withheld) return <StatusBadge status={action.status} />;
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'flex-start' }}>
+        {containment ? (
+          <ContainmentBadge containment={containment} />
+        ) : (
+          <Tag tone="gr" icon="minus">
+            Fast kill withheld · no quorum
+          </Tag>
+        )}
+        <StatusBadge status={action.status} />
+      </div>
+    );
   }
 
   // `action.status` (not `corroboration_status`) is the authoritative

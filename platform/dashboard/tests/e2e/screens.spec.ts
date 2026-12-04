@@ -53,7 +53,7 @@ async function mockAuthAndBackend(
   {
     actions = [SAMPLE_ACTION],
     role = 'analyst',
-  }: { actions?: (typeof SAMPLE_ACTION)[]; role?: 'analyst' | 'administrator' } = {}
+  }: { actions?: Array<Record<string, unknown> & { action_id: string }>; role?: 'analyst' | 'administrator' } = {}
 ) {
   await page.route('**/api/auth/login', (route) =>
     route.fulfill({ json: { token: 'fake-test-token', username: 'test-analyst', role } })
@@ -146,10 +146,11 @@ test('Dashboard renders real KPI counts for all four tiles', async ({ page }) =>
   // in SAMPLE_HONEYFILES above.
   await expect(page.getByText('Honey Files')).toBeVisible();
   await expect(page.getByText('5/7', { exact: true })).toBeVisible();
-  // Systems Monitored (task B1.4): 4 of SAMPLE_SYSTEM_HEALTH's 5 checks
-  // are active/configured (pathpredict_wired is deliberately false).
+  // Systems Monitored: 3 of SAMPLE_SYSTEM_HEALTH's 4 checks are healthy
+  // (pathpredict_wired is deliberately false). The retired VirusTotal key
+  // is no longer counted, even though the fixture still sets it.
   await expect(page.getByText('Systems Monitored')).toBeVisible();
-  await expect(page.getByText('4/5', { exact: true })).toBeVisible();
+  await expect(page.getByText('3/4', { exact: true })).toBeVisible();
 });
 
 test('Dashboard shows an honest "Unknown" for Honey Files when SSH can\'t check presence', async ({ page }) => {
@@ -795,3 +796,251 @@ test('The theme toggle flips the real resolved theme and persists it across a re
   await expect(html).toHaveAttribute('data-theme', backTo);
   await expect(page.getByRole('button', { name: new RegExp(`Switch to ${goingTo} theme`) })).toBeVisible();
 });
+
+// 2026-12-04: run 11 shape - a PB-01 alert (ML + TI) still pending approval
+// for its own playbook, while the PB-FAST-FREEZE case already froze and
+// killed the same PID. The alert must say so instead of "nothing has run".
+const RUN11_ALERT = {
+  ...SAMPLE_ACTION,
+  action_id: '140d0032c132d7ef',
+  playbook_id: 'PB-01',
+  playbook_name: 'Ransomware Containment',
+  entity: 'airdr-target:4011',
+  trigger: { ...SAMPLE_ACTION.trigger, entity: 'airdr-target:4011', process_id: 4011, signals: ['ml_anomaly', 'threat_intel', 'host_burst'] },
+  related_containment: [
+    {
+      action_id: '3e6495d60c88bb0f',
+      playbook_id: 'PB-FAST-FREEZE',
+      playbook_name: 'Raw-Signal Fast Freeze (Pending Corroboration)',
+      state: 'terminated',
+      status: 'executed',
+      corroboration_status: 'confirmed',
+      created_at: '2026-12-03T12:00:10.809122+00:00',
+      confirmed_at: '2026-12-03T12:01:21.166300+00:00',
+      results: [
+        { action: 'freeze_process', status: 'success', timestamp: '2026-12-03T12:00:10.809108+00:00', origin: 'local_watcher' },
+        { action: 'terminate_process', status: 'success', timestamp: '2026-12-03T12:01:21.166279+00:00', origin: null },
+      ],
+    },
+  ],
+};
+
+test('An ML alert shows the containment case that already killed its process', async ({ page }) => {
+  await mockAuthAndBackend(page, { actions: [RUN11_ALERT] });
+  await login(page);
+
+  await page.goto('/alerts');
+  await expect(page.getByText('Process terminated')).toBeVisible();
+  await expect(page.getByRole('cell', { name: /Pending approval/ })).toBeVisible();
+
+  await page.goto('/alerts/140d0032c132d7ef/response');
+  await expect(page.getByRole('heading', { name: 'What happened to the process' })).toBeVisible();
+  await expect(page.getByText(/already handled by the containment case below/)).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Case 3e6495d60c' })).toBeVisible();
+  await expect(page.getByText('Nothing has run yet - awaiting approval.')).toHaveCount(0);
+  await page.screenshot({ path: 'test-results/run11-alert-linked-containment.png', fullPage: true });
+});
+
+test('The live event stream response row says the process was already terminated', async ({ page }) => {
+  await mockAuthAndBackend(page, { actions: [RUN11_ALERT] });
+  await page.route(/\/api\/detections(\?[^/]*)?$/, (route) => route.fulfill({ json: { detections: [] } }));
+  await page.route(/\/api\/pathpredict(\?[^/]*)?$/, (route) => route.fulfill({ json: { predictions: [] } }));
+  await login(page);
+  await page.goto('/event-stream');
+  await expect(page.getByText(/awaiting approval · process terminated by PB-FAST-FREEZE case 3e6495d60c/)).toBeVisible();
+});
+
+test('An alert whose fast kill was withheld says so', async ({ page }) => {
+  await mockAuthAndBackend(page, {
+    actions: [{ ...SAMPLE_ACTION, playbook_id: 'PB-03', fast_containment: { withheld: true, reason: 'no_quorum', groups: ['ti'] } }],
+  });
+  await login(page);
+  await page.goto('/alerts');
+  await expect(page.getByText('Fast kill withheld · no quorum')).toBeVisible();
+  await page.goto('/alerts/a1b2c3d4e5f6a7b8/response');
+  await expect(page.getByText(/Withheld - no quorum/)).toBeVisible();
+});
+
+// 2026-12-04: Threat Intelligence matches, Integrations and Hosts reflect
+// the post-redesign lab (no Wazuh / VirusTotal in the live list).
+const LOCKBIT_SHA = '4dc06ecee904b9165fa699b026045c1b6408cc7061df3d2a7bc2b7b4f0879f4d';
+
+const TI_MATCHES = {
+  total: 2,
+  matches: [
+    {
+      alert_id: 'aaaabbbbccccdddd',
+      playbook_id: 'PB-01',
+      playbook_name: 'Ransomware Containment',
+      status: 'pending_approval',
+      created_at: '2026-12-05T10:01:20+00:00',
+      host: 'airdr-target',
+      process_id: 5120,
+      process_name: 'sh',
+      risk_tier: 'critical',
+      signals: ['ml_anomaly', 'threat_intel'],
+      detection_id: '9f1e2d3c4b5a69788796a5b4c3d2e1f0',
+      indicator: LOCKBIT_SHA,
+      indicator_type: 'hash',
+      source: 'm4',
+      details_recorded: true,
+      mock: false,
+      verdict: 'malicious',
+      score: 100,
+      sources: ['abusech'],
+      tags: ['LockBit', 'elf'],
+      enriched_at: '2026-12-05T10:01:19+00:00',
+      providers: [
+        {
+          provider: 'abusech',
+          status: 'hit',
+          score: 100,
+          tags: ['LockBit', 'elf'],
+          services: {
+            malwarebazaar: { status: 'hit', signature: 'LockBit', file_type: 'elf', first_seen: '2022-07-13 10:31:42' },
+            threatfox: { status: 'miss' },
+          },
+        },
+      ],
+      links: [
+        { label: 'MalwareBazaar sample', url: `https://bazaar.abuse.ch/sample/${LOCKBIT_SHA}/` },
+        { label: 'ThreatFox search', url: `https://threatfox.abuse.ch/browse.php?search=ioc%3A${LOCKBIT_SHA}` },
+      ],
+    },
+    {
+      alert_id: '140d0032c132d7ef',
+      playbook_id: 'PB-01',
+      playbook_name: 'Ransomware Containment',
+      status: 'pending_approval',
+      created_at: '2026-12-03T12:01:20+00:00',
+      host: 'airdr-target',
+      process_id: 4011,
+      process_name: null,
+      risk_tier: 'critical',
+      signals: ['ml_anomaly', 'threat_intel', 'host_burst'],
+      detection_id: '5fe474acc69c415bab3c9a328f4e6fb9',
+      indicator: LOCKBIT_SHA,
+      indicator_type: 'hash',
+      source: 'faust_stream',
+      details_recorded: false,
+      mock: null,
+      verdict: null,
+      score: null,
+      sources: [],
+      tags: [],
+      providers: [],
+      links: [{ label: 'MalwareBazaar sample', url: `https://bazaar.abuse.ch/sample/${LOCKBIT_SHA}/` }],
+    },
+  ],
+};
+
+test('Threat Intelligence lists matches with alert, detection, hash, source and abuse.ch links', async ({ page }) => {
+  await mockAuthAndBackend(page);
+  await page.route(/\/api\/threat-intel\/matches(\?[^/]*)?$/, (route) => route.fulfill({ json: TI_MATCHES }));
+  await page.route(/\/api\/threat-intel(\?[^/]*)?$/, (route) => route.fulfill({ json: { items: [], total: 0 } }));
+  await login(page);
+  await page.goto('/threat-intelligence');
+
+  await expect(page.getByRole('button', { name: '140d0032c1' })).toBeVisible();
+  await expect(page.getByText('5fe474acc69c…')).toBeVisible();
+  await expect(page.getByText(LOCKBIT_SHA).first()).toBeVisible();
+  await expect(page.getByText(/Provider answer not recorded/)).toBeVisible();
+  await expect(page.getByText(/MalwareBazaar: hit - signature LockBit · file type elf · first seen 2022-07-13/)).toBeVisible();
+  await expect(page.getByRole('link', { name: /MalwareBazaar sample/ }).first()).toHaveAttribute(
+    'href',
+    `https://bazaar.abuse.ch/sample/${LOCKBIT_SHA}/`
+  );
+  await page.screenshot({ path: 'test-results/ti-matches.png', fullPage: true });
+});
+
+test('A mock-mode threat-intel match is labelled as mock data', async ({ page }) => {
+  await mockAuthAndBackend(page);
+  const mockMatch = { ...TI_MATCHES.matches[0], mock: true, sources: ['mock_abusech'] };
+  await page.route(/\/api\/threat-intel\/matches(\?[^/]*)?$/, (route) => route.fulfill({ json: { total: 1, matches: [mockMatch] } }));
+  await page.route(/\/api\/threat-intel(\?[^/]*)?$/, (route) => route.fulfill({ json: { items: [], total: 0 } }));
+  await login(page);
+  await page.goto('/threat-intelligence');
+  await expect(page.getByText('Mock data (M4 MOCK mode)')).toBeVisible();
+});
+
+test('Integrations shows the live pipeline and lists Wazuh and VirusTotal as retired', async ({ page }) => {
+  await mockAuthAndBackend(page);
+  await page.route('**/api/system/health', (route) =>
+    route.fulfill({
+      json: {
+        ...SAMPLE_SYSTEM_HEALTH,
+        components: [
+          { id: 'detection_pipeline', name: 'Detection pipeline (Falco -> Kafka -> Faust -> ML v5)', runs_on: 'airdr-target -> airdr-kafka -> airdr-ml', status: 'active', detail: 'Newest ML detection 2 min ago (v5).' },
+          { id: 'kafka', name: 'Kafka broker', runs_on: 'airdr-kafka', status: 'reachable', detail: 'TCP 10.20.0.67:9092 (reachability only).' },
+          { id: 'm4_threat_intel', name: 'M4 threat intel (abuse.ch + OTX)', runs_on: 'airdr-ml', status: 'active', mode: 'MOCK', detail: "Mode MOCK; abuse.ch key missing; OTX key missing. Matches come from M4's canned mock IOC list, not from the live abuse.ch API." },
+          { id: 'fast_local_watcher', name: 'Fast local watcher (cgroup quarantine + BPF)', runs_on: 'airdr-target', status: 'enabled', detail: 'ARM accepts watcher freeze reports and holds them as cases.' },
+        ],
+        retired: [
+          { name: 'Wazuh manager, agent and dashboard', retired: '2026-11-18', note: 'Replaced by Falco on airdr-target.' },
+          { name: 'VirusTotal lookups', retired: '2026-11-21', note: 'Never configured. Threat intel now comes from M4.' },
+        ],
+      },
+    })
+  );
+  await login(page);
+  await page.goto('/integrations');
+
+  await expect(page.getByRole('cell', { name: 'Kafka broker' })).toBeVisible();
+  await expect(page.getByText('active · MOCK')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Retired' })).toBeVisible();
+  await expect(page.getByRole('cell', { name: 'Wazuh manager, agent and dashboard' })).toBeVisible();
+  await expect(page.getByText('VirusTotal threat-intel lookups')).toHaveCount(0);
+  await page.screenshot({ path: 'test-results/integrations.png', fullPage: true });
+});
+
+test('Hosts lists the current AI-RDR lab hosts', async ({ page }) => {
+  await mockAuthAndBackend(page);
+  const host = (id: string, ip: string, role: string, status = 'reachable') => ({
+    id, label: id, kind: id === 'pve-node-1' ? 'proxmox-node' : 'vm', ip, role, checked_via: 'TCP', latency_ms: 1.2, status,
+    arm_isolation_action_id: null,
+  });
+  await page.route('**/api/system/hosts', (route) =>
+    route.fulfill({
+      json: {
+        hosts: [
+          host('airdr-target', '10.20.0.64', 'Monitored host: Falco (eBPF) + forwarder, fast local watcher (cgroup quarantine + BPF), honeyfiles, Zeek'),
+          host('airdr-kafka', '10.20.0.67', 'Kafka broker (KRaft): falco-events, detections'),
+          host('airdr-ml', '10.20.0.66', 'Faust stream windows + ML v5 scoring, M4 threat intel (abuse.ch / OTX)'),
+          host('airdr-detect', '10.20.0.63', 'ARM + risk fusion API, fast-freeze cases, this dashboard'),
+          host('airdr-siem', '10.20.0.62', 'OpenSearch store (Wazuh indexer): ARM actions, ML detections, audit. Wazuh manager/dashboard stopped'),
+          host('pve-node-1', '10.20.0.4', 'hosts every airdr-* VM'),
+        ],
+      },
+    })
+  );
+  await login(page);
+  await page.goto('/hosts');
+  await expect(page.getByRole('cell', { name: /Kafka broker \(KRaft\)/ })).toBeVisible();
+  await expect(page.getByRole('cell', { name: /M4 threat intel/ })).toBeVisible();
+  await page.screenshot({ path: 'test-results/hosts.png', fullPage: true });
+});
+
+test('Systems Monitored counts the live pipeline components, not VirusTotal', async ({ page }) => {
+  await mockAuthAndBackend(page);
+  await page.route('**/api/system/health', (route) =>
+    route.fulfill({
+      json: {
+        ...SAMPLE_SYSTEM_HEALTH,
+        virustotal_api_key_configured: false,
+        pathpredict_wired: true,
+        components: [
+          { id: 'detection_pipeline', name: 'Detection pipeline', runs_on: 'x', status: 'active', detail: '' },
+          { id: 'kafka', name: 'Kafka broker', runs_on: 'airdr-kafka', status: 'active', detail: '' },
+          { id: 'm4_threat_intel', name: 'M4', runs_on: 'airdr-ml', status: 'active', detail: '', mode: 'MOCK' },
+          { id: 'fast_local_watcher', name: 'Watcher', runs_on: 'airdr-target', status: 'enabled', detail: '' },
+        ],
+        retired: [],
+      },
+    })
+  );
+  await login(page);
+  await page.goto('/');
+  await expect(page.getByText('Systems Monitored')).toBeVisible();
+  await expect(page.getByText('8/8', { exact: true })).toBeVisible();
+});
+

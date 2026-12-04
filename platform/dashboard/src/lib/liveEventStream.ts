@@ -8,6 +8,7 @@
 // real record from one of those three endpoints; a stage with nothing to
 // show in this deployment (e.g. no M2 opinions ever attached) simply
 // contributes no rows, never a placeholder.
+import { strongestContainment } from './containment';
 import type { ActionRecord, Detection, PathPredictEntry } from './types';
 
 export type EventStage = 'DECEPT' | 'ML' | 'INTEL' | 'FUSE' | 'PRED' | 'RESP' | 'COLLECT';
@@ -78,6 +79,16 @@ const STATUS_LABELS: Record<ActionRecord['status'], string> = {
   undone: 'reverted',
   logged: 'logged (monitoring only)',
 };
+
+// 2026-12-04: the alert's own playbook status says nothing about the
+// process when a separate containment case (PB-FAST-FREEZE / FAST-CONTAIN)
+// already froze or killed it - say so on the same row.
+function containmentSuffix(a: ActionRecord): string {
+  const c = strongestContainment(a.related_containment);
+  if (c) return ` · process ${c.state} by ${c.playbook_id} case ${c.action_id.slice(0, 10)}`;
+  if (a.fast_containment?.withheld) return ' · fast kill withheld (no quorum)';
+  return '';
+}
 
 function fmtScore(n: number | null | undefined): string {
   return typeof n === 'number' ? n.toFixed(2) : '?';
@@ -191,7 +202,7 @@ export function buildEventStreamRows(
       stage: 'RESP',
       host,
       timestamp: a.created_at,
-      description: `${a.playbook_name} ${STATUS_LABELS[a.status]}`,
+      description: `${a.playbook_name} ${STATUS_LABELS[a.status]}${containmentSuffix(a)}`,
     });
 
     // Per-step rows, split RESP (containment/response actions) vs

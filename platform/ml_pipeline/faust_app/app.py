@@ -22,7 +22,7 @@ import faust
 
 from backend.irdp.event_source import RawEvent
 from backend.ml_scoring import score_events
-from backend.risk_fusion import BurstCorroborationResult, ThreatIntelClient, ThreatIntelResult, fuse
+from backend.risk_fusion import BurstCorroborationResult, ThreatIntelClient, ThreatIntelResult, fuse, threat_intel_summary
 from ml_pipeline.faust_app.faust_window_close_patch import apply_patch as _apply_faust_window_close_patch
 from pipeline.features.event_categories import FILE_ACCESS, FILE_DELETE, FILE_MODIFY
 from ml_pipeline.faust_app.records import (
@@ -490,6 +490,8 @@ def _build_trigger_payload(fused: Dict[str, Any]) -> Dict[str, Any]:
         payload["indicator"] = fused["indicator"]
     if fused.get("ml_detection") is not None:
         payload["ml_detection"] = fused["ml_detection"]
+    if fused.get("threat_intel"):
+        payload["threat_intel"] = fused["threat_intel"]
     # Added 2026-11-24 ("add real IOC extraction so M4 actually gets used"
     # follow-on) - NOT one of _arm_payload()'s own fields (fuse()'s own
     # `honey_file_triggered` kwarg only ever populates the dashboard's
@@ -1132,6 +1134,12 @@ async def score_window(key: Tuple[Tuple[str, int], Tuple[float, float]], events:
         # above already establishes.
         if honeyfile_triggered:
             fused["honeyfile_triggered"] = True
+        # 2026-12-04: where a threat-intel match came from (provider,
+        # verdict, abuse.ch fields), for the dashboard's Threat
+        # Intelligence page. Only on a match; see threat_intel_summary().
+        ti_summary = threat_intel_summary(ti_result)
+        if ti_summary is not None:
+            fused["threat_intel"] = ti_summary
 
         detection = Detection(
             entity=Entity(hostname=hostname, proc_pid=proc_pid),

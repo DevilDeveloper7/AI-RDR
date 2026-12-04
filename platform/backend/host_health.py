@@ -120,8 +120,12 @@ class HostTarget:
     checked_via: str
 
 
-# Real inventory - environment/system-architecture.md's own topology
-# (pve-node-2/pve-node-1 Proxmox nodes hosting the 3 airdr-* VMs).
+# Real inventory, updated 2026-12-04 to the post-redesign lab (all AI-RDR
+# VMs run on Proxmox node pve-node-1; pve-node-2 no longer hosts any of them).
+# Ports are ones airdr-detect is allowed to reach: SSH on target (ARM's own
+# executor channel), OpenSearch on siem, M4 on airdr-ml (its UFW allows
+# 5004 from airdr-detect only), SSH on airdr-kafka (its 9092 is firewalled
+# to airdr-target and airdr-ml only).
 DEFAULT_HOST_TARGETS: List[HostTarget] = [
     HostTarget(
         id="airdr-target",
@@ -129,17 +133,28 @@ DEFAULT_HOST_TARGETS: List[HostTarget] = [
         kind="vm",
         ip="10.20.0.64",
         port=22,
-        role="Wazuh agent, honeyfiles, auditd",
+        role="Monitored host: Falco (eBPF) + forwarder, fast local watcher (cgroup quarantine + BPF), honeyfiles, Zeek",
         checked_via="TCP:22 (arm-executor SSH channel)",
     ),
     HostTarget(
-        id="airdr-siem",
-        label="airdr-siem",
+        id="airdr-kafka",
+        label="airdr-kafka",
         kind="vm",
-        ip="10.20.0.62",
-        port=9200,
-        role="Wazuh Manager + Indexer + Dashboard",
-        checked_via="TCP:9200 (OpenSearch)",
+        ip="10.20.0.67",
+        port=22,
+        role="Kafka broker (KRaft): falco-events, detections",
+        # 9092 is firewalled to airdr-target/airdr-ml only (by design), so
+        # probing it from here always failed for a healthy broker.
+        checked_via="TCP:22 (SSH; broker port 9092 admits only airdr-target and airdr-ml)",
+    ),
+    HostTarget(
+        id="airdr-ml",
+        label="airdr-ml",
+        kind="vm",
+        ip="10.20.0.66",
+        port=5004,
+        role="Faust stream windows + ML v5 scoring, M4 threat intel (abuse.ch / OTX)",
+        checked_via="TCP:5004 (M4, allowed from airdr-detect only)",
     ),
     HostTarget(
         id="airdr-detect",
@@ -147,17 +162,17 @@ DEFAULT_HOST_TARGETS: List[HostTarget] = [
         kind="vm",
         ip="10.20.0.63",
         port=0,
-        role="Flask backend (ARM + IRDP + Risk Fusion + AICM) + dashboard",
+        role="ARM + risk fusion API, fast-freeze cases, this dashboard",
         checked_via="self - answered this request",
     ),
     HostTarget(
-        id="pve-node-2",
-        label="pve-node-2 (Proxmox node)",
-        kind="proxmox-node",
-        ip="10.20.0.27",
-        port=8006,
-        role="hosts airdr-siem, airdr-target",
-        checked_via="TCP:8006 (Proxmox web/API port, reachability only)",
+        id="airdr-siem",
+        label="airdr-siem",
+        kind="vm",
+        ip="10.20.0.62",
+        port=9200,
+        role="OpenSearch store (Wazuh indexer): ARM actions, ML detections, audit. Wazuh manager/dashboard stopped",
+        checked_via="TCP:9200 (OpenSearch)",
     ),
     HostTarget(
         id="pve-node-1",
@@ -165,7 +180,7 @@ DEFAULT_HOST_TARGETS: List[HostTarget] = [
         kind="proxmox-node",
         ip="10.20.0.4",
         port=8006,
-        role="hosts airdr-detect",
+        role="hosts every airdr-* VM",
         checked_via="TCP:8006 (Proxmox web/API port, reachability only)",
     ),
 ]

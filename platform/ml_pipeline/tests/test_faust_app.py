@@ -854,3 +854,14 @@ def test_rename_burst_now_produces_nonzero_rename_rate() -> None:
     row = windows.row(0, named=True)
     assert row["rename_rate"] > 0
     assert row["new_extension_rate"] > 0
+
+
+def test_trigger_payload_carries_threat_intel_summary():
+    # 2026-12-04: the dashboard's Threat Intelligence page reads
+    # trigger.threat_intel (provider, verdict, abuse.ch fields).
+    from ml_pipeline.faust_app.app import _build_trigger_payload
+
+    ti = {"indicator": "ab" * 32, "indicator_type": "hash", "source": "m4", "verdict": "malicious", "providers": []}
+    payload = _build_trigger_payload({"host": "airdr-target", "entity": "airdr-target:1", "risk_tier": "high", "threat_intel": ti})
+    assert payload["threat_intel"] == ti
+    assert "threat_intel" not in _build_trigger_payload({"host": "h", "entity": "h:1", "risk_tier": "low"})

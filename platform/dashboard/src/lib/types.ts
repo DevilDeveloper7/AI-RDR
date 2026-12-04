@@ -96,6 +96,35 @@ export interface CorroboratedBy {
   detection_id?: string;
 }
 
+// related_containment (2026-12-04) - the PB-FAST-FREEZE / PB-FAST-CONTAIN
+// records that acted on this alert's process (same host + PID, close in
+// time), added by GET /api/actions (backend/arm.py related_containment()).
+// An ML or threat-intel alert and the containment of its process are
+// separate records: without this the alert read "nothing has run" while the
+// process was already frozen or terminated by the case (run 11, PID 4011).
+export type ContainmentState = 'frozen' | 'terminated' | 'released' | 'failed';
+
+export interface RelatedContainment {
+  action_id: string;
+  playbook_id: string;
+  playbook_name?: string;
+  state: ContainmentState;
+  status: ActionStatus;
+  corroboration_status?: 'pending' | 'confirmed' | 'cleared_no_corroboration' | null;
+  created_at?: string;
+  confirmed_at?: string | null;
+  results: Array<{ action: string; status: string; timestamp?: string; origin?: string | null }>;
+}
+
+// fast_containment (2026-12-03, quorum !151) - set on a PB-01/03/04 alert
+// whose automatic fast kill was held back because fewer than 2 independent
+// signal groups (one of them ML or threat intel) agreed.
+export interface FastContainment {
+  withheld: boolean;
+  reason: string;
+  groups?: string[];
+}
+
 export interface ActionRecord {
   action_id: string;
   playbook_id: string;
@@ -127,6 +156,8 @@ export interface ActionRecord {
   confirmed_at?: string;
   cleared_at?: string;
   corroborated_by?: CorroboratedBy;
+  related_containment?: RelatedContainment[];
+  fast_containment?: FastContainment;
 }
 
 export interface ListActionsParams {
@@ -250,6 +281,27 @@ export interface SystemHealth {
   airdr_flask_service: string; // always "active" - this process answered
   virustotal_api_key_configured: boolean;
   pathpredict_wired: boolean;
+  // 2026-12-04 (backend/pipeline_health.py): the live Falco -> Kafka ->
+  // Faust -> ARM path, and what it replaced. Optional so an older backend
+  // still renders.
+  components?: PipelineComponent[];
+  retired?: RetiredComponent[];
+}
+
+export interface PipelineComponent {
+  id: string;
+  name: string;
+  runs_on: string;
+  // active | stale | reachable | unreachable | enabled | disabled | unknown
+  status: string;
+  detail: string;
+  mode?: string;
+}
+
+export interface RetiredComponent {
+  name: string;
+  retired: string;
+  note: string;
 }
 
 // GET /api/system/hosts - the Hosts screen. Real TCP-reachability per
@@ -420,3 +472,58 @@ export interface ListPathPredictParams {
 export interface ListPathPredictResponse {
   predictions: PathPredictEntry[];
 }
+
+// GET /api/threat-intel/matches (2026-12-04, backend/threat_intel_matches.py)
+// - threat-intel matches on real ARM alerts. details_recorded=false means
+// the alert predates provider capture: only the indicator is known.
+export interface ThreatIntelServiceHit {
+  status?: string;
+  signature?: string | null;
+  file_type?: string | null;
+  first_seen?: string | null;
+  ioc_count?: number | null;
+  confidence_level?: number | null;
+  url_count?: number | null;
+  urls_online?: number | null;
+  note?: string | null;
+}
+
+export interface ThreatIntelProviderAnswer extends ThreatIntelServiceHit {
+  provider: string;
+  score?: number | null;
+  tags?: string[];
+  error?: string | null;
+  services?: Record<string, ThreatIntelServiceHit>;
+}
+
+export interface ThreatIntelMatch {
+  alert_id: string;
+  playbook_id: string;
+  playbook_name?: string;
+  status: ActionStatus;
+  created_at?: string;
+  host: string;
+  process_id?: number | null;
+  process_name?: string | null;
+  risk_tier?: string;
+  signals: string[];
+  detection_id?: string | null;
+  indicator?: string | null;
+  indicator_type?: string | null;
+  source?: string | null;
+  details_recorded: boolean;
+  mock: boolean | null;
+  verdict?: string | null;
+  score?: number | null;
+  sources: string[];
+  tags: string[];
+  enriched_at?: string | null;
+  providers: ThreatIntelProviderAnswer[];
+  links: Array<{ label: string; url: string }>;
+}
+
+export interface ThreatIntelMatchesResponse {
+  matches: ThreatIntelMatch[];
+  total: number;
+}
+

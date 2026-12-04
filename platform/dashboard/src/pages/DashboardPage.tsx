@@ -10,9 +10,9 @@
 // previously hardcoded "Not available yet" placeholders before those
 // backends existed. "Systems Monitored" counts the real, named
 // components GET /api/system/health actually checks (OpenSearch
-// cluster, the M2 service, this API process, VirusTotal/PathPredict
-// configuration) that are currently active/configured, out of the
-// total it knows about - not a count of physical hosts.
+// cluster, the M2 service, this API process, PathPredict and the live
+// pipeline components) that are currently healthy, out of the total it
+// knows about - not a count of physical hosts.
 //
 // Deliberately still NOT built: Honey-File Status card, Threat
 // Intelligence Context table, Recent Response Activity timeline - see
@@ -50,14 +50,21 @@ function honeyFilesKpi(data: ReturnType<typeof useHoneyFiles>['data']): string {
   return `${present}/${total}`;
 }
 
+// 2026-12-04: VirusTotal was retired on 2026-11-21 and its key is never
+// configured, so the old 5-check list could never show more than 4/5. The
+// tile now counts the same live components as the Integrations screen:
+// the backend's pipeline components (detection pipeline, Kafka, M4, fast
+// local watcher) plus OpenSearch, M2, this API and PathPredict.
+const HEALTHY_COMPONENT_STATUS = new Set(['active', 'enabled', 'reachable']);
+
 function systemsMonitoredKpi(data: ReturnType<typeof useSystemHealth>['data']): string {
   if (!data) return '…';
   const checks = [
     data.opensearch === 'green' || data.opensearch === 'yellow',
     data.airdr_m2_service === 'active',
     data.airdr_flask_service === 'active',
-    data.virustotal_api_key_configured,
     data.pathpredict_wired,
+    ...(data.components ?? []).map((c) => HEALTHY_COMPONENT_STATUS.has(c.status)),
   ];
   return `${checks.filter(Boolean).length}/${checks.length}`;
 }

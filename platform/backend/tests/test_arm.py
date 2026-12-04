@@ -1657,3 +1657,69 @@ def test_fast_contain_quorum_rule():
     assert fast_contain_quorum({"signals": ["ml_anomaly", "network_signal"]}) == (True, ["ml", "network"])
     assert fast_contain_quorum({"signals": ["threat_intel", "network_signal"]}) == (True, ["network", "ti"])
     assert fast_contain_quorum({"signals": ["honeyfile"]}) == (True, ["decoy"])
+
+
+# ---------------------------------------------------------------------------
+# Dashboard link (2026-12-04): an ML/TI alert shows the containment case that
+# acted on its process. Run 11 shape: watcher freeze -> PB-FAST-FREEZE case,
+# then PB-01 (ML + TI) confirms it and the case kills the PID.
+# ---------------------------------------------------------------------------
+
+
+def test_alert_links_to_the_fast_freeze_case_that_killed_its_process(arm, controller, monkeypatch):
+    from backend.arm import related_containment
+
+    _local_case(arm, monkeypatch, entity="airdr-target:4011", pid=4011)
+    result = arm.handle_trigger(
+        {"host": "airdr-target", "entity": "airdr-target:4011", "risk_tier": "critical",
+         "process_id": 4011, "signals": ["ml_anomaly", "threat_intel", "host_burst"], "source": "faust_stream"}
+    )
+    alert = arm.store.get(result["action_id"])
+    assert alert["status"] == "pending_approval" and alert["results"] == []
+
+    linked = related_containment(alert, arm.store.all())
+    assert len(linked) == 1
+    assert linked[0]["playbook_id"] == "PB-FAST-FREEZE"
+    assert linked[0]["state"] == "terminated"
+    assert linked[0]["corroboration_status"] == "confirmed"
+    assert [r["action"] for r in linked[0]["results"]] == ["freeze_process", "terminate_process"]
+
+
+def test_alert_links_to_a_still_frozen_case(arm, controller, monkeypatch):
+    from backend.arm import related_containment
+
+    _local_case(arm, monkeypatch, entity="airdr-target:4011", pid=4011)
+    result = arm.handle_trigger({"host": "airdr-target", "entity": "airdr-target:4011", "risk_tier": "medium", "process_id": 4011})
+    linked = related_containment(arm.store.get(result["action_id"]), arm.store.all())
+    assert [c["state"] for c in linked] == ["frozen"]
+
+
+def test_alert_on_another_pid_or_host_has_no_linked_containment(arm, controller, monkeypatch):
+    from backend.arm import related_containment
+
+    _local_case(arm, monkeypatch, entity="airdr-target:4011", pid=4011)
+    other_pid = arm.handle_trigger({"host": "airdr-target", "entity": "airdr-target:4010", "risk_tier": "medium", "process_id": 4010})
+    other_host = arm.handle_trigger({"host": "other-host", "entity": "other-host:4011", "risk_tier": "medium", "process_id": 4011})
+    for res in (other_pid, other_host):
+        assert related_containment(arm.store.get(res["action_id"]), arm.store.all()) == []
+
+
+def test_containment_far_apart_in_time_is_not_linked(arm, controller, monkeypatch):
+    # PID reuse: a case from hours earlier on the same PID is a different process.
+    from backend.arm import related_containment
+
+    _local_case(arm, monkeypatch, entity="airdr-target:4011", pid=4011)
+    case = next(r for r in arm.store.all() if r["playbook_id"] == "PB-FAST-FREEZE")
+    case["created_at"] = "2026-12-03T08:00:00+00:00"
+    arm.store.put(case)
+    alert = {"playbook_id": "PB-01", "host": "airdr-target", "created_at": "2026-12-03T12:01:20+00:00",
+             "trigger": {"process_id": 4011}}
+    assert related_containment(alert, arm.store.all()) == []
+
+
+def test_containment_records_themselves_have_no_linked_containment(arm, controller, monkeypatch):
+    from backend.arm import related_containment
+
+    _local_case(arm, monkeypatch, entity="airdr-target:4011", pid=4011)
+    case = next(r for r in arm.store.all() if r["playbook_id"] == "PB-FAST-FREEZE")
+    assert related_containment(case, arm.store.all()) == []

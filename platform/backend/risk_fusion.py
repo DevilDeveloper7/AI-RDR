@@ -619,6 +619,15 @@ class M4ThreatIntelClient(ThreatIntelClient):
                 "tags": body.get("tags"),
                 "cached": body.get("cached"),
                 "error": body.get("error"),
+                # 2026-12-04: kept for the dashboard's Threat Intelligence
+                # page - per-provider answers (abuse.ch MalwareBazaar
+                # signature/file type/first seen, ThreatFox IOC count/
+                # confidence, URLhaus URL counts; mock_* when M4 runs in
+                # MOCK mode) and what was looked up.
+                "type": ioc_type,
+                "value": value,
+                "details": body.get("details"),
+                "enriched_at": body.get("enriched_at"),
             },
         )
 
@@ -636,6 +645,55 @@ class NullThreatIntelClient(ThreatIntelClient):
 
     def lookup(self, indicators: Dict[str, Any]) -> ThreatIntelResult:
         return ThreatIntelResult(matched=False, source="none configured")
+
+
+_TI_DETAIL_KEYS = (
+    "signature", "file_type", "first_seen", "ioc_count", "confidence_level",
+    "url_count", "urls_online", "note",
+)
+
+
+def threat_intel_summary(result: ThreatIntelResult) -> Optional[Dict[str, Any]]:
+    """Compact, JSON-safe record of a matched lookup, carried on the ARM
+    trigger as `threat_intel` so the dashboard can show where the match came
+    from (2026-12-04). Only the provider fields worth showing are kept -
+    never raw provider bodies. None when nothing matched."""
+    if not result.matched:
+        return None
+    raw = result.raw or {}
+    providers = []
+    for d in raw.get("details") or []:
+        if not isinstance(d, dict):
+            continue
+        entry: Dict[str, Any] = {
+            "provider": d.get("provider"),
+            "status": d.get("status"),
+            "score": d.get("score"),
+            "tags": list(d.get("tags") or [])[:10],
+        }
+        services = ((d.get("details") or {}).get("services") or {}) if isinstance(d.get("details"), dict) else {}
+        if services:
+            entry["services"] = {
+                name: {k: v for k, v in (svc or {}).items() if k in _TI_DETAIL_KEYS or k == "status"}
+                for name, svc in services.items()
+            }
+        elif isinstance(d.get("details"), dict):
+            entry.update({k: v for k, v in d["details"].items() if k in _TI_DETAIL_KEYS})
+        if d.get("error"):
+            entry["error"] = d.get("error")
+        providers.append(entry)
+    return {
+        "indicator": result.indicator,
+        "indicator_type": raw.get("type"),
+        "source": result.source,
+        "verdict": raw.get("verdict"),
+        "score": raw.get("score"),
+        "sources": raw.get("sources") or [],
+        "tags": raw.get("tags") or [],
+        "cached": raw.get("cached"),
+        "enriched_at": raw.get("enriched_at"),
+        "providers": providers,
+    }
 
 
 # ---------------------------------------------------------------------------

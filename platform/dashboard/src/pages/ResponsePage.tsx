@@ -28,12 +28,12 @@
 import { useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 
-import { ResponseStateBadge, SeverityBadge, Tag } from '../components/Badges';
+import { ContainmentBadge, ResponseStateBadge, SeverityBadge, Tag } from '../components/Badges';
 import { PageHeader } from '../components/PageHeader';
 import { ShapExplanationPanel } from '../components/ShapExplanationPanel';
 import { useAction, useAlertExplanation, useApproveAction, useDenyAction, useUndoAction } from '../lib/queries';
 import { actionStepLabel, humanizeDetailKey, playbookDescription } from '../lib/playbooks';
-import type { ActionResult } from '../lib/types';
+import type { ActionResult, RelatedContainment } from '../lib/types';
 
 const DENIAL_REASONS = [
   { value: 'false_positive', label: 'False positive - the detection itself was wrong' },
@@ -250,9 +250,13 @@ export function ResponsePage() {
             <div className="pad">
               {action.results.length === 0 ? (
                 <p className="mut">
-                  {action.status === 'pending_approval'
-                    ? 'Nothing has run yet - awaiting approval.'
-                    : 'Nothing has run yet.'}
+                  {(action.related_containment?.length ?? 0) > 0
+                    ? action.status === 'pending_approval'
+                      ? "This playbook's own steps have not run yet - awaiting approval. The process itself was already handled by the containment case below."
+                      : "This playbook's own steps have not run. The process itself was handled by the containment case below."
+                    : action.status === 'pending_approval'
+                      ? 'Nothing has run yet - awaiting approval.'
+                      : 'Nothing has run yet.'}
                 </p>
               ) : (
                 <ul className="tl">
@@ -263,6 +267,28 @@ export function ResponsePage() {
               )}
             </div>
           </div>
+
+          {(action.related_containment?.length ?? 0) > 0 && (
+            <div className="card">
+              <h3 className="rule">What happened to the process</h3>
+              <div className="pad">
+                {action.related_containment!.map((c) => (
+                  <ContainmentCase key={c.action_id} containment={c} onOpen={() => navigate(`/alerts/${c.action_id}/response`)} />
+                ))}
+              </div>
+            </div>
+          )}
+
+          {!(action.related_containment?.length) && action.fast_containment?.withheld && (
+            <div className="card">
+              <h3 className="rule">Automatic fast kill</h3>
+              <div className="pad mut">
+                Withheld - no quorum. A fast kill needs at least two independent signal groups, one of them ML or
+                threat intel; this alert had {action.fast_containment.groups?.length ? action.fast_containment.groups.join(', ') : 'none'}.
+                The process was not touched automatically; it waits for your decision below.
+              </div>
+            </div>
+          )}
 
           {action.status === 'pending_approval' && (
             <>
@@ -415,6 +441,36 @@ export function ResponsePage() {
         </>
       )}
     </section>
+  );
+}
+
+function ContainmentCase({ containment, onOpen }: { containment: RelatedContainment; onOpen: () => void }) {
+  return (
+    <div style={{ marginBottom: 12 }}>
+      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 8 }}>
+        <ContainmentBadge containment={containment} />
+        <span className="mut">
+          {containment.playbook_name ?? containment.playbook_id} ·{' '}
+          <button type="button" className="btn" style={{ padding: '2px 8px' }} onClick={onOpen}>
+            Case {containment.action_id.slice(0, 10)}
+          </button>
+        </span>
+      </div>
+      <ul className="tl">
+        {containment.results.map((r, i) => (
+          <ResultRow
+            key={`${r.action}-${i}`}
+            result={{
+              action: r.action,
+              status: r.status,
+              reversible: null,
+              timestamp: r.timestamp ?? '',
+              detail: r.origin ? { origin: r.origin } : undefined,
+            }}
+          />
+        ))}
+      </ul>
+    </div>
   );
 }
 
