@@ -15,7 +15,7 @@
 - Tests now: **98**, all OK.
 
 ## 1. Status
-| Done and verified by offline tests (94 tests, all pass) | Run for real by Claude Code | Not verified: needs you |
+| Done and verified by offline tests (94 tests, all pass) | Run for real (automated) | Not verified: needs you |
 |---|---|---|
 | Input validation and normalisation (hash/IP/domain) | Flask server started; curl `/enrich` returned contract-shaped JSON; bad input → 400 | **Live abuse.ch responses**: the format is partly UNVERIFIED (`docs/api_notes.md`); the build environment could not reach abuse.ch |
 | Non-routable IPs never sent out | Server without keys → `unknown` + "key not set" error; allowlisted domain → `clean`; private IP → `unknown` | **Live OTX responses** (format verified from the official SDK, but never called) |
@@ -73,8 +73,8 @@ Details for each phase: `docs/PHASE_<n>_NOTES.md`.
 | Thresholds 80/30 and per-source scores | Design choices: tune with the Week 7 data and agree with your supervisor |
 
 If a real response differs, M4 reports `unknown` + an error naming the
-unexpected value. Paste the output (without your key) to Claude Code to fix
-the parser.
+unexpected value. Record the output (without your key) so the parser can be
+fixed.
 
 ## 5. Your manual to-do checklist (in order)
 1. **Get keys:** abuse.ch Auth-Key (https://auth.abuse.ch) and OTX key (otx.alienvault.com → profile). Put them in `.env` (`cp .env.example .env`). Never commit or share them.
@@ -86,7 +86,7 @@ the parser.
    .venv/bin/python scripts/try_abusech.py hash 0000000000000000000000000000000000000000000000000000000000000000
    .venv/bin/python scripts/try_otx.py domain example.com
    ```
-3. **Paste the outputs (remove your key)** to Claude Code if anything differs from `docs/api_notes.md`.
+3. **Record the outputs (remove your key)** if anything differs from `docs/api_notes.md`.
 4. **Start M4 for real** and check a lookup: `.venv/bin/python -m m4_threat_intel.app`, then `curl -X POST localhost:5004/enrich -H 'Content-Type: application/json' -d '{"alert_id":"T1","type":"hash","value":"<sha256>"}'`
 5. **Install the Wazuh integration** on the lab VM: `docs/wazuh_integration.md`. Ask M1 for the Wazuh version and one real FIM alert and one network alert, then fix `FIELD_PATHS`.
 6. **Confirm formats with M5/M6:** `docs/m5_m6_integration.md`, `data/sample_responses.json`.

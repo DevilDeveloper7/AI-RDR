@@ -19,7 +19,7 @@ Two enricher tests first used `203.0.113.9`. That is a reserved documentation ad
 
 ## Tests
 `.venv/bin/python -m unittest discover -s tests -t .` → 54 tests, OK (offline, fake HTTP session).
-Real run by Claude Code (server without keys):
+Real run (automated, server without keys):
 - `example.com` → `unknown` with "ABUSECH_AUTH_KEY is not set; OTX_API_KEY is not set"
 - allowlisted `example.org` → `clean`
 - `192.168.1.20` → `unknown`, no error (never sent out)

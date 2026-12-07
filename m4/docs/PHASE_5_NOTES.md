@@ -16,7 +16,7 @@
 ## Tests
 `.venv/bin/python -W error::ResourceWarning -m unittest discover -s tests -t .` → **94 tests, OK** (~0.4 s).
 
-## Real run by Claude Code
+## Real run (automated)
 `scripts/e2e_smoke.py`:
 - Synthetic FIM alert: hash → queued → done, `malicious` 95 (mock_abusech). IP 8.8.4.4 → `suspicious` 40 (mock_otx only).
 - M4 stopped: both submissions logged "M4 unreachable (URLError)". The script returned normally.

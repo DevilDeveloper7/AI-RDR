@@ -12,7 +12,7 @@
 
 ## Tests
 `.venv/bin/python -m unittest discover -s tests -t .` → 16 tests, OK.
-Real run by Claude Code: started `python -m m4_threat_intel.app`.
+Real run (automated): started `python -m m4_threat_intel.app`.
 - A curl of a domain returned a contract-shaped `unknown` STUB response.
 - An invalid IP returned HTTP 400.
 
@@ -28,7 +28,7 @@ What to expect (UNVERIFIED until you run it):
 - **abuse.ch:** JSON containing `"query_status"`. `"ok"` with a `data`/`urls` list for known indicators, and a not-found status otherwise.
 - **OTX:** HTTP 200 with `pulse_info.pulses` for known indicators, or 404 if unknown.
 
-**Paste the outputs (remove your key) to Claude Code. The parsers will be adjusted if anything differs.**
+**Record the outputs (remove your key). The parsers will be adjusted if anything differs.**
 Use a hash of a well-known sample, taken from the MalwareBazaar website or a report. Only the hash is needed: never download the file.
 
 ## UNVERIFIED

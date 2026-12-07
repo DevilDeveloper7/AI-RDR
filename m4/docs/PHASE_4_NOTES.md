@@ -37,7 +37,7 @@
 ## Tests
 `.venv/bin/python -W error::ResourceWarning -m unittest discover -s tests -t .` → **84 tests, OK, 0.39 s** (gate: < 5 s). No real sleeping: fake clocks are used.
 
-## Real run by Claude Code (server in MOCK mode, no keys)
+## Real run (automated, server in MOCK mode, no keys)
 | Step | Result |
 |---|---|
 | sync `mock-c2.example` (A1) | malicious, 90, sources `mock_abusech, mock_otx`, `cached: false` |

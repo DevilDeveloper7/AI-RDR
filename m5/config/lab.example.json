@@ -1,5 +1,5 @@
 {
-  "controller_addresses": ["192.168.70.63"],
+  "controller_addresses": ["10.20.0.63"],
   "controller_ssh_port": 22,
   "telemetry_peers": [],
   "agent_id": "001",

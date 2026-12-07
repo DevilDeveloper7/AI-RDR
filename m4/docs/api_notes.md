@@ -12,7 +12,7 @@ opened directly.
   is marked **UNVERIFIED**.
 
 **Run `scripts/curl_examples.sh` with your own key to confirm every UNVERIFIED
-line.** Paste the output (without your key) back to Claude Code if anything differs.
+line.** If anything differs, record the output (without your key) so the parsers can be adjusted.
 
 ## Live confirmation, 18 Oct 2026 (Kiana's real run, recorded in `tests/fixtures/abusech_live_2026-10-18.json`)
 | Item | Result |
