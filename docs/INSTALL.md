@@ -11,9 +11,9 @@ There are four ways to run AI-RDR:
 - **[Part C](#part-c--docker-images) — Docker images.** Build and run each component as a
   container, on one machine or on your own hosts.
 - **[Part D](#part-d--full-pipeline-in-docker-compose-one-linux-machine) — the full
-  pipeline in Docker Compose.** OpenSearch, Kafka, Falco, the ML pipeline, the backend, the
-  dashboard and a protected target container on one Linux machine, with a safe attack demo
-  that ends in automatic containment. The quickest way to see the whole system working.
+  pipeline in Docker Compose.** OpenSearch, Kafka, Falco, the ML pipeline, the fast local
+  watcher, the backend, the dashboard and a protected target container on one Linux
+  machine, with a safe attack demo that ends in automatic containment. The quickest way to see the whole system working.
 
 Architecture background is in [system-architecture.md](system-architecture.md).
 
@@ -315,35 +315,33 @@ docker run --rm \
 ## Part D — Full pipeline in Docker Compose (one Linux machine)
 
 [`docker/docker-compose.yml`](../docker/docker-compose.yml) runs the whole detection and
-response pipeline on one machine, without VMs:
+response pipeline on one machine, without VMs, including both containment paths:
 
 ```
-airdr-target container ──syscalls──► Falco ──► Falcosidekick ──► Kafka (falco-events)
-  (protected endpoint:                                              │
-   decoys, M3 watcher, sshd,                                        ▼
-   arm-executor user)                                   Faust + model v5 + M4 lookup
-        ▲                                                           │ POST /api/arm/trigger
-        │  SSH: freeze / kill / quarantine / isolate                ▼
-        └────────────────────────────────────────────────── backend (ARM, Risk Fusion, AICM)
-                                                                    │
-                                              OpenSearch ◄──────────┤ detections, actions, audit, cases
-                                                                    ▼
-                                                           dashboard (port 3000)
+                      ┌─────────── fast path (seconds) ───────────┐
+airdr-target container │                                           ▼
+ (decoys, M3 watcher,  │  Falco ──► event file ──► fast local watcher ──freeze + report──► ARM
+  fast local watcher,  │    │                       (inside the target)                    │
+  sshd, arm-executor)  │    └──► Falcosidekick ──► Kafka ──► Faust + model v5 + M4 ──────────►│ confirms,
+        ▲              └───────────── ML path (one 30 s window) ─────────────────────────────┘ kills
+        │                                                                                     │
+        └────────────────────── SSH as arm-executor: freeze / kill / quarantine ◄─────────────┘
+                                                      OpenSearch ◄── actions, audit, cases ──► dashboard
 ```
 
 | Service | What it is |
 |---|---|
 | `opensearch` | OpenSearch 2.19 single node, security plugin on (HTTPS, admin password from `.env`) |
 | `opensearch-init` | One-shot: creates the AI-RDR index templates from `ansible/playbooks/10_siem/setup_airdr_index_mappings.yml` |
-| `kafka` | Apache Kafka 4.x in KRaft mode (no ZooKeeper) |
-| `kafka-init` | One-shot: creates the `falco-events` (6 partitions) and `detections` (3 partitions) topics |
-| `falco` | Falco 0.45 with the modern eBPF probe and only the AI-RDR rules, scoped to the target container |
+| `kafka` | Apache Kafka 4.x in KRaft mode (no ZooKeeper), size-capped retention |
+| `kafka-init` | One-shot: creates the `falco-events` and `detections` topics and Faust's compacted changelog topic |
+| `falco` | Falco 0.45 with the modern eBPF probe and only the AI-RDR rules, scoped to the target container. Sends events to Falcosidekick and to a file shared with the target |
 | `falcosidekick` | Forwards Falco's JSON events to Kafka |
 | `faust-app` | Stream processor: 30 s windows per process, feature extraction, model v5, M4 enrichment, ARM trigger |
 | `m4-threat-intel` | M4 service (mock IOC data unless you give it an abuse.ch key) |
 | `backend` | Flask API: ARM, Risk Fusion, AICM, IRDP, PathPredict |
 | `dashboard` | Analyst dashboard |
-| `airdr-target` | The protected endpoint: Ubuntu 22.04 with the decoy files, the M3 honeyfile watcher, sshd and the `arm-executor` account with the same least-privilege sudo rule as the lab |
+| `airdr-target` | The protected endpoint: Ubuntu 22.04 with the decoy files, the M3 honeyfile watcher, the fast local watcher, sshd and the `arm-executor` account with the same least-privilege sudo rule as the lab |
 | `keygen` | One-shot: generates the ARM executor's SSH key into a shared volume |
 
 ### D1. Requirements
@@ -353,6 +351,9 @@ airdr-target container ──syscalls──► Falco ──► Falcosidekick ─
   Arch.
 - Docker Engine 24+ with the Compose v2 plugin.
 - 4 CPU cores and 8 GB RAM free (OpenSearch takes 1 GB heap, the ML pipeline about 1.5 GB).
+- About 15 GB of free disk: roughly 6 GB of images, up to about 5 GB of Kafka data, and the
+  shared Falco event file, which grows by about 35 MB a minute while Falco runs
+  (`docker compose down -v` removes it).
 - Free ports on localhost: 3000 (dashboard), 5000 (API), 9200 (OpenSearch).
 - OpenSearch needs `vm.max_map_count` of at least 262144:
 
@@ -384,9 +385,9 @@ docker compose ps -a
 ```
 
 Open <http://localhost:3000> and log in as `demo-analyst` / `demo-analyst-password-change-me`
-(or `demo-admin` / `demo-admin-password-change-me`). the **Integrations** page should show
-the detection pipeline, Kafka and M4 as active once the first events have flowed (within a
-minute of starting).
+(or `demo-admin` / `demo-admin-password-change-me`). Within a minute of starting, the
+**Integrations** page should show the detection pipeline, Kafka and M4 as active and the
+fast local watcher as enabled.
 
 ### D3. Run the attack demo (safe)
 
@@ -395,60 +396,81 @@ docker compose exec airdr-target /opt/airdr-test/attack_demo.sh
 ```
 
 The script starts one process that behaves like ransomware **inside the target container
-only**. It touches the seven decoy files, then creates, overwrites with random data and
-renames files in its own scratch folder `/srv/.airdr-mock-scratch`. Expected output:
+only**. It touches the seven decoy files, then "encrypts" 1,200 synthetic files in its own
+scratch folder `/srv/.airdr-mock-scratch`, 20 per second: for each it writes a random-data
+`.locked` copy and deletes the original. Like real malware it runs from a dropped binary
+(`/var/tmp/.cache/encryptor`, a copy of the Python interpreter), because the fast watcher
+never freezes programs installed in system directories. Expected output:
 
 ```
 [demo] starting mock ransomware...
-[demo] mock ransomware running as pid 22
-[demo] CONTAINED: pid 22 was FROZEN by ARM after 38s (...)
-[demo] it stays frozen for the analyst: release it on the dashboard
+[demo] mock ransomware running as pid 51
+[demo] CONTAINED: pid 51 was FROZEN after 3s (49 of 1200 files 'encrypted')
+[demo] waiting up to 90 s for the ML pipeline to corroborate...
+[demo] CONFIRMED: ARM corroborated the freeze with the ML verdict and killed pid 51 after 24s
 ```
 
 What happens, step by step:
 
 1. The M3 watcher sees each decoy touch and posts it to ARM. ARM opens a **PB-04 Honey-File
-   Trigger** case for each one. That alone does not contain anything (by design, no single
-   signal acts alone).
-2. Falco reports the process's file syscalls, Falcosidekick publishes them to Kafka and Faust
-   groups them into a 30-second window for that process.
-3. When the window closes, Faust scores it with model v5, adds the honeyfile evidence and
-   the M4 lookup, and calls ARM.
-4. ARM runs **PB-FAST-CONTAIN**: it connects to `airdr-target` over SSH as `arm-executor` and
-   freezes the process with `SIGSTOP`, then checks that the process really is stopped.
-5. The dashboard shows the alert, the PB-04 cases and the containment action. On
-   **Response Actions** the analyst can undo the freeze (`SIGCONT`); to kill the process
-   instead, run `docker compose exec airdr-target kill -9 <pid>`.
+   Trigger** case for each one. That alone does not contain anything (no single signal acts
+   alone).
+2. Falco reports the process's file syscalls. The **fast local watcher** in the target
+   container reads them from the shared event file, sees the write-and-delete burst
+   (5 writes and 2 deletes within 2 s), freezes the process with `SIGSTOP`, checks that it
+   really stopped and reports to ARM. ARM records a **PB-FAST-FREEZE** action, pending
+   corroboration.
+3. In parallel, Falcosidekick publishes the same events to Kafka, and Faust groups them
+   into a 30-second window for the process. When the window closes, Faust scores it with
+   model v5, adds the honeyfile evidence and the M4 lookup, and calls ARM.
+4. When the ML verdict corroborates the freeze, ARM marks it **confirmed** and kills the
+   process over SSH as `arm-executor`.
+5. The dashboard shows the alerts, the PB-04 cases and the PB-FAST-FREEZE action with its
+   timeline (frozen, then terminated).
 
-Containment usually happens 20–65 seconds after the demo starts: the first 30-second window
-has to close, and Falco needs a few seconds to learn about a freshly started target
-container. If you recreate `airdr-target`, wait about 45 seconds before running the demo.
+If the ML verdict does not arrive within the script's 90 seconds, the process stays frozen
+and the script says so. On **Response Actions** the analyst can undo the freeze
+(`SIGCONT`) or kill the process with `docker compose exec airdr-target kill -9 <pid>`.
+
+To see the ML path contain a process on its own, run the demo with `--system-python`.
+It then runs from `/usr/bin/python3`, which the fast watcher deliberately ignores, and ARM
+freezes it over SSH once Faust flags it. That takes about a minute, while the demo finishes
+all 1,200 files in about 61 s: in our runs it was frozen at 56 s with 1,086 files done, or
+finished first. That gap is why the fast path exists.
+
+If you recreate `airdr-target`, wait about 45 seconds before running the demo: Falco needs
+a moment to learn about the new container.
 
 To check the results from the command line:
 
 ```bash
 set -a; . ./.env; set +a
 curl -sk -u "admin:$OPENSEARCH_ADMIN_PASSWORD" \
-  "https://localhost:9200/ai-rdr-arm-action-state/_search?q=playbook_id:PB-FAST-CONTAIN&size=1&pretty"
+  "https://localhost:9200/ai-rdr-arm-action-state/_search?q=playbook_id:PB-FAST-FREEZE&size=1&pretty"
 ```
 
 ### D4. Differences from the VM lab
 
 | In the VM lab | In Docker Compose |
 |---|---|
-| Falco watches the whole `airdr-target` VM | Falco watches the Docker host; a rule override (`docker/falco/zz_airdr_docker_scope.yaml`) limits the AI-RDR rules to the target image, and Faust keys processes by the container-local PID (`AIRDR_FALCO_PID_FIELD=proc.vpid`) so ARM can act on them inside the container |
-| Fast local watcher freezes in < 1 s | Not included. Containment comes from the ML path, so it takes one window (about 30–60 s) |
+| Falco watches the whole `airdr-target` VM | Falco watches the Docker host; a rule override (`docker/falco/zz_airdr_docker_scope.yaml`) limits the AI-RDR rules to the target image. The ML pipeline and the fast watcher key processes by their container-local PID (`AIRDR_FALCO_PID_FIELD=proc.vpid`) so that containment acts inside the container |
+| The fast watcher can also use cgroup and BPF containment layers | Signal layer only (`SIGSTOP`); the others need host privileges the target container does not have |
 | Host isolation uses the VM's firewall | The target container has `NET_ADMIN`, so the iptables rules apply to the container's own network, not to your machine |
 | Wazuh and Zeek feed OpenSearch | Not included; the pipeline does not depend on them |
 | Each component has its own least-privilege OpenSearch user | All components use the OpenSearch admin account |
 | Secrets come from Infisical | Secrets come from `docker/.env` (git-ignored) |
 | VM snapshots (PB-01) | No Proxmox, so the snapshot step cannot succeed |
 
+Falco reports only the first matching rule for each event, in load order. The compose file
+mounts the rule files with numeric prefixes so that the specific ransomware and honeyfile
+rules load before the broad M2 telemetry rule.
+
 ### D5. Stop and reset
 
 ```bash
-docker compose stop                 # keep the data
-docker compose down -v              # remove containers and all data (indices, topics, keys)
+docker compose stop falco faust-app   # pause telemetry (stops disk growth), keep everything else
+docker compose stop                   # stop everything, keep the data
+docker compose down -v                # remove containers and all data (indices, topics, keys, event file)
 ```
 
 ---
@@ -466,4 +488,6 @@ docker compose down -v              # remove containers and all data (indices, t
 | Optional M2 second opinion | Train or download an M2 artifact, run `ai-rdr-m2-api` from `m2/` (see `m2/README.md`), and set `M2_BASE_URL` in the backend's environment |
 | Docker: `opensearch` exits right after start | `vm.max_map_count` is too low (see D1), or the admin password in `.env` is too weak |
 | Docker: demo finishes `NOT contained` | Falco had not yet picked up a freshly (re)created target container. Wait 45 s and run the demo again; check `docker compose logs falco` for `airdr-target` events |
+| Docker: demo says `not corroborated yet` | Faust is behind on the event stream (it processes the dense telemetry more slowly than Falco produces it, especially right after a restart). The process stays frozen; the confirmation arrives later on the dashboard. Check the lag with `docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group airdr-faust` |
+| Docker: disk filling up | Stop telemetry with `docker compose stop falco faust-app`, or reset with `docker compose down -v` (see D1 for sizes) |
 | Docker: `falco` fails to start | The host kernel lacks BTF or is older than 5.8, or the host is not Linux |
