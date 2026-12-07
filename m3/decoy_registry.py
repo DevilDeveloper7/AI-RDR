@@ -78,3 +78,76 @@ class DecoyRegistry:
         report.txt.backup vs report.txt) is deliberately NOT a match."""
         real = os.path.realpath(path)
         return any(d["path"] == real for d in self.active_decoys())
+
+    # ---- lookup and lifecycle (used by m3_checkpoint3.HoneyfileWatcher) ---
+    def _find_by_id(self, decoy_id):
+        for d in self._decoys:
+            if d["decoy_id"] == decoy_id:
+                return d
+        return None
+
+    def _find_by_path(self, real_path):
+        for d in self._decoys:
+            if d["path"] == real_path:
+                return d
+        return None
+
+    def get(self, decoy_id):
+        """Decoy by id, active or not, or None."""
+        return self._find_by_id(decoy_id)
+
+    def all_decoys(self):
+        """Every registered decoy, active or not. The watcher uses this to
+        keep watching a moved-out decoy's directory, so a later move back
+        in is still observed."""
+        return list(self._decoys)
+
+    def find_active_by_path(self, path):
+        """Exact-path match among ACTIVE decoys only (READ/WRITE/DELETE/
+        MOVED_FROM handlers), or None."""
+        real = os.path.realpath(path)
+        for d in self.active_decoys():
+            if d["path"] == real:
+                return d
+        return None
+
+    def find_any_by_path(self, path):
+        """Exact-path match among ALL decoys, or None. The MOVED_TO handler
+        needs this to recognise a deactivated decoy returning to a known
+        path."""
+        return self._find_by_path(os.path.realpath(path))
+
+    def update_path(self, decoy_id, new_path):
+        """RENAME: the decoy stays active at its new path."""
+        d = self._find_by_id(decoy_id)
+        if d is None:
+            return None
+        real = os.path.realpath(new_path)
+        d["path"] = real
+        d["watch_dir"] = os.path.dirname(real)
+        return d
+
+    def deactivate(self, decoy_id, reason):
+        """DELETE or MOVE_OUT: mark inactive and record why. watch_dir is
+        kept so a MOVE_IN into the same directory is still observable."""
+        d = self._find_by_id(decoy_id)
+        if d is None:
+            return None
+        d["active"] = False
+        d["deactivated_reason"] = reason
+        d["deactivated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        return d
+
+    def reactivate_moved_in(self, decoy_id, new_path):
+        """MOVE_IN: a moved-out decoy came back; reactivate it at its new
+        path."""
+        d = self._find_by_id(decoy_id)
+        if d is None:
+            return None
+        real = os.path.realpath(new_path)
+        d["path"] = real
+        d["watch_dir"] = os.path.dirname(real)
+        d["active"] = True
+        d.pop("deactivated_reason", None)
+        d.pop("deactivated_at", None)
+        return d
