@@ -1,6 +1,6 @@
 # AI-RDR — Installation and Running Guide
 
-There are two ways to run AI-RDR:
+There are three ways to run AI-RDR:
 
 - **[Part A](#part-a--local-quick-start-no-lab) — local quick start.** Runs the backend,
   dashboard and tests on one machine in about 10 minutes. No VMs are needed and there is
@@ -8,6 +8,8 @@ There are two ways to run AI-RDR:
 - **[Part B](#part-b--full-lab-deployment) — the full lab.** Five Ubuntu VMs built with
   Ansible: real Falco telemetry, Kafka, the ML pipeline, automated containment and the
   dashboard. This is the deployment the project was evaluated on.
+- **[Part C](#part-c--docker-images) — Docker images.** Build and run each component as a
+  container, on one machine or on your own hosts.
 
 Architecture background is in [system-architecture.md](system-architecture.md).
 
@@ -215,6 +217,93 @@ After new commits on `main`:
 ansible-playbook playbooks/30_detect/deploy_ai_rdr_backend.yml   # pull, test, restart, health check; reverts on failure
 ansible-playbook playbooks/30_detect/deploy_dashboard.yml
 ansible-playbook playbooks/50_ml/deploy_ml_pipeline.yml
+```
+
+---
+
+## Part C — Docker images
+
+Every component has a Dockerfile. Build them all from the `platform/` folder, which is
+the build context for each image:
+
+| Image | Dockerfile | Contains | Port |
+|---|---|---|---|
+| `airdr-backend` | `Dockerfile.backend` | Flask backend (ARM, Risk Fusion, AICM, API) and model v5 | 5000 |
+| `airdr-dashboard` | `dashboard/Dockerfile` | Built React dashboard, served statically | 3000 |
+| `airdr-m4` | `m4_threat_intel/Dockerfile` | M4 threat-intel service | 5004 |
+| `airdr-ml-pipeline` | `ml_pipeline/Dockerfile` | Faust stream processor, aggregator and ML worker | 8100 (aggregator) |
+| `airdr-training` | `Dockerfile.training` | Offline training pipeline | — |
+
+### C1. Build
+
+```bash
+cd AI-RDR/platform
+docker build -f Dockerfile.backend       -t airdr-backend .
+docker build -f dashboard/Dockerfile     -t airdr-dashboard .
+#   the dashboard bakes in the API address at build time:
+#   docker build -f dashboard/Dockerfile --build-arg VITE_API_BASE_URL=http://<backend-host>:5000 -t airdr-dashboard .
+docker build -f m4_threat_intel/Dockerfile -t airdr-m4 .
+docker build -f ml_pipeline/Dockerfile   -t airdr-ml-pipeline .
+docker build -f Dockerfile.training      -t airdr-training .
+```
+
+### C2. Run the backend, dashboard and M4 (one machine)
+
+```bash
+docker run -d --name airdr-backend   -p 5000:5000 -e JWT_SECRET_KEY=change-me airdr-backend
+docker run -d --name airdr-dashboard -p 3000:3000 airdr-dashboard
+docker run -d --name airdr-m4        -p 5004:5004 -e M4_MOCK_PROVIDERS=1 -e ABUSECH_AUTH_KEY=unused airdr-m4
+
+curl localhost:5000/health        # {"status":"ok"}
+curl localhost:5004/health        # {"mode":"MOCK","status":"ok",...}
+# open http://localhost:3000 and log in as demo-analyst (see A4)
+```
+
+Try an M4 lookup. In mock mode, the LockBit 5.0 sample hash used in the lab tests is
+a hit:
+
+```bash
+curl -s -X POST localhost:5004/enrich -H 'Content-Type: application/json' \
+  -d '{"alert_id":"t1","type":"hash","value":"4dc06ecee904b9165fa699b026045c1b6408cc7061df3d2a7bc2b7b4f0879f4d"}'
+```
+
+To connect the backend to a real lab, pass its environment variables with `-e` or
+`--env-file`: the OpenSearch identities, `M4_THREAT_INTEL_URL`, `AIRDR_KAFKA_HOST`,
+`PROXMOX_*` and so on. For the SSH containment key, mount it at
+`/run/secrets/arm-executor-key`. The Ansible playbooks in `30_detect/` show the full
+set for each component.
+
+### C3. Run the ML pipeline stack (Docker Compose)
+
+The ML stack runs as a Compose project: Faust, the aggregator, the ML worker, M4 and
+Redis. It needs a Kafka broker carrying Falco events and an OpenSearch writer identity.
+
+```bash
+cd AI-RDR/platform/ml_pipeline
+cp .env.example .env              # fill in KAFKA_BOOTSTRAP, ARM_TRIGGER_URL, IRDP_OPENSEARCH_*, ABUSE_CH_AUTH_KEY
+docker compose up -d --build
+docker compose ps
+docker compose logs -f faust-app
+```
+
+To try only M4 and Redis from the stack, with no Kafka needed:
+`docker compose up -d m4-threat-intel redis`. In the lab, Ansible
+(`50_ml/deploy_ml_pipeline.yml`) does all of this on airdr-ml and writes `.env` from
+the secrets manager.
+
+### C4. Retrain the model (optional)
+
+The trained model v5 is already committed in `platform/models/registry/v5/` and used by
+every image. Retraining needs the feature datasets, which are not distributed in this
+repository: they come from third-party research datasets (ELFEN, EN2025, Ransomware
+Lifecycle, LID-DS, Linux APT 2024) and from the lab's own telemetry. Place the feature
+Parquet files in `platform/data/features/`, then run:
+
+```bash
+docker run --rm \
+  -v "$PWD/data:/app/data" -v "$PWD/models:/app/models" \
+  airdr-training
+# writes a new version under models/registry/
 ```
 
 ---
