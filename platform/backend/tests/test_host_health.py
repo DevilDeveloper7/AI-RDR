@@ -326,3 +326,39 @@ def test_kafka_host_is_probed_on_ssh_not_the_firewalled_broker_port():
     kafka = next(t for t in DEFAULT_HOST_TARGETS if t.id == "airdr-kafka")
     assert kafka.port == 22
 
+
+
+# --- AIRDR_HOST_TARGETS (inventory for deployments other than the VM lab) ---
+
+import json as _json
+
+import pytest as _pytest
+
+from backend.host_health import DEFAULT_HOST_TARGETS as _DEFAULTS
+from backend.host_health import host_targets_from_env
+
+
+def test_host_targets_from_env_unset_keeps_default(monkeypatch):
+    monkeypatch.delenv("AIRDR_HOST_TARGETS", raising=False)
+    assert host_targets_from_env() is None
+    assert LocalHostHealthReader(targets=host_targets_from_env()).targets is _DEFAULTS
+
+
+def test_host_targets_from_env_parses_and_fills_defaults(monkeypatch):
+    monkeypatch.setenv("AIRDR_HOST_TARGETS", _json.dumps([
+        {"id": "airdr-target", "ip": "airdr-target", "port": 22, "role": "protected host"},
+        {"id": "kafka", "label": "Kafka", "ip": "kafka", "port": "9092", "checked_via": "TCP:9092 (broker)"},
+    ]))
+    t = host_targets_from_env()
+    assert [x.id for x in t] == ["airdr-target", "kafka"]
+    assert t[0].label == "airdr-target" and t[0].kind == "vm" and t[0].checked_via == "TCP:22"
+    assert t[1].port == 9092 and t[1].label == "Kafka" and t[1].checked_via == "TCP:9092 (broker)"
+
+
+def test_host_targets_from_env_rejects_bad_value(monkeypatch):
+    monkeypatch.setenv("AIRDR_HOST_TARGETS", "[]")
+    with _pytest.raises(ValueError):
+        host_targets_from_env()
+    monkeypatch.setenv("AIRDR_HOST_TARGETS", "{not json")
+    with _pytest.raises(ValueError):
+        host_targets_from_env()

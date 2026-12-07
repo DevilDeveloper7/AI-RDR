@@ -60,7 +60,9 @@ today's `"unreachable"` behavior, zero regression.
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import socket
 import time
 from abc import ABC, abstractmethod
@@ -184,6 +186,36 @@ DEFAULT_HOST_TARGETS: List[HostTarget] = [
         checked_via="TCP:8006 (Proxmox web/API port, reachability only)",
     ),
 ]
+
+
+def host_targets_from_env(var: str = "AIRDR_HOST_TARGETS") -> Optional[List[HostTarget]]:
+    """Host inventory from a JSON list in the environment, or None.
+
+    Lets a deployment other than the VM lab (the Docker Compose lab) probe
+    its own hosts instead of DEFAULT_HOST_TARGETS. Each item needs id, ip
+    and port; label, kind ("vm" or "proxmox-node"), role and checked_via
+    are optional. An unset or empty variable keeps the default inventory;
+    malformed JSON is an error, so a typo can't silently hide every host.
+    """
+    raw = os.environ.get(var, "").strip()
+    if not raw:
+        return None
+    items = json.loads(raw)
+    if not isinstance(items, list) or not items:
+        raise ValueError(f"{var} must be a non-empty JSON list")
+    targets = []
+    for item in items:
+        port = int(item["port"])
+        targets.append(HostTarget(
+            id=str(item["id"]),
+            label=str(item.get("label", item["id"])),
+            kind=str(item.get("kind", "vm")),
+            ip=str(item["ip"]),
+            port=port,
+            role=str(item.get("role", "")),
+            checked_via=str(item.get("checked_via", f"TCP:{port}")),
+        ))
+    return targets
 
 
 class HostHealthReader(ABC):

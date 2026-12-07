@@ -222,7 +222,7 @@ from .risk_fusion import (
     ThreatIntelListingReader,
 )
 from .storage_health import NullStorageHealthReader, OpenSearchStorageHealthReader, StorageHealthReader
-from .host_health import HostHealthReader, LocalHostHealthReader
+from .host_health import HostHealthReader, LocalHostHealthReader, host_targets_from_env
 from .host_isolation import HostIsolationChecker, RealHostIsolationChecker
 from .system_health import LocalSystemHealthReader, NullSystemHealthReader, SystemHealthReader
 
@@ -859,6 +859,7 @@ def create_app(
     # host_health.py's pre-existing plain "unreachable" status) unless
     # that's separately configured.
     live_host_health_reader = host_health_reader or LocalHostHealthReader(
+        targets=host_targets_from_env(),
         isolation_checker=_default_host_isolation_checker(),
         # ARM-isolation detection (2026-11-16) - deliberately the already-
         # constructed `arm` instance's own `list_actions()`, not a new

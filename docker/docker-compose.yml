@@ -210,6 +210,21 @@ services:
       AIRDR_SSH_USER: arm-executor
       AIRDR_SSH_KEY_PATH: /run/airdr-keys/id_ed25519
       LOCAL_FAST_FREEZE_ENABLED: "1"   # accept freeze reports from the fast local watcher
+      # Hosts page and the dashboard's host-down banner: probe this lab's
+      # containers instead of the VM lab's inventory.
+      AIRDR_HOST_TARGETS: >-
+        [{"id": "airdr-target", "ip": "airdr-target", "port": 22,
+          "role": "protected host: Falco, fast local watcher, honeyfiles",
+          "checked_via": "TCP:22 (arm-executor SSH channel)"},
+         {"id": "airdr-kafka", "label": "kafka", "ip": "kafka", "port": 9092,
+          "role": "Kafka broker (falco-events, detections)", "checked_via": "TCP:9092 (broker)"},
+         {"id": "airdr-ml", "label": "faust-app + m4-threat-intel", "ip": "m4-threat-intel", "port": 5004,
+          "role": "Faust ML pipeline (model v5) and M4 threat intel", "checked_via": "TCP:5004 (M4)"},
+         {"id": "airdr-detect", "label": "backend", "ip": "127.0.0.1", "port": 5000,
+          "role": "ARM + risk fusion API, fast-freeze cases, this dashboard",
+          "checked_via": "self - answered this request"},
+         {"id": "airdr-siem", "label": "opensearch", "ip": "opensearch", "port": 9200,
+          "role": "OpenSearch store: ARM actions, ML detections, audit", "checked_via": "TCP:9200 (OpenSearch)"}]
     volumes:
       - arm-keys:/run/airdr-keys:ro
     ports:
