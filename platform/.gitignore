@@ -1,0 +1,32 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local venvs - never committed, install from requirements.txt instead
+.venv/
+venv/
+
+# Runtime-generated state - not source
+backend/audit_log.jsonl
+backend/irdp_checkpoint.json
+backend/arm_trigger_dedupe.sqlite3
+backend/custom_honeyfiles.json
+
+# Local research data - raw datasets, downloaded pcaps, generated model
+# binaries. Real gap found 2026-10-20: this was already true in practice
+# (pipeline/training/dataset.py's own load_all() depends on data/features/
+# existing locally, never committed) but never actually enforced here - a
+# broad `git add -A`/`git add .` could have staged gigabytes of binary data
+# into the repo with nothing stopping it.
+data/
+# Exception: m4_threat_intel/data/ holds small, committed example/fixture
+# files (mock-mode canned IOCs, an allowlist template) - not raw research
+# data, so the broad rule above doesn't apply to it.
+!m4_threat_intel/data/
+!m4_threat_intel/data/*
+
+# ml_pipeline/docker-compose.yml reads real OpenSearch/M2/SSH credentials
+# from a local .env file next to it (same "never commit real credentials"
+# convention as every other env-var-driven credential in backend/app.py).
+.env
+ml_pipeline/.env

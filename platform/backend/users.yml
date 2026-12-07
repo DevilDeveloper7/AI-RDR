@@ -1,0 +1,28 @@
+# Dashboard login accounts (task B0.5, dashboard auth; SDD S9.2's
+# role-based access control requirement - two roles, exactly as the SDD
+# names them: "analyst" and "administrator").
+#
+# This is an EXAMPLE file for this demo/testing phase, matching
+# critical_assets.yml's own exact convention ("example file, missing file
+# -> a safe empty default, not a crash" - see backend/auth.py's
+# YamlUserStore). The real production accounts on airdr-detect are
+# provisioned separately by ansible-devops-staff's
+# setup_airdr_dashboard_auth.yml (random passwords, generated on-host,
+# pushed straight to Infisical - never committed here), which overwrites
+# this file's real on-disk copy. The two demo accounts below are for
+# LOCAL DEV ONLY - their password is deliberately simple and documented
+# right here because it protects nothing real.
+#
+# Password hashes are werkzeug.security.generate_password_hash() output
+# (scrypt by default in this project's installed werkzeug version) -
+# never a plaintext password, but still local-dev-only material, not a
+# production secret store.
+users:
+  - username: demo-analyst
+    # password: demo-analyst-password-change-me
+    password_hash: "scrypt:32768:8:1$iTE0W6tBWMv0nRdI$4aa630556320503c6e0bab40d3cc0bc2dcb93cce87b3dc5073503355e398057338f1f38834e562dbb5e4d3145e79760cff5a54bac2725e5372ef37dce6c07a52"
+    role: analyst
+  - username: demo-admin
+    # password: demo-admin-password-change-me
+    password_hash: "scrypt:32768:8:1$jVmKjgD5PxhnltS8$f5d85888ed36bca584d3e45ff15a7f1a7672eec346c88fd737cc8548f860b37af35346b5f6f206ea4a185b6077bca3ce78b1317f046523904619cc20b52250f5"
+    role: administrator

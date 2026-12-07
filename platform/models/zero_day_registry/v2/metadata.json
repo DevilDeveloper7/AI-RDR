@@ -1,0 +1,116 @@
+{
+  "version": "v2",
+  "library_versions": {
+    "scikit_learn": "1.9.1"
+  },
+  "isolation_forest_params": {
+    "n_estimators": 100,
+    "random_state": 42,
+    "n_jobs": -1,
+    "contamination": 0.1
+  },
+  "n_train_rows_benign_only": 3032,
+  "contamination_sweep": [
+    {
+      "contamination": 0.001,
+      "train_anomalous_fraction": 0.0013192612137203166,
+      "live_busy_score": 0.5352643955107972,
+      "live_quiet_score": 0.5030731271300111,
+      "live_busy_flagged_anomalous": false,
+      "live_quiet_flagged_anomalous": false,
+      "live_burst_mean_score": 0.5910368133987579,
+      "live_burst_anomalous_fraction": 0.0
+    },
+    {
+      "contamination": 0.005,
+      "train_anomalous_fraction": 0.005277044854881266,
+      "live_busy_score": 0.5352643955107972,
+      "live_quiet_score": 0.5030731271300111,
+      "live_busy_flagged_anomalous": false,
+      "live_quiet_flagged_anomalous": false,
+      "live_burst_mean_score": 0.5910368133987579,
+      "live_burst_anomalous_fraction": 0.0
+    },
+    {
+      "contamination": 0.01,
+      "train_anomalous_fraction": 0.010224274406332454,
+      "live_busy_score": 0.5352643955107972,
+      "live_quiet_score": 0.5030731271300111,
+      "live_busy_flagged_anomalous": false,
+      "live_quiet_flagged_anomalous": false,
+      "live_burst_mean_score": 0.5910368133987579,
+      "live_burst_anomalous_fraction": 0.0
+    },
+    {
+      "contamination": 0.02,
+      "train_anomalous_fraction": 0.020118733509234828,
+      "live_busy_score": 0.5352643955107972,
+      "live_quiet_score": 0.5030731271300111,
+      "live_busy_flagged_anomalous": false,
+      "live_quiet_flagged_anomalous": false,
+      "live_burst_mean_score": 0.5910368133987579,
+      "live_burst_anomalous_fraction": 0.5
+    },
+    {
+      "contamination": 0.05,
+      "train_anomalous_fraction": 0.05013192612137203,
+      "live_busy_score": 0.5352643955107972,
+      "live_quiet_score": 0.5030731271300111,
+      "live_busy_flagged_anomalous": false,
+      "live_quiet_flagged_anomalous": false,
+      "live_burst_mean_score": 0.5910368133987579,
+      "live_burst_anomalous_fraction": 0.9166666666666666
+    },
+    {
+      "contamination": 0.1,
+      "train_anomalous_fraction": 0.10026385224274406,
+      "live_busy_score": 0.5352643955107972,
+      "live_quiet_score": 0.5030731271300111,
+      "live_busy_flagged_anomalous": true,
+      "live_quiet_flagged_anomalous": false,
+      "live_burst_mean_score": 0.5910368133987579,
+      "live_burst_anomalous_fraction": 1.0
+    }
+  ],
+  "chosen_contamination": 0.1,
+  "live_telemetry_sensitivity": {
+    "live_busy_score": 0.5352643955107972,
+    "live_quiet_score": 0.5030731271300111,
+    "live_busy_flagged_anomalous": true,
+    "live_quiet_flagged_anomalous": false,
+    "live_burst_mean_score": 0.5910368133987579,
+    "live_burst_anomalous_fraction": 1.0
+  },
+  "held_out_separation": {
+    "overall": {
+      "n_benign": 758,
+      "n_ransomware": 4048,
+      "benign_anomalous_rate": 0.11477572559366754,
+      "ransomware_anomalous_rate": 0.14253952569169961
+    },
+    "offline_rich_entropy_available": {
+      "n_benign": 156,
+      "n_ransomware": 466,
+      "benign_anomalous_rate": 0.3974358974358974,
+      "ransomware_anomalous_rate": 0.7145922746781116
+    },
+    "live_telemetry_shaped_no_entropy": {
+      "n_benign": 602,
+      "n_ransomware": 3582,
+      "benign_anomalous_rate": 0.04152823920265781,
+      "ransomware_anomalous_rate": 0.06811836962590731
+    }
+  },
+  "feature_columns": [
+    "n_events",
+    "file_mod_rate",
+    "write_read_ratio",
+    "rename_rate",
+    "unique_extensions_touched",
+    "event_mask",
+    "entropy_score",
+    "encryption_rate",
+    "new_extension_rate",
+    "distinct_paths_touched"
+  ]
+}

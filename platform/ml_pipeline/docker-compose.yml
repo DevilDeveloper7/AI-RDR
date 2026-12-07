@@ -1,0 +1,211 @@
+# Runs on airdr-ml (10.20.0.66, provisioned via infra/opentofu-homelab
+# MR !10, bootstrapped via ansible-devops-staff MR !123). See
+# ml_pipeline/__init__.py for the architecture this implements.
+#
+# Horizontal scaling: `deploy.replicas` below is a Swarm-only field and is
+# IGNORED by plain `docker compose up` - scale ml-worker with:
+#   docker compose up -d --scale ml-worker=3
+# (kept as documentation of the intended steady-state replica count, not
+# as a working scaling mechanism under plain Compose).
+#
+# Required env vars (set via a .env file next to this compose file - never
+# commit real credentials into this repo, same convention every other
+# env-var-driven credential in backend/app.py already follows):
+#   IRDP_OPENSEARCH_HOST / _USER / _PASSWORD   - required; worker refuses
+#                                                  to start without this
+#                                                  (nowhere to write scored
+#                                                  detections otherwise).
+#   ARM_TRIGGER_URL                             - airdr-detect's base URL,
+#                                                  e.g. http://10.20.0.63:5000
+#                                                  (defaults to this if unset).
+#   PATHPREDICT_OPENSEARCH_HOST / _USER / _PASSWORD  - optional; PathPredict
+#                                                  forecasting no-ops without it.
+#   M2_BASE_URL                                 - optional; M2 enrichment
+#                                                  no-ops without it.
+#   VIRUSTOTAL_API_KEY / THREAT_INTEL_OPENSEARCH_HOST / _USER / _PASSWORD -
+#                                                  optional but NOT display-
+#                                                  only like M2/PathPredict -
+#                                                  fuse() reads this and it
+#                                                  can change risk_tier.
+#                                                  No-ops to NullThreatIntel
+#                                                  Client without it (same
+#                                                  degraded-mode convention),
+#                                                  but don't treat it as
+#                                                  optional-to-skip the way
+#                                                  M2/PathPredict genuinely are.
+#   ABUSE_CH_AUTH_KEY                             - the m4-threat-intel
+#                                                  service's own abuse.ch
+#                                                  Auth-Key (task "integrate
+#                                                  M4 threat-intel
+#                                                  enrichment", 2026-11-21).
+#                                                  M4_THREAT_INTEL_URL below
+#                                                  is fixed to the Docker-
+#                                                  network service name
+#                                                  (not a .env knob) since
+#                                                  it's not meaningfully
+#                                                  configurable - M4 only
+#                                                  ever runs as this same
+#                                                  compose stack's own
+#                                                  sibling service.
+#   AIRDR_SSH_USER / AIRDR_SSH_KEY_PATH          - optional; defaults match
+#                                                  backend.app's own
+#                                                  _default_controller().
+#   KAFKA_BOOTSTRAP                              - the airdr-kafka broker's
+#                                                  address (not a secret -
+#                                                  defaults to the real
+#                                                  deployed broker below).
+#                                                  Consumed by faust-app.
+services:
+  m4-threat-intel:
+    build:
+      context: ..
+      dockerfile: m4_threat_intel/Dockerfile
+    environment:
+      # Container-side name (left) is what m4_threat_intel/config.py
+      # actually reads (ABUSECH_AUTH_KEY, no underscore between "abuse"
+      # and "ch") - deliberately NOT the same spelling as the Infisical
+      # secret's own key name (right side, ABUSE_CH_AUTH_KEY) - caught
+      # live building this image: using the Infisical spelling on both
+      # sides left M4 silently running with no key configured at all
+      # (confirmed via /health reporting "missing" despite the env var
+      # genuinely being set, just under the wrong name).
+      ABUSECH_AUTH_KEY: "${ABUSE_CH_AUTH_KEY:?set in .env}"
+      # OTX deliberately not wired - abuse.ch alone already covers hash/
+      # IP/domain with concrete malicious verdicts; OTX is pure bonus
+      # context (capped below "malicious" on its own) and needs its own
+      # separate registration, not done as part of this task.
+      #
+      # M4_MOCK_PROVIDERS (added 2026-11-24, root/ai-rdr-backend#2) -
+      # NOT automatically passed through from .env like the others above
+      # (compose only interpolates a .env value into a `${VAR}` reference
+      # here, it doesn't forward the whole file) - must be listed
+      # explicitly like this to actually reach the container. Confirmed
+      # this homelab has no internet egress to abuse.ch at all, so M4's
+      # real provider can never succeed here; defaults to "0" (real mode)
+      # when unset, matching create_app()'s own `os.environ.get(...) ==
+      # "1"` check, so this stays a no-op everywhere else .env doesn't
+      # set it.
+      M4_MOCK_PROVIDERS: "${M4_MOCK_PROVIDERS:-0}"
+      M4_CACHE_PATH: /data/m4_cache.sqlite3
+      M4_HOST: "0.0.0.0"
+      M4_PORT: "5004"
+    volumes:
+      # The SQLite cache (m4_threat_intel/cache.py) - survives a
+      # container recreate, same reasoning faust-data already has below.
+      - m4-cache-data:/data
+    # Published 2026-12-02 (task "wire-threat-intel-into-honeyfile-
+    # fusion", live-deploy follow-up): ARM's honeyfile path
+    # (backend/app.py's _default_threat_intel_client(), on airdr-detect)
+    # needs to reach this service directly too, not just faust-app over
+    # the internal compose network. M4 still has no authentication of
+    # its own (its own app.py header comment says so explicitly), so
+    # host-level exposure is deliberately narrowed to airdr-detect's IP
+    # only via UFW (ansible-devops-staff's
+    # setup_airdr_ml_pipeline_firewall.yml), the same least-privilege
+    # posture the aggregator service's own published port already uses
+    # just below in this file.
+    ports:
+      - "5004:5004"
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    # AOF persistence - in-flight scoring-jobs/scoring-results survive a
+    # restart, same reasoning the plan's own "Reused utilities" section
+    # already gave for choosing Redis Streams over an in-memory-only queue.
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    restart: unless-stopped
+
+  aggregator:
+    build:
+      context: ..
+      dockerfile: ml_pipeline/Dockerfile
+    command: ["python", "-m", "ml_pipeline.aggregator.app"]
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      PORT: "8100"
+      AGG_IDLE_CLOSE_SECONDS: "${AGG_IDLE_CLOSE_SECONDS:-20}"
+      AGG_MAX_EVENTS: "${AGG_MAX_EVENTS:-500}"
+      AGG_MAX_WINDOW_SECONDS: "${AGG_MAX_WINDOW_SECONDS:-600}"
+      AGG_DEBOUNCE_SECONDS: "${AGG_DEBOUNCE_SECONDS:-1}"
+    ports:
+      - "8100:8100"
+    depends_on:
+      - redis
+    restart: unless-stopped
+
+  ml-worker:
+    build:
+      context: ..
+      dockerfile: ml_pipeline/Dockerfile
+    command: ["python", "-m", "ml_pipeline.worker.worker"]
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      WORKER_CONSUMER_GROUP: ml-workers
+      ARM_TRIGGER_URL: "${ARM_TRIGGER_URL:-http://10.20.0.63:5000}"
+      ARM_TRIGGER_VERIFY_SSL: "${ARM_TRIGGER_VERIFY_SSL:-false}"
+      IRDP_OPENSEARCH_HOST: "${IRDP_OPENSEARCH_HOST:?set in .env}"
+      IRDP_OPENSEARCH_USER: "${IRDP_OPENSEARCH_USER:?set in .env}"
+      IRDP_OPENSEARCH_PASSWORD: "${IRDP_OPENSEARCH_PASSWORD:?set in .env}"
+      IRDP_OPENSEARCH_PORT: "${IRDP_OPENSEARCH_PORT:-9200}"
+      PATHPREDICT_OPENSEARCH_HOST: "${PATHPREDICT_OPENSEARCH_HOST:-}"
+      PATHPREDICT_OPENSEARCH_USER: "${PATHPREDICT_OPENSEARCH_USER:-}"
+      PATHPREDICT_OPENSEARCH_PASSWORD: "${PATHPREDICT_OPENSEARCH_PASSWORD:-}"
+      M2_BASE_URL: "${M2_BASE_URL:-}"
+      VIRUSTOTAL_API_KEY: "${VIRUSTOTAL_API_KEY:-}"
+      THREAT_INTEL_OPENSEARCH_HOST: "${THREAT_INTEL_OPENSEARCH_HOST:-}"
+      THREAT_INTEL_OPENSEARCH_USER: "${THREAT_INTEL_OPENSEARCH_USER:-}"
+      THREAT_INTEL_OPENSEARCH_PASSWORD: "${THREAT_INTEL_OPENSEARCH_PASSWORD:-}"
+      THREAT_INTEL_OPENSEARCH_PORT: "${THREAT_INTEL_OPENSEARCH_PORT:-9200}"
+      AIRDR_SSH_USER: "${AIRDR_SSH_USER:-ansible-user}"
+      AIRDR_SSH_KEY_PATH: "${AIRDR_SSH_KEY_PATH:-~/.ssh/id_ed25519}"
+    depends_on:
+      - redis
+    restart: unless-stopped
+
+  faust-app:
+    build:
+      context: ..
+      dockerfile: ml_pipeline/Dockerfile
+    # Faust's own CLI entry point, via `App.main()` (ml_pipeline/faust_app/
+    # app.py's own `if __name__ == "__main__"` block) - same as running
+    # `faust -A ml_pipeline.faust_app.app worker`.
+    command: ["python", "-m", "ml_pipeline.faust_app.app", "worker", "-l", "info"]
+    environment:
+      KAFKA_BOOTSTRAP: "${KAFKA_BOOTSTRAP:-10.20.0.67:9092}"
+      ARM_TRIGGER_URL: "${ARM_TRIGGER_URL:-http://10.20.0.63:5000}"
+      VIRUSTOTAL_API_KEY: "${VIRUSTOTAL_API_KEY:-}"
+      THREAT_INTEL_OPENSEARCH_HOST: "${THREAT_INTEL_OPENSEARCH_HOST:-}"
+      THREAT_INTEL_OPENSEARCH_USER: "${THREAT_INTEL_OPENSEARCH_USER:-}"
+      THREAT_INTEL_OPENSEARCH_PASSWORD: "${THREAT_INTEL_OPENSEARCH_PASSWORD:-}"
+      THREAT_INTEL_OPENSEARCH_PORT: "${THREAT_INTEL_OPENSEARCH_PORT:-9200}"
+      # backend/ml_scoring.py's own _ml_disabled() reads this directly
+      # (same os.environ.get(..., "0") == "1" convention as arm.py's
+      # FAST_FREEZE_ENABLED) - never defaulted to "1" here, so a normal
+      # `docker compose up` with no .env entry behaves exactly as before
+      # this var existed.
+      AIRDR_ML_DISABLED: "${AIRDR_ML_DISABLED:-0}"
+      # Preferred over VIRUSTOTAL_API_KEY above when set - see
+      # build_threat_intel_client()'s own docstring (ml_pipeline/worker/
+      # worker.py). Fixed to the compose service name, not a .env knob -
+      # M4 only ever runs as this stack's own sibling service.
+      M4_THREAT_INTEL_URL: "http://m4-threat-intel:5004"
+    volumes:
+      # entity_windows' RocksDB state (app.py's own `datadir=` setting) -
+      # survives a container recreate instead of living in the image's
+      # own throwaway layer.
+      - faust-data:/app/faust-data
+    depends_on:
+      - m4-threat-intel
+    # Generous grace period before SIGKILL on stop/recreate - plan doc's
+    # own clean-shutdown note: flushing is volume-based, not time-based,
+    # so a routine redeploy shouldn't risk losing in-flight window state.
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+volumes:
+  redis-data:
+  faust-data:
+  m4-cache-data:
