@@ -351,9 +351,8 @@ airdr-target container │                                           ▼
   Arch.
 - Docker Engine 24+ with the Compose v2 plugin.
 - 4 CPU cores and 8 GB RAM free (OpenSearch takes 1 GB heap, the ML pipeline about 1.5 GB).
-- About 15 GB of free disk: roughly 6 GB of images, up to about 5 GB of Kafka data, and the
-  shared Falco event file, which grows by about 35 MB a minute while Falco runs
-  (`docker compose down -v` removes it).
+- About 10 GB of free disk: roughly 6 GB of images plus Kafka data (capped at 256 MB per
+  topic) and Falco's event file (rotated above 100 MB, like the lab).
 - Free ports on localhost: 3000 (dashboard), 5000 (API), 9200 (OpenSearch).
 - OpenSearch needs `vm.max_map_count` of at least 262144:
 
@@ -434,9 +433,9 @@ and the script says so. On **Response Actions** the analyst can undo the freeze
 
 To see the ML path contain a process on its own, run the demo with `--system-python`.
 It then runs from `/usr/bin/python3`, which the fast watcher deliberately ignores, and ARM
-freezes it over SSH once Faust flags it. That takes about a minute, while the demo finishes
-all 1,200 files in about 61 s: in our runs it was frozen at 56 s with 1,086 files done, or
-finished first. That gap is why the fast path exists.
+freezes it over SSH once Faust flags it: in our runs after about 35 s, with 693 of the
+1,200 files already "encrypted", against 1–2 s and about 20 files with the fast watcher.
+That gap is why the fast path exists.
 
 If you recreate `airdr-target`, wait about 45 seconds before running the demo: Falco needs
 a moment to learn about the new container.
@@ -461,14 +460,15 @@ curl -sk -u "admin:$OPENSEARCH_ADMIN_PASSWORD" \
 | Secrets come from Infisical | Secrets come from `docker/.env` (git-ignored) |
 | VM snapshots (PB-01) | No Proxmox, so the snapshot step cannot succeed |
 
-Falco reports only the first matching rule for each event, in load order. The compose file
-mounts the rule files with numeric prefixes so that the specific ransomware and honeyfile
-rules load before the broad M2 telemetry rule.
+The Falco rules, Kafka topic layout (one partition per topic, compacted Faust changelog),
+Faust settings and the event-file rotation policy are the ones the live lab runs. The lab's
+ML host also runs an aggregator, Redis and an ML worker from the older Wazuh-based scoring
+path; the Falco pipeline does not use them, so they are not included here.
 
 ### D5. Stop and reset
 
 ```bash
-docker compose stop falco faust-app   # pause telemetry (stops disk growth), keep everything else
+docker compose stop falco faust-app   # pause telemetry, keep everything else
 docker compose stop                   # stop everything, keep the data
 docker compose down -v                # remove containers and all data (indices, topics, keys, event file)
 ```
@@ -488,6 +488,6 @@ docker compose down -v                # remove containers and all data (indices,
 | Optional M2 second opinion | Train or download an M2 artifact, run `ai-rdr-m2-api` from `m2/` (see `m2/README.md`), and set `M2_BASE_URL` in the backend's environment |
 | Docker: `opensearch` exits right after start | `vm.max_map_count` is too low (see D1), or the admin password in `.env` is too weak |
 | Docker: demo finishes `NOT contained` | Falco had not yet picked up a freshly (re)created target container. Wait 45 s and run the demo again; check `docker compose logs falco` for `airdr-target` events |
-| Docker: demo says `not corroborated yet` | Faust is behind on the event stream (it processes the dense telemetry more slowly than Falco produces it, especially right after a restart). The process stays frozen; the confirmation arrives later on the dashboard. Check the lag with `docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group airdr-faust` |
-| Docker: disk filling up | Stop telemetry with `docker compose stop falco faust-app`, or reset with `docker compose down -v` (see D1 for sizes) |
+| Docker: demo says `not corroborated yet` | Faust is behind on the event stream (usually right after a restart, while it restores its table). The process stays frozen; the confirmation arrives later on the dashboard. Check the lag with `docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group airdr-faust` |
+| Docker: disk filling up | Check `docker system df`: repeated `--build` runs leave old image layers behind (`docker image prune` removes them). Reset the lab's data with `docker compose down -v` |
 | Docker: `falco` fails to start | The host kernel lacks BTF or is older than 5.8, or the host is not Linux |

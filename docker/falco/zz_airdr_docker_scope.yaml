@@ -19,10 +19,6 @@
   condition: and container.image.repository = "airdr-target"
   override:
     condition: append
-- rule: AIRDR M2 dense syscall telemetry
-  condition: and container.image.repository = "airdr-target"
-  override:
-    condition: append
 - rule: AIRDR Honeyfile access
   condition: and container.image.repository = "airdr-target"
   override:

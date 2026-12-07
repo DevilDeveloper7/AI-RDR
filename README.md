@@ -178,9 +178,12 @@ dashboard build and an Ansible syntax check on every push and pull request.
 
 - **Fast local containment:** in the VM lab the watcher froze a mass-encrypting process
   about 0.8 s after its first suspicious event. In the Docker lab the demo process is
-  frozen 3–4 s after it starts, including the decoy phase that runs first.
+  frozen 1–4 s after it starts (17–70 of its 1,200 files touched), including the decoy
+  phase that runs first.
 - **ML corroboration:** in the Docker runs, the model confirmed the frozen process and
-  ARM terminated it 24–52 s after the demo started.
+  ARM terminated it 24–61 s after the demo started. On its own, the ML path stops the
+  same process after about 35 s, when more than half of its files are already gone,
+  which is why the fast path exists.
 - **Safety:** the watcher never freezes programs installed in system directories, and
   known infrastructure is excluded in the Falco rules. A freeze without ML confirmation
   is held for an analyst, never killed automatically.
