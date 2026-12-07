@@ -164,6 +164,9 @@
           # terminate_process(): no reverse — SDD marks this non-reversible
           Cmnd_Alias ARM_KILL = /usr/bin/kill -9 *
 
+          # freeze_process()/unfreeze_process(): SIGSTOP / SIGCONT
+          Cmnd_Alias ARM_FREEZE = /usr/bin/kill -STOP *, /usr/bin/kill -CONT *
+
           # hash_process_binary(): reads the live process's own binary for
           # a threat-intel hash lookup - read-only, scoped to exactly
           # /proc/<pid>/exe, never a general sha256sum.
@@ -202,7 +205,7 @@
               /usr/bin/chmod 0640 {{ honeyfile_dirs[1] }}/*, \
               /usr/bin/rm -f {{ honeyfile_dirs[1] }}/*
 
-          {{ arm_executor_user }} ALL=(root) NOPASSWD: ARM_ISOLATE, ARM_BLOCK_IP, ARM_BLOCKLIST, ARM_POLICY, ARM_KILL, ARM_HASH, ARM_QUARANTINE, ARM_LOCK, ARM_SNAPSHOT, ARM_HONEYFILE
+          {{ arm_executor_user }} ALL=(root) NOPASSWD: ARM_ISOLATE, ARM_BLOCK_IP, ARM_BLOCKLIST, ARM_POLICY, ARM_KILL, ARM_FREEZE, ARM_HASH, ARM_QUARANTINE, ARM_LOCK, ARM_SNAPSHOT, ARM_HONEYFILE
         validate: "visudo -cf %s"
 
     - name: Write the Infisical push script (private key never touches this playbook's own stdout/log)
@@ -305,7 +308,7 @@
         msg:
           arm_executor_user: "{{ arm_executor_user }}"
           sudoers_file: "/etc/sudoers.d/{{ arm_executor_user }}"
-          sudoers_scope: "ARM_ISOLATE, ARM_BLOCK_IP, ARM_BLOCKLIST, ARM_POLICY, ARM_KILL, ARM_HASH, ARM_QUARANTINE, ARM_LOCK, ARM_SNAPSHOT, ARM_HONEYFILE (see the file itself for exact commands)"
+          sudoers_scope: "ARM_ISOLATE, ARM_BLOCK_IP, ARM_BLOCKLIST, ARM_POLICY, ARM_KILL, ARM_FREEZE, ARM_HASH, ARM_QUARANTINE, ARM_LOCK, ARM_SNAPSHOT, ARM_HONEYFILE (see the file itself for exact commands)"
           infisical_path: "{{ infisical_secret_path }}"
           infisical_push_status: "success"
 

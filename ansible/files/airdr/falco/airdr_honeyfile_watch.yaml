@@ -1,0 +1,46 @@
+# AIRDR honeyfile watch rule. Defines its own copy of the
+# airdr_known_infra_proc macro (identical to the one in
+# airdr_ransomware_pattern.yaml) so it does not depend on rules.d
+# load order.
+#
+# fd.name is NULL for rename-family syscalls, which is the only
+# operation ransomware typically performs on a decoy (append a
+# ransom extension). Rename events carry the paths as
+# evt.arg.oldpath / evt.arg.newpath instead, so the condition
+# checks both, and the output carries fd.name (open/unlink) and
+# oldpath/newpath (rename) so output_fields always has the real
+# path for the M3 watcher to correlate against.
+- macro: airdr_known_infra_proc
+  condition: >
+    proc.name in (wazuh-syscheckd, wazuh-agentd, wazuh-execd,
+    wazuh-logcollector, wazuh-modulesd, zeek, postgres,
+    xtables-nft-multi, xtables-legacy-multi)
+
+- macro: airdr_honeyfile_path
+  condition: >
+    (fd.name startswith /srv/finance/ or fd.name startswith /srv/records/ or
+     evt.arg.oldpath startswith /srv/finance/ or evt.arg.oldpath startswith /srv/records/ or
+     evt.arg.newpath startswith /srv/finance/ or evt.arg.newpath startswith /srv/records/)
+
+- rule: AIRDR Honeyfile access
+  desc: >
+    Any open, delete, or rename touching one of this host's
+    seeded honeyfile decoys (/srv/finance/*, /srv/records/*) -
+    these paths exist ONLY as bait, so any access by anything
+    other than known-infra tooling is itself the detection,
+    independent of the broad, unscoped rules in
+    airdr_ransomware_pattern.yaml. MITRE ATT&CK T1486.
+  condition: >
+    (evt.type in (open, openat, unlink, unlinkat, rename, renameat, renameat2)) and
+    airdr_honeyfile_path and
+    not airdr_known_infra_proc
+  output: >
+    AIRDR honeyfile touch
+    (audit.key=airdr_honeyfile_access
+    audit.exe=%proc.exe audit.pid=%proc.pid
+    file.name=%fd.name oldpath=%evt.arg.oldpath
+    newpath=%evt.arg.newpath proc.cmdline=%proc.cmdline
+    proc.pname=%proc.pname)
+  priority: CRITICAL
+  source: syscall
+  tags: [airdr, honeyfile, ransomware]
