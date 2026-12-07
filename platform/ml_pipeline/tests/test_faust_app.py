@@ -160,7 +160,12 @@ def test_score_window_produces_one_detection_with_real_score(monkeypatch: pytest
     fused["ml_detection"] = expected[0]
     real_payload = _arm_payload(fused)
     real_payload["source"] = "faust_stream"
-    assert detection.trigger_payload == real_payload
+    # score_window() also carries the window's process name so the ARM
+    # containment case can show it; the backend helper has no process
+    # context, so compare that field separately.
+    payload = dict(detection.trigger_payload)
+    assert payload.pop("process_name") == "bash"
+    assert payload == real_payload
 
 
 def test_score_window_noop_on_empty_events(monkeypatch: pytest.MonkeyPatch) -> None:
