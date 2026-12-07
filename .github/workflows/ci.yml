@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  platform-python:
+    name: Platform tests (Python)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: platform
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+          cache-dependency-path: |
+            platform/backend/requirements.txt
+            platform/ml_pipeline/requirements.txt
+            platform/ml_pipeline/faust_app/requirements.txt
+            platform/m4_threat_intel/requirements.txt
+      - name: Install dependencies
+        run: |
+          pip install -r backend/requirements.txt -r ml_pipeline/requirements.txt -r ml_pipeline/faust_app/requirements.txt -r m4_threat_intel/requirements.txt pytest
+      - name: Run tests
+        run: python -m pytest -q backend pipeline ml_pipeline m4_threat_intel
+
+  dashboard:
+    name: Dashboard build (TypeScript)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: platform/dashboard
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: platform/dashboard/package-lock.json
+      - run: npm ci
+      - run: npm run build
+
+  ansible:
+    name: Ansible syntax check
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ansible
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ansible-core && ansible-galaxy collection install -r requirements.yml
+      - run: ansible-playbook --syntax-check -i inventory/hosts.example.yml site.yml
