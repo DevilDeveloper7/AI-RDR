@@ -1,7 +1,7 @@
 # AI-RDR protected endpoint for the Docker Compose lab: the equivalent of
 # the lab's airdr-target VM. Runs sshd (for ARM containment over SSH, as the
-# least-privilege arm-executor user), the M3 honeyfile watcher and the
-# decoy files. Falco watches it from the host.
+# least-privilege arm-executor user), the M3 honeyfile watcher, the fast
+# local watcher and the decoy files. Falco watches it from the host.
 # Build context: the repository root.
 FROM ubuntu:22.04
 
@@ -32,6 +32,10 @@ RUN mkdir -p /srv/finance /srv/records \
 # M3 honeyfile watcher: the team's M3 module plus the production entrypoint.
 COPY m3/decoy_registry.py m3/m3_checkpoint3.py /opt/airdr-m3-honeyfile/
 COPY ansible/files/airdr/m3_honeyfile/run_m3_watcher.py ansible/files/airdr/m3_honeyfile/inotify_simple.py /opt/airdr-m3-honeyfile/
+
+# Fast local watcher: the lab's sub-second containment path. Tails Falco's
+# event file (shared volume) and freezes a bursting process with SIGSTOP.
+COPY ansible/files/airdr/fast_local_watcher/run_fast_local_watcher.py ansible/files/airdr/fast_local_watcher/airdr_containment.py ansible/files/airdr/falco_forwarder/falco_file_tail.py /opt/airdr-fast-local-watcher/
 
 # Safe mock-ransomware test script (renames/rewrites only inside /srv).
 COPY ansible/files/airdr/testing/mock_ransomware_behavior.py ansible/files/airdr/testing/honeyfile_registry.json docker/scripts/attack_demo.sh /opt/airdr-test/

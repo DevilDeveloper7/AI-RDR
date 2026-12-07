@@ -101,7 +101,13 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
-      KAFKA_LOG_RETENTION_HOURS: "24"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      # Falco's dense telemetry is tens of MB per minute: keep at most
+      # 256 MiB per partition (about 2.3 GiB in total) or 6 hours.
+      KAFKA_LOG_RETENTION_HOURS: "6"
+      KAFKA_LOG_RETENTION_BYTES: "268435456"
+      KAFKA_LOG_SEGMENT_BYTES: "67108864"
+      KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS: "30000"
       # Faust stores each process window (up to 1000 events) as one changelog
       # message; allow up to 10 MiB, matching Faust's producer_max_request_size.
       KAFKA_MESSAGE_MAX_BYTES: "10485760"
@@ -125,6 +131,17 @@ services:
         T=/opt/kafka/bin/kafka-topics.sh
         $$T --bootstrap-server kafka:9092 --create --if-not-exists --topic falco-events --partitions 6 --replication-factor 1
         $$T --bootstrap-server kafka:9092 --create --if-not-exists --topic detections --partitions 3 --replication-factor 1
+        # Faust's windowed-table changelog: every event rewrites its process's
+        # whole window, so it must be compacted (only the latest value per key
+        # matters) and size-capped (128 MiB x 8 partitions; 8 is Faust's default
+        # topic_partitions), or it grows by about 1 GB a minute. The compaction
+        # settings match ansible/playbooks/50_ml/deploy_ml_pipeline.yml; the size
+        # cap is added for single-machine use.
+        $$T --bootstrap-server kafka:9092 --create --if-not-exists --topic airdr-faust-entity-windows-changelog \
+            --partitions 8 --replication-factor 1 \
+            --config cleanup.policy=compact,delete --config retention.bytes=134217728 \
+            --config segment.bytes=33554432 --config segment.ms=60000 \
+            --config min.cleanable.dirty.ratio=0.1 --config max.message.bytes=10485760
         echo "Kafka topics ready"
     depends_on:
       kafka: { condition: service_healthy }
@@ -192,6 +209,7 @@ services:
       AIRDR_KAFKA_PROBE_PORT: "9092"
       AIRDR_SSH_USER: arm-executor
       AIRDR_SSH_KEY_PATH: /run/airdr-keys/id_ed25519
+      LOCAL_FAST_FREEZE_ENABLED: "1"   # accept freeze reports from the fast local watcher
     volumes:
       - arm-keys:/run/airdr-keys:ro
     ports:
@@ -222,11 +240,20 @@ services:
     hostname: airdr-target
     environment:
       ARM_TRIGGER_URL: http://backend:5000/api/arm/trigger
+      # Fast local watcher: tails Falco's event file and freezes a bursting
+      # process itself (SIGSTOP) in about a second, then reports to ARM.
+      LOCAL_FAST_FREEZE_ENABLED: "1"
+      CONTAINMENT_LAYERS: signal
+      FALCO_EVENT_SOURCE: file
+      FALCO_EVENTS_FILE: /var/log/falco/falco_events.json
+      ARM_FAST_FREEZE_URL: http://backend:5000/api/arm/fast_freeze
+      AIRDR_FALCO_PID_FIELD: proc.vpid
     cap_add:
       - NET_ADMIN            # ARM isolate_host / block_ip (iptables)
       - LINUX_IMMUTABLE      # ARM lock_directory (chattr +i)
     volumes:
       - arm-keys:/run/airdr-keys:ro
+      - falco-log:/var/log/falco:ro
     depends_on:
       keygen: { condition: service_completed_successfully }
     restart: unless-stopped
@@ -259,9 +286,14 @@ services:
       - /proc:/host/proc:ro
       - /etc:/host/etc:ro
       - ./falco/airdr.yaml:/etc/falco/config.d/zz-airdr.yaml:ro
-      - ../ansible/files/airdr/falco/airdr_ransomware_pattern.yaml:/etc/falco/rules.d/airdr_ransomware_pattern.yaml:ro
-      - ../ansible/files/airdr/falco/airdr_m2_dense_telemetry.yaml:/etc/falco/rules.d/airdr_m2_dense_telemetry.yaml:ro
-      - ../ansible/files/airdr/falco/airdr_honeyfile_watch.yaml:/etc/falco/rules.d/airdr_honeyfile_watch.yaml:ro
+      - falco-log:/var/log/falco
+      # Falco reports only the FIRST matching rule per event (rule_matching:
+      # first), in load order (alphabetical in rules.d). The numeric prefixes
+      # keep the specific rules ahead of the broad M2 telemetry rule, so file
+      # events carry the rule names the fast watcher and Faust key on.
+      - ../ansible/files/airdr/falco/airdr_honeyfile_watch.yaml:/etc/falco/rules.d/10_airdr_honeyfile_watch.yaml:ro
+      - ../ansible/files/airdr/falco/airdr_ransomware_pattern.yaml:/etc/falco/rules.d/20_airdr_ransomware_pattern.yaml:ro
+      - ../ansible/files/airdr/falco/airdr_m2_dense_telemetry.yaml:/etc/falco/rules.d/30_airdr_m2_dense_telemetry.yaml:ro
       - ./falco/zz_airdr_docker_scope.yaml:/etc/falco/rules.d/zz_airdr_docker_scope.yaml:ro
     depends_on:
       falcosidekick: { condition: service_started }
@@ -274,3 +306,4 @@ volumes:
   m4-cache:
   faust-data:
   arm-keys:
+  falco-log:
