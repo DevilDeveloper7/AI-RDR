@@ -50,6 +50,11 @@ _apply_faust_window_close_patch()
 # ---------------------------------------------------------------------------
 
 KAFKA_BOOTSTRAP = os.environ.get("KAFKA_BOOTSTRAP", "localhost:9092")
+# Which Falco field identifies the process. "proc.pid" (host PID namespace)
+# on a real host. The Docker Compose lab watches a container, where
+# containment runs inside the container's own PID namespace, so it sets
+# this to "proc.vpid" (Falco adds it via append_output).
+FALCO_PID_FIELD = os.environ.get("AIRDR_FALCO_PID_FIELD", "proc.pid")
 
 # Kafka tuning section of the redesign plan doc's own "Consumer side -
 # Faust/aiokafka" subsection - every value below is one of those named
@@ -304,7 +309,7 @@ def _entity_key(event: FalcoEvent) -> Tuple[str, int]:
     example always carries `proc.pid`) case where a Falco event is missing
     it entirely, so a malformed event still gets a stable, non-None key
     instead of crashing the whole consumer."""
-    pid = event.output_fields.get("proc.pid")
+    pid = event.output_fields.get(FALCO_PID_FIELD)
     return (event.hostname, int(pid) if pid is not None else -1)
 
 
@@ -382,7 +387,7 @@ def _falco_event_to_raw_event(event: FalcoEvent) -> RawEvent:
     window over one unrecognized record).
     """
     output_fields = event.output_fields or {}
-    pid = output_fields.get("proc.pid")
+    pid = output_fields.get(FALCO_PID_FIELD)
     process_id = int(pid) if pid is not None else None
     process_name = output_fields.get("proc.pname")
 

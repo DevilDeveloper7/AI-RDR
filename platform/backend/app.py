@@ -842,6 +842,10 @@ def create_app(
         m4_url=os.environ.get("M4_THREAT_INTEL_URL"),
         kafka_host=os.environ.get("AIRDR_KAFKA_HOST", "10.20.0.67"),
         kafka_port=int(os.environ.get("AIRDR_KAFKA_PORT", "9092")),
+        # Port used to check that the Kafka host is up: SSH in the lab (the
+        # broker port is firewalled from this host); the broker port itself
+        # in the Docker Compose lab, where the broker container has no SSH.
+        kafka_ssh_port=int(os.environ.get("AIRDR_KAFKA_PROBE_PORT", "22")),
     )
 
     # Hosts panel (new - real liveness gap found 2026-11-07: nothing
