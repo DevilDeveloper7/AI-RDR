@@ -1,0 +1,247 @@
+---
+# AI-RDR - Falco JSON output -> Falcosidekick sidecar -> Kafka.
+#
+# Part 1 switches Falco to structured JSON (json_include_output_property so
+# output_fields are present on every event) and enables http_output pointed
+# at a local Falcosidekick sidecar (http://localhost:2801/).
+# Part 2 runs Falcosidekick as a Docker container (bound to 127.0.0.1 only)
+# that republishes each event onto the `falco-events` Kafka topic - the event
+# contract the Faust ML pipeline consumes. Only NOTICE and above are
+# forwarded, matching the priorities of the AIRDR rules.
+#
+# Falcosidekick is a container rather than a .deb because Docker is already
+# present on every lab host. airdr-target's egress firewall blocks Docker Hub,
+# so the image is loaded from a tarball first:
+#   ansible-playbook ... playbooks/40_target/mirror_falcosidekick_image.yml
+#
+# setup_airdr_falco_fast_output_path.yml (run afterwards) moves the HTTP hop
+# off Falco's own output worker; this playbook still sets up the sidecar
+# that path forwards to.
+#
+# Requires: kafka_bootstrap_servers (defaults to airdr-kafka:9092 in
+# inventory/group_vars/all.yml); the broker from 20_kafka must exist.
+#
+# Usage:
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/40_target/setup_airdr_falco_json_and_falcosidekick.yml
+
+- name: "Part 1: flip Falco's output on airdr-target to JSON + http_output (sidecar-bound)"
+  hosts: airdr-target
+  become: true
+  gather_facts: false
+
+  tasks:
+    - name: "Fail fast: kafka_bootstrap_servers is required"
+      ansible.builtin.assert:
+        that: kafka_bootstrap_servers is defined and kafka_bootstrap_servers | length > 0
+        fail_msg: >-
+          kafka_bootstrap_servers=<ip>:9092 is required (inventory/group_vars/all.yml
+          or -e). The broker is provisioned by 20_kafka/setup_airdr_kafka_broker.yml.
+
+    - name: Enable Falco's JSON output
+      ansible.builtin.lineinfile:
+        path: /etc/falco/falco.yaml
+        regexp: "^json_output:"
+        line: "json_output: true"
+      register: json_output_edit
+
+    - name: Ensure json_include_output_property is set (the pipeline needs output_fields on every event)
+      ansible.builtin.lineinfile:
+        path: /etc/falco/falco.yaml
+        regexp: "^json_include_output_property:"
+        line: "json_include_output_property: true"
+        insertafter: "^json_output:"
+      register: json_include_edit
+
+    # A second top-level http_output: key makes falco.yaml fail Falco's schema
+    # validation and the override is silently ignored, so never append one -
+    # remove any earlier appended block and edit the stock stanza in place.
+    - name: Remove any previously appended http_output block
+      ansible.builtin.blockinfile:
+        path: /etc/falco/falco.yaml
+        marker: "# {mark} ANSIBLE MANAGED BLOCK: airdr track2 http_output"
+        block: ""
+        state: absent
+      register: http_output_block_removed
+
+    # NOT ansible.builtin.lineinfile with a bare `^  enabled: false$`
+    # regexp - this stock file has multiple output stanzas
+    # (program_output, grpc, webserver, syslog_output, ...) that share
+    # that exact same two-space-indented "enabled: false" line, and
+    # lineinfile's regexp matching isn't scoped to "only within the
+    # http_output stanza" - it would silently touch whichever one it
+    # happens to match first, not necessarily http_output's own. Matching
+    # the full multi-line stock stanza text keeps this edit scoped to
+    # exactly the one block.
+    - name: "Enable http_output in place, on the file's own single stock stanza (enabled false->true, url -> the sidecar)"
+      ansible.builtin.replace:
+        path: /etc/falco/falco.yaml
+        regexp: |-
+          http_output:
+            # -- Enable sending alerts to an HTTP endpoint or webhook.
+            enabled: false
+            # -- URL of the remote server to send the alerts to.
+            url: ""
+        replace: |-
+          http_output:
+            # -- Enable sending alerts to an HTTP endpoint or webhook.
+            enabled: true
+            # -- URL of the remote server to send the alerts to.
+            url: "http://localhost:2801/"
+      register: http_output_stanza_edit
+
+    - name: http_output_edit (combined changed-flag, same name the restart condition below already checks)
+      ansible.builtin.set_fact:
+        http_output_edit:
+          changed: "{{ http_output_block_removed.changed or http_output_stanza_edit.changed }}"
+
+    - name: Restart Falco to pick up the output config change
+      ansible.builtin.systemd:
+        name: falco
+        state: restarted
+        daemon_reload: true
+      when: json_output_edit.changed or json_include_edit.changed or http_output_edit.changed
+
+    - name: Wait for Falco to finish reloading its eBPF probe
+      ansible.builtin.wait_for:
+        timeout: 5
+      when: json_output_edit.changed or json_include_edit.changed or http_output_edit.changed
+
+    - name: Confirm Falco is actually active after the restart (not crash-looping)
+      ansible.builtin.command: systemctl is-active falco
+      register: falco_active
+      changed_when: false
+      failed_when: false
+
+    - name: Fail loudly if Falco isn't active
+      ansible.builtin.assert:
+        that: falco_active.stdout == "active"
+        fail_msg: "Falco is not active after the json_output/http_output change - check `journalctl -u falco` before going any further."
+
+- name: "Part 2: deploy Falcosidekick as a Docker sidecar on airdr-target (Kafka output)"
+  hosts: airdr-target
+  become: true
+  gather_facts: false
+
+  vars:
+    falcosidekick_dir: /opt/airdr-falcosidekick
+    falcosidekick_image: "falcosidekick:2.35.1"
+    # Producer-side Kafka settings (keep in step with the broker/consumer
+    # tuning in setup_airdr_kafka_broker.yml and the Faust app).
+    falco_kafka_topic: "falco-events"
+    falco_kafka_topiccreation: "false"
+    # "ONE", not "1" - per Falcosidekick's own source (outputs/kafka.go): the required-acks string is parsed via
+    # strings.ToUpper then matched against the literal strings "ALL"/
+    # "ONE"/"NONE" only. Any other value (including the numeric-looking
+    # "1") hits the switch's default case, logs "unsupported required
+    # ACKs", and leaves Kafka entirely out of Enabled Outputs - every
+    # alert gets silently dropped with nowhere to go, no error visible
+    # anywhere else in the pipeline.
+    falco_kafka_requiredacks: "ONE"
+    falco_kafka_compression: "LZ4"
+    falco_kafka_async: "false"
+    # Only forward Notice/Critical+ to Kafka, matching the AIRDR rules'
+    # priorities (CRITICAL and NOTICE).
+    falco_kafka_minimumpriority: "notice"
+
+  tasks:
+    - name: "Fail fast: kafka_bootstrap_servers is required (same gate as Part 1)"
+      ansible.builtin.assert:
+        that: kafka_bootstrap_servers is defined and kafka_bootstrap_servers | length > 0
+        fail_msg: >-
+          kafka_bootstrap_servers=<ip>:9092 is required (inventory/group_vars/all.yml
+          or -e). The broker is provisioned by 20_kafka/setup_airdr_kafka_broker.yml.
+
+    - name: Confirm docker compose is available (installed by 00_base)
+      ansible.builtin.command: docker compose version
+      register: compose_version
+      changed_when: false
+
+    - name: Confirm the mirrored Falcosidekick image is present (run mirror_falcosidekick_image.yml first if this fails)
+      ansible.builtin.command: docker images -q {{ falcosidekick_image }}
+      register: image_present
+      changed_when: false
+      failed_when: image_present.stdout | trim | length == 0
+
+    - name: Create the Falcosidekick control directory
+      ansible.builtin.file:
+        path: "{{ falcosidekick_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0750"
+
+    - name: Write the Falcosidekick docker-compose file
+      ansible.builtin.copy:
+        dest: "{{ falcosidekick_dir }}/docker-compose.yml"
+        owner: root
+        group: root
+        mode: "0640"
+        content: |
+          # AI-RDR Falcosidekick sidecar. Receives Falco's JSON events on
+          # localhost:2801 and republishes each one onto the `falco-events`
+          # Kafka topic.
+          services:
+            falcosidekick:
+              image: {{ falcosidekick_image }}
+              # Loaded via mirror_falcosidekick_image.yml - airdr-target's
+              # egress firewall deliberately blocks Docker Hub.
+              pull_policy: never
+              container_name: airdr-falcosidekick
+              restart: unless-stopped
+              ports:
+                # Bound to loopback only - Falco's own http_output.url
+                # targets http://localhost:2801/, nothing outside this
+                # host ever needs to reach this port. No firewall rule
+                # needed either way.
+                - "127.0.0.1:2801:2801"
+              environment:
+                KAFKA_HOSTPORT: "{{ kafka_bootstrap_servers }}"
+                KAFKA_TOPIC: "{{ falco_kafka_topic }}"
+                KAFKA_TOPICCREATION: "{{ falco_kafka_topiccreation }}"
+                KAFKA_REQUIREDACKS: "{{ falco_kafka_requiredacks }}"
+                KAFKA_COMPRESSION: "{{ falco_kafka_compression }}"
+                KAFKA_ASYNC: "{{ falco_kafka_async }}"
+                KAFKA_MINIMUMPRIORITY: "{{ falco_kafka_minimumpriority }}"
+              networks:
+                - falcosidekick-internal
+
+          networks:
+            falcosidekick-internal:
+              driver: bridge
+      register: compose_file
+
+    - name: Start (or restart, on a config change) the Falcosidekick sidecar
+      ansible.builtin.command: docker compose -f {{ falcosidekick_dir }}/docker-compose.yml up -d {{ '--force-recreate' if compose_file.changed else '' }}
+      args:
+        chdir: "{{ falcosidekick_dir }}"
+      register: compose_up
+      changed_when: "'Started' in compose_up.stdout or 'Created' in compose_up.stdout or 'Running' in compose_up.stdout or 'Recreated' in compose_up.stdout"
+
+    - name: Wait a moment for the container to come up
+      ansible.builtin.wait_for:
+        timeout: 5
+
+    - name: Confirm the Falcosidekick container is actually running (not crash-looping on a bad config)
+      ansible.builtin.command: docker inspect -f "{{ '{{.State.Running}}' }}" airdr-falcosidekick
+      register: falcosidekick_running
+      changed_when: false
+      failed_when: false
+
+    - name: Fail loudly if Falcosidekick isn't running
+      ansible.builtin.assert:
+        that: falcosidekick_running.stdout | trim == "true"
+        fail_msg: >-
+          airdr-falcosidekick container is not running - check
+          `docker logs airdr-falcosidekick` (common cause at this stage:
+          kafka_bootstrap_servers points at a broker that isn't up).
+
+    - name: Report
+      ansible.builtin.debug:
+        msg:
+          falco_output: "json_output+http_output enabled, pointed at http://localhost:2801/"
+          falcosidekick_kafka_target: "{{ kafka_bootstrap_servers }} topic={{ falco_kafka_topic }}"
+          falcosidekick_container_running: "{{ falcosidekick_running.stdout | trim }}"
+          next_step: >-
+            End-to-end check: write and delete a file on airdr-target and
+            confirm the event lands on the falco-events topic, e.g.
+            `kcat -C -b {{ kafka_bootstrap_servers }} -t falco-events`.

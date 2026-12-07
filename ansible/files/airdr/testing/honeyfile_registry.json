@@ -1,0 +1,11 @@
+{
+  "honeyfiles": [
+    "/srv/finance/Q3_2026_Payroll_Master.xlsx",
+    "/srv/finance/Vendor_Payments_2026.xlsx",
+    "/srv/finance/Executive_Compensation_2026.xlsx",
+    "/srv/records/Employee_SSN_Records.pdf",
+    "/srv/records/Client_Contracts_Signed.pdf",
+    "/srv/records/patient_database_backup.sql",
+    "/srv/records/customer_pii_export.sql"
+  ]
+}

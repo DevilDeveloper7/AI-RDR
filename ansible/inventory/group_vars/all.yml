@@ -1,0 +1,45 @@
+---
+# AI-RDR - shared variables. Replace every CHANGE_ME before running.
+# Secrets do NOT go here - see secrets.example.yml / README.md.
+
+# --- Secrets manager (Infisical, universal-auth machine identity) ----------
+# Credentials are generated on the hosts and pushed to Infisical under
+# /airdr/<component> (e.g. /airdr/irdp-writer, /airdr/arm-executor).
+airdr_infisical_address: "https://vault.example.lan"     # CHANGE_ME: your Infisical URL
+airdr_infisical_env: "prod"                              # Infisical environment slug
+
+# --- Application source --------------------------------------------------
+# Git URL of this repository. The deployable platform (backend/, dashboard/,
+# ml_pipeline/, m4_threat_intel/, models/) lives in its platform/ folder.
+airdr_backend_repo_url: "https://github.com/DevilDeveloper7/AI-RDR.git"   # or your fork
+airdr_backend_repo_version: "main"
+airdr_repo_platform_subdir: "platform"
+# Full checkout on airdr-detect; /opt/airdr-detect is a symlink to its platform/ folder.
+airdr_src_dir: "/opt/airdr-src"
+# Only for a private SSH remote used by deploy_ml_pipeline.yml together with
+# GIT_DEPLOY_PRIVATE_KEY_B64: pinned known_hosts line(s) of the git server.
+airdr_git_known_hosts: ""
+
+# --- Wiring between hosts --------------------------------------------------
+kafka_bootstrap_servers: "{{ hostvars['airdr-kafka'].ansible_host }}:9092"
+airdr_opensearch_stack_version: "4.11.2"                 # wazuh-docker tag (indexer only)
+airdr_target_monitor_interface: "eth0"                   # Zeek capture interface on airdr-target
+airdr_m4_mock_providers: true                            # false if airdr-ml has egress to abuse.ch
+
+# --- Base hardening ----------------------------------------------------------
+# Public key file (on the control node) of the shared bootstrap key that is
+# authorized for the automation user as a fallback.
+bootstrap_pubkey_file: "{{ lookup('env', 'HOME') }}/.ssh/airdr_bootstrap.pub"  # CHANGE_ME
+# Extra fail2ban ignoreip entries (space separated), e.g. your admin subnet.
+f2b_admin_ignoreip: ""
+
+# --- OPTIONAL: Proxmox per-VM firewalls (configure_airdr_*_firewall.yml) ----
+ansible_controller_ip: "10.20.0.10"                      # CHANGE_ME: where Ansible runs from
+airdr_target_vmid: "CHANGE_ME"                           # Proxmox VMID of airdr-target
+airdr_target_net0: "CHANGE_ME"                           # e.g. "virtio=BC:24:11:00:00:64,bridge=vmbr0"
+airdr_ml_vmid: "CHANGE_ME"
+airdr_ml_net0: "CHANGE_ME"
+airdr_git_server_ip: "10.20.0.30"                        # CHANGE_ME: git server airdr-ml pulls from
+airdr_git_ssh_port: 22
+airdr_dns_server_ip: "10.20.0.1"                         # CHANGE_ME
+secrets_manager_ip: "10.20.0.40"                         # CHANGE_ME: Infisical server IP

@@ -1,0 +1,78 @@
+---
+# AI-RDR - let ARM open a case for the fast local watcher's freeze reports.
+#
+# When the watcher on airdr-target contains a process it POSTs
+# /api/arm/fast_freeze. ARM ignores those reports ({"status":"disabled"})
+# unless LOCAL_FAST_FREEZE_ENABLED=1 (backend/arm.py
+# _local_fast_freeze_enabled(), default "0"). With it set, each report opens
+# a PB-FAST-FREEZE case (pending_corroboration) that a later high/critical
+# ML trigger for the same host+PID confirms; that case then owns the
+# decision for the frozen PID.
+#
+# Only the LOCAL (already-contained-on-host) report path is enabled here.
+# FAST_FREEZE_ENABLED (ARM-side remote SIGSTOP from a raw burst) is left
+# off: SIGSTOP can be defeated by a payload that ptraces itself.
+#
+# Narrow lineinfile edit of the deployed unit (never re-template it).
+# Revert: -e airdr_local_fast_freeze_enabled=false.
+#
+# Usage:
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/30_detect/wire_local_fast_freeze_into_airdr_flask.yml
+
+- name: Set LOCAL_FAST_FREEZE_ENABLED on airdr-flask
+  hosts: airdr-detect
+  become: true
+  gather_facts: false
+
+  vars:
+    enabled: "{{ airdr_local_fast_freeze_enabled | default(true) | bool }}"
+    unit_path: /etc/systemd/system/airdr-flask.service
+
+  tasks:
+    - name: Set (or replace) the LOCAL_FAST_FREEZE_ENABLED line in airdr-flask.service
+      ansible.builtin.lineinfile:
+        path: "{{ unit_path }}"
+        regexp: "^Environment=LOCAL_FAST_FREEZE_ENABLED="
+        line: "Environment=LOCAL_FAST_FREEZE_ENABLED={{ '1' if enabled else '0' }}"
+        insertbefore: "^ExecStart=.*$"
+        state: present
+        backup: true
+      register: unit_edit
+
+    - name: Reload systemd and restart airdr-flask to pick up the change
+      ansible.builtin.systemd:
+        name: airdr-flask
+        daemon_reload: true
+        state: restarted
+      when: unit_edit.changed
+
+    - name: Wait for airdr-flask to answer again
+      ansible.builtin.uri:
+        url: http://127.0.0.1:5000/health
+        status_code: 200
+      register: flask_up
+      retries: 15
+      delay: 2
+      until: flask_up.status == 200
+      when: unit_edit.changed
+
+    - name: Confirm the running process sees the value
+      ansible.builtin.shell: |
+        set -o pipefail
+        systemctl show airdr-flask -p Environment --no-pager | tr ' ' '\n' | grep '^LOCAL_FAST_FREEZE_ENABLED=' || echo 'LOCAL_FAST_FREEZE_ENABLED=<unset>'
+      args:
+        executable: /bin/bash
+      register: env_now
+      changed_when: false
+
+    - name: Assert
+      ansible.builtin.assert:
+        that:
+          - env_now.stdout | trim == 'LOCAL_FAST_FREEZE_ENABLED=' ~ ('1' if enabled else '0')
+        fail_msg: "airdr-flask environment is '{{ env_now.stdout }}'"
+
+    - name: Report
+      ansible.builtin.debug:
+        msg:
+          - "{{ env_now.stdout | trim }} (changed={{ unit_edit.changed }})"
+          - "Watcher reports to /api/arm/fast_freeze now open PB-FAST-FREEZE cases."

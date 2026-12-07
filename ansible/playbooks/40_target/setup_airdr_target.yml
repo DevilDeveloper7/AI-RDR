@@ -1,0 +1,54 @@
+---
+# AI-RDR - simulated protected endpoint (airdr-target): honeyfile decoys.
+#
+# Seeds a handful of decoy files with realistic sensitive-document names under
+# /srv/finance and /srv/records. Any access to them is itself a detection:
+#   - Falco rule "AIRDR Honeyfile access" (setup_airdr_falco_honeyfile_watch.yml)
+#     is directory-scoped to these paths, so new decoys dropped here are
+#     covered automatically;
+#   - the M3 inotify honeyfile watcher (setup_airdr_m3_honeyfile_watcher.yml)
+#     watches the same files and reports straight to ARM.
+#
+# The original version of this playbook also installed a Wazuh agent and
+# auditd watch rules on these paths. Both were retired when Falco replaced
+# Wazuh/auditd as the telemetry source and are intentionally not included.
+#
+# Usage:
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/40_target/setup_airdr_target.yml
+
+- name: Set up AI-RDR target host (honeyfile decoys)
+  hosts: airdr-target
+  become: true
+  gather_facts: true
+
+  vars:
+    decoy_paths:
+      - /srv/finance
+      - /srv/records
+    decoy_files:
+      - path: /srv/finance/Q3_2026_Payroll_Master.xlsx
+      - path: /srv/finance/Vendor_Payments_2026.xlsx
+      - path: /srv/finance/Executive_Compensation_2026.xlsx
+      - path: /srv/records/Employee_SSN_Records.pdf
+      - path: /srv/records/Client_Contracts_Signed.pdf
+      - path: /srv/records/patient_database_backup.sql
+      - path: /srv/records/customer_pii_export.sql
+
+  tasks:
+    - name: Create decoy directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0750"
+      loop: "{{ decoy_paths }}"
+
+    - name: Create decoy files with realistic sensitive-document names
+      ansible.builtin.copy:
+        dest: "{{ item.path }}"
+        content: "This is a decoy file placed by the AI-RDR honey-file detection system. Any access to this file is a strong ransomware/insider-threat indicator.\n"
+        owner: root
+        group: root
+        mode: "0640"
+      loop: "{{ decoy_files }}"

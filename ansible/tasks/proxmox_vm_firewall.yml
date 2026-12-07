@@ -1,0 +1,149 @@
+---
+# Shared task file: hypervisor-level (Proxmox VE) per-VM firewall.
+#
+# Enforcement lives on the VM's own vNIC at the hypervisor, not inside the
+# guest OS - a fully root-compromised guest (e.g. after a ransomware
+# detonation) cannot see or disable it, unlike in-guest iptables/nftables.
+#
+# Required vars (set by the calling playbook):
+#   fw_vmid          - Proxmox VMID of the guest
+#   fw_net0          - the guest's current net0 string WITHOUT firewall=1,
+#                      e.g. "virtio=AA:BB:CC:DD:EE:FF,bridge=vmbr0"
+#   fw_rules         - list of Proxmox firewall rule lines ("IN ACCEPT ...")
+#   fw_guest_ip      - guest IP, used to wait for it after the first reboot
+#
+# Behaviour:
+#   1. Resolve which cluster node hosts the VMID (never hard-code the node;
+#      VMs migrate).
+#   2. Make sure the datacenter-wide master switch (cluster.fw enable: 1) is
+#      on WITHOUT rewriting cluster.fw (it is shared state - other rules in it
+#      must survive).
+#   3. Write <vmid>.fw (default DROP both directions + allowlist, logged), and
+#      validate it with `pve-firewall compile`.
+#   4. Set firewall=1 on net0 and reboot the guest ONCE: enabling firewall=1
+#      on a running VM only updates the config string, the fwbr/fwpr/fwln
+#      bridge chain the per-VM firewall depends on is only built on (re)start.
+#      Later rule changes take effect via compile alone, no reboot.
+#
+# /etc/pve is pmxcfs: ansible.builtin.copy cannot write there (temp-file
+# rename and chmod are not supported), so the rules file is written with a
+# plain shell heredoc.
+#
+# Revert (on the node): qm set <vmid> -net0 <net0 without firewall=1>; rm /etc/pve/firewall/<vmid>.fw
+
+- name: Resolve which Proxmox node currently hosts VM {{ fw_vmid }}
+  ansible.builtin.command: pvesh get /cluster/resources --type vm --output-format json
+  register: fw_vm_resources
+  changed_when: false
+
+- name: Extract the current node name for this VMID
+  ansible.builtin.set_fact:
+    fw_node: "{{ fw_vm_resources.stdout | from_json | selectattr('vmid', 'equalto', fw_vmid | int) | map(attribute='node') | list | first | default('') }}"
+
+- name: Fail fast if the VMID wasn't found anywhere in the cluster
+  ansible.builtin.assert:
+    that: fw_node | length > 0
+    fail_msg: "VMID {{ fw_vmid }} not found in /cluster/resources"
+
+- name: Read the VM config (idempotency - only reboot on first activation)
+  ansible.builtin.command: "qm config {{ fw_vmid }}"
+  delegate_to: "{{ fw_node }}"
+  register: fw_vm_config_before
+  changed_when: false
+
+- name: Record whether firewall=1 was already active before this run
+  ansible.builtin.set_fact:
+    fw_already_enabled: "{{ 'firewall=1' in (fw_vm_config_before.stdout_lines | select('search', '^net0:') | list | first) }}"
+
+- name: Create cluster.fw with the master switch only if the file is absent or empty
+  ansible.builtin.shell: |
+    set -e
+    if [ ! -s /etc/pve/firewall/cluster.fw ]; then
+      printf '[OPTIONS]\nenable: 1\n' > /etc/pve/firewall/cluster.fw
+      echo created
+    fi
+  register: fw_cluster_created
+  changed_when: "'created' in fw_cluster_created.stdout"
+
+- name: Count rule lines in cluster.fw before touching the master switch
+  ansible.builtin.shell: grep -cE '^(IN|OUT|GROUP)\s' /etc/pve/firewall/cluster.fw || true
+  register: fw_cluster_rules_before
+  changed_when: false
+
+- name: Ensure cluster.fw has an [OPTIONS] section
+  ansible.builtin.lineinfile:
+    path: /etc/pve/firewall/cluster.fw
+    line: "[OPTIONS]"
+    insertbefore: BOF
+    firstmatch: true
+    state: present
+
+# regexp + insertafter: an existing `enable: 0` is flipped in place and a
+# missing line lands inside [OPTIONS], never at end-of-file.
+- name: Turn the datacenter-wide firewall master switch on
+  ansible.builtin.lineinfile:
+    path: /etc/pve/firewall/cluster.fw
+    regexp: '^enable:\s*'
+    line: "enable: 1"
+    insertafter: '^\[OPTIONS\]'
+    firstmatch: true
+    state: present
+
+- name: Count rule lines in cluster.fw after
+  ansible.builtin.shell: grep -cE '^(IN|OUT|GROUP)\s' /etc/pve/firewall/cluster.fw || true
+  register: fw_cluster_rules_after
+  changed_when: false
+
+- name: Fail if the master switch change dropped any rule
+  ansible.builtin.assert:
+    that: (fw_cluster_rules_after.stdout | int) >= (fw_cluster_rules_before.stdout | int)
+    fail_msg: "cluster.fw lost rule lines - this play must never remove a rule it does not own."
+
+- name: Write /etc/pve/firewall/{{ fw_vmid }}.fw (inert until net0 has firewall=1)
+  ansible.builtin.shell: |
+    cat > /etc/pve/firewall/{{ fw_vmid }}.fw <<'EOF'
+    [OPTIONS]
+    enable: 1
+    policy_in: DROP
+    policy_out: DROP
+    log_level_in: info
+    log_level_out: info
+
+    [RULES]
+    {% for rule in fw_rules %}
+    {{ rule }}
+    {% endfor %}
+    EOF
+  changed_when: true
+  delegate_to: "{{ fw_node }}"
+
+- name: Validate the firewall ruleset compiles cleanly before it takes effect
+  ansible.builtin.command: pve-firewall compile
+  register: fw_compile
+  changed_when: false
+  delegate_to: "{{ fw_node }}"
+
+- name: Show the compile result
+  ansible.builtin.debug:
+    var: fw_compile.stdout_lines
+
+- name: Enable the per-interface firewall flag on net0 (first activation only)
+  ansible.builtin.command: qm set {{ fw_vmid }} -net0 {{ fw_net0 }},firewall=1
+  delegate_to: "{{ fw_node }}"
+  when: not (fw_already_enabled | bool)
+  changed_when: true
+
+- name: Reboot the guest so the firewall-enabled NIC wiring takes effect (first activation only)
+  ansible.builtin.command: qm reboot {{ fw_vmid }}
+  delegate_to: "{{ fw_node }}"
+  when: not (fw_already_enabled | bool)
+  changed_when: true
+
+- name: Wait for the guest to come back up
+  ansible.builtin.wait_for:
+    host: "{{ fw_guest_ip }}"
+    port: 22
+    delay: 10
+    timeout: 180
+  delegate_to: localhost
+  when: not (fw_already_enabled | bool)

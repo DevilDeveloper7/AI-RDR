@@ -1,0 +1,59 @@
+---
+# AI-RDR - (re)deploy the platform Flask backend on airdr-detect.
+#
+# Fast-forwards the /opt/airdr-detect checkout to the deployed branch and runs the
+# backend repo's own scripts/deploy_to_airdr_detect.sh (the same script the
+# backend's CI deploy job runs on every push to master): run the test suite
+# with the production venv against the new code -> restart airdr-flask ->
+# health-check; on test failure it reverts the checkout, so no half-deployed
+# state is left running.
+#
+# Pulling always happens HERE, never inside the script: a script that pulls
+# its own repository can rewrite itself on disk while bash is still
+# executing it (and a revert-on-failure would re-trigger the problem on the
+# next run). This playbook records the pre-/post-pull SHAs and passes both
+# to the script.
+#
+# Requires setup_airdr_detect.yml to have run once.
+#
+# Usage:
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/30_detect/deploy_ai_rdr_backend.yml
+
+- name: Deploy the platform backend to airdr-detect
+  hosts: airdr-detect
+  become: true
+  gather_facts: false
+
+  vars:
+    airdr_dir: /opt/airdr-detect
+
+  tasks:
+    - name: Record the current HEAD SHA before pulling
+      ansible.builtin.command: git -C {{ airdr_dir }} rev-parse HEAD
+      become_user: "{{ ssh_user }}"
+      register: pre_pull_sha
+      changed_when: false
+
+    - name: Fetch the deployed branch
+      ansible.builtin.command: git -C {{ airdr_dir }} fetch origin {{ airdr_backend_repo_version | default('main') }}
+      become_user: "{{ ssh_user }}"
+      changed_when: false
+
+    - name: Fast-forward-only merge to the deployed branch
+      ansible.builtin.command: git -C {{ airdr_dir }} merge --ff-only origin/{{ airdr_backend_repo_version | default('main') }}
+      become_user: "{{ ssh_user }}"
+
+    - name: Record HEAD SHA after pulling
+      ansible.builtin.command: git -C {{ airdr_dir }} rev-parse HEAD
+      become_user: "{{ ssh_user }}"
+      register: post_pull_sha
+      changed_when: false
+
+    - name: Run the deploy script (test -> restart -> health-check; it reports/fails on its own), passing both SHAs explicitly
+      ansible.builtin.command: bash {{ airdr_dir }}/scripts/deploy_to_airdr_detect.sh {{ pre_pull_sha.stdout }} {{ post_pull_sha.stdout }}
+      register: deploy_result
+      changed_when: "'Already up to date' not in deploy_result.stdout"
+
+    - name: Show deploy output
+      ansible.builtin.debug:
+        msg: "{{ deploy_result.stdout_lines }}"

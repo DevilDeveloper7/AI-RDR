@@ -1,0 +1,42 @@
+---
+# AI-RDR - hypervisor-level firewall for airdr-ml. OPTIONAL: only applies
+# when the lab runs on Proxmox VE and the `proxmox` inventory group is
+# populated; with an empty group this play is skipped.
+#
+# Run LAST, after the Faust pipeline is confirmed working end-to-end
+# ("build open, lock down once real traffic is observed"). Allowlist derived
+# from observed traffic:
+#   IN  <- Ansible control node   tcp 22
+#   IN  <- airdr-detect           tcp 5004  (ARM -> M4 threat-intel service)
+#   OUT -> airdr-kafka            tcp 9092  (Faust consumer/producer)
+#   OUT -> airdr-detect           tcp 5000  (Faust -> ARM /api/arm/trigger)
+#   OUT -> git server             tcp <airdr_git_ssh_port> (deploy_ml_pipeline.yml pulls on-host)
+#   OUT -> secrets manager / DNS  tcp 443, tcp+udp 53 (credential fetch)
+# Not allowed: general internet / registry access - build the images first
+# (deploy_ml_pipeline.yml), then apply this.
+#
+# Usage:
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/50_ml/configure_airdr_ml_firewall.yml
+
+- name: Proxmox per-VM firewall for airdr-ml
+  hosts: proxmox
+  become: false
+  gather_facts: false
+
+  vars:
+    fw_vmid: "{{ airdr_ml_vmid }}"
+    fw_net0: "{{ airdr_ml_net0 }}"
+    fw_guest_ip: "{{ hostvars['airdr-ml'].ansible_host }}"
+    fw_rules:
+      - "IN ACCEPT -p tcp -dport 22 -source {{ ansible_controller_ip }}"
+      - "IN ACCEPT -p tcp -dport 5004 -source {{ hostvars['airdr-detect'].ansible_host }}"
+      - "OUT ACCEPT -p tcp -dest {{ hostvars['airdr-kafka'].ansible_host }} -dport 9092"
+      - "OUT ACCEPT -p tcp -dest {{ hostvars['airdr-detect'].ansible_host }} -dport 5000"
+      - "OUT ACCEPT -p tcp -dest {{ airdr_git_server_ip }} -dport {{ airdr_git_ssh_port }}"
+      - "OUT ACCEPT -p udp -dest {{ airdr_dns_server_ip }} -dport 53"
+      - "OUT ACCEPT -p tcp -dest {{ airdr_dns_server_ip }} -dport 53"
+      - "OUT ACCEPT -p tcp -dest {{ secrets_manager_ip }} -dport 443"
+
+  tasks:
+    - name: Apply the per-VM firewall
+      ansible.builtin.include_tasks: ../../tasks/proxmox_vm_firewall.yml

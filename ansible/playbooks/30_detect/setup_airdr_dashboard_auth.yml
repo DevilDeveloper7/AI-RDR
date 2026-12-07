@@ -1,0 +1,242 @@
+---
+# AI-RDR - dashboard authentication (JWT secret + demo login accounts) on
+# airdr-detect. Consumed by backend/auth.py / backend/app.py (SDD RBAC).
+#
+# No OpenSearch step: JWT_SECRET_KEY and the login accounts are local to
+# airdr-flask.service.
+#
+# The backend repository ships an EXAMPLE backend/users.yml (git-tracked);
+# writing real accounts into it would break the fast-forward-only deploy.
+# Real accounts go into an untracked /opt/airdr-detect/users.production.yml,
+# selected via AIRDR_USERS_FILE.
+#
+#   - JWT_SECRET_KEY: openssl rand -hex 32, generated on-host;
+#   - two demo accounts ("analyst" and "administrator" roles), passwords
+#     generated on-host and hashed with the deployed venv's own werkzeug
+#     (guaranteed hash-format compatibility);
+#   - everything pushed to Infisical (/airdr/dashboard-auth) - plaintext
+#     passwords are retrievable there; only the HASHES land on disk.
+#
+# Requires extra-vars INFISICAL_PROJECT_ID, INFISICAL_CLIENT_ID,
+# INFISICAL_CLIENT_SECRET (Infisical machine identity) - see README.
+#
+# Usage:
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/30_detect/setup_airdr_dashboard_auth.yml -e @secrets.yml
+
+- name: Provision dashboard auth (JWT secret + demo login accounts) on airdr-detect
+  hosts: airdr-detect
+  become: true
+  gather_facts: false
+
+  vars:
+    airdr_dir: /opt/airdr-detect
+    venv_python: "{{ airdr_dir }}/venv/bin/python"
+    users_production_path: "{{ airdr_dir }}/users.production.yml"
+    dashboard_auth_env_path: "{{ airdr_dir }}/dashboard_auth.env"
+    infisical_address: "{{ airdr_infisical_address }}"
+    infisical_env: "{{ airdr_infisical_env }}"
+    infisical_secret_path: "/airdr/dashboard-auth"
+    provision_script_path: /root/.provision_dashboard_auth.sh
+    ssh_user: "{{ hostvars[inventory_hostname]['ssh_user'] | default(hostvars[inventory_hostname]['ansible_user']) }}"
+
+  tasks:
+    - name: Fail fast if Infisical machine-identity credentials aren't set
+      ansible.builtin.assert:
+        that:
+          - infisical_project_id_var is defined
+          - infisical_client_id_var is defined
+          - infisical_client_secret_var is defined
+        fail_msg: >-
+          INFISICAL_PROJECT_ID / INFISICAL_CLIENT_ID / INFISICAL_CLIENT_SECRET must be set via
+          extra-vars from a vars file / environment (see README) - never as plain -e on a shared/logged CLI.
+      vars:
+        infisical_project_id_var: "{{ INFISICAL_PROJECT_ID | default(omit) }}"
+        infisical_client_id_var: "{{ INFISICAL_CLIENT_ID | default(omit) }}"
+        infisical_client_secret_var: "{{ INFISICAL_CLIENT_SECRET | default(omit) }}"
+
+    - name: Check the real venv exists (this script hashes passwords with its own werkzeug, not a locally-computed one)
+      ansible.builtin.stat:
+        path: "{{ venv_python }}"
+      register: venv_stat
+
+    - name: Fail if the venv is missing — is this really airdr-detect, already deployed?
+      ansible.builtin.fail:
+        msg: "{{ venv_python }} not found — expected the backend venv to already exist on this host."
+      when: not venv_stat.stat.exists
+
+    - name: Write the provisioning script (generated secrets never touch this playbook's own stdout/log)
+      ansible.builtin.copy:
+        dest: "{{ provision_script_path }}"
+        mode: "0700"
+        owner: root
+        group: root
+        content: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          VENV_PYTHON="{{ venv_python }}"
+          USERS_PATH="{{ users_production_path }}"
+          ENV_PATH="{{ dashboard_auth_env_path }}"
+
+          INFISICAL_ADDRESS="{{ infisical_address }}"
+          INFISICAL_ENV_SLUG="{{ infisical_env }}"
+          INFISICAL_SECRET_PATH="{{ infisical_secret_path }}"
+          INFISICAL_FOLDER_NAME="{{ infisical_secret_path | regex_replace('^/', '') }}"
+
+          : "${INFISICAL_PROJECT_ID:?missing}"
+          : "${INFISICAL_CLIENT_ID:?missing}"
+          : "${INFISICAL_CLIENT_SECRET:?missing}"
+
+          JWT_SECRET_KEY=$(openssl rand -hex 32)
+          ANALYST_PASSWORD=$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | cut -c1-20)
+          ADMIN_PASSWORD=$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | cut -c1-20)
+
+          # Hash both passwords with the REAL deployed venv's own werkzeug -
+          # guarantees the hash format this exact production process will
+          # later verify against is the one actually used to create it.
+          ANALYST_HASH=$("$VENV_PYTHON" -c "
+          import sys
+          from werkzeug.security import generate_password_hash
+          print(generate_password_hash(sys.argv[1]))
+          " "$ANALYST_PASSWORD")
+          ADMIN_HASH=$("$VENV_PYTHON" -c "
+          import sys
+          from werkzeug.security import generate_password_hash
+          print(generate_password_hash(sys.argv[1]))
+          " "$ADMIN_PASSWORD")
+
+          umask 077
+          cat > "$USERS_PATH" <<YAMLEOF
+          # Dashboard login accounts - generated
+          # by setup_airdr_dashboard_auth.yml. NOT the git-tracked
+          # backend/users.yml example file (see that playbook's own header
+          # for why) - this file is untracked, lives outside the repo's own
+          # directory structure, and is never touched by a git pull/merge.
+          users:
+            - username: analyst
+              password_hash: "$ANALYST_HASH"
+              role: analyst
+            - username: administrator
+              password_hash: "$ADMIN_HASH"
+              role: administrator
+          YAMLEOF
+          chown {{ ssh_user }}:{{ ssh_user }} "$USERS_PATH"
+          chmod 600 "$USERS_PATH"
+
+          cat > "$ENV_PATH" <<ENVEOF
+          JWT_SECRET_KEY=$JWT_SECRET_KEY
+          AIRDR_USERS_FILE=$USERS_PATH
+          ENVEOF
+          chown {{ ssh_user }}:{{ ssh_user }} "$ENV_PATH"
+          chmod 600 "$ENV_PATH"
+
+          # --- push to Infisical (plaintext passwords + JWT secret - the
+          # only place either plaintext password is ever recorded) ---
+          infisical_login() {
+            local resp token
+            resp=$(curl -s -X POST "${INFISICAL_ADDRESS}/api/v1/auth/universal-auth/login" \
+              -H "Content-Type: application/json" \
+              -d "$(python3 -c 'import json,sys; print(json.dumps({"clientId": sys.argv[1], "clientSecret": sys.argv[2]}))' "$INFISICAL_CLIENT_ID" "$INFISICAL_CLIENT_SECRET")" 2>/dev/null)
+            token=$(echo "$resp" | python3 -c 'import sys,json; print(json.load(sys.stdin)["accessToken"])' 2>/dev/null)
+            echo "$token"
+          }
+
+          access_token=$(infisical_login)
+          if [ -z "$access_token" ]; then
+            echo '{"status":"error","reason":"infisical universal-auth login failed - credentials are live on-host but NOT recorded in Infisical"}'
+            exit 1
+          fi
+
+          # ensure the target folder (and its parent, e.g. /airdr) exists
+          set +e
+          for folder_spec in "$(dirname "$INFISICAL_SECRET_PATH")" "$INFISICAL_SECRET_PATH"; do
+            [ "$folder_spec" = "/" ] && continue
+            curl -s -o /dev/null -X POST "${INFISICAL_ADDRESS}/api/v1/folders" \
+              -H "Authorization: Bearer ${access_token}" -H "Content-Type: application/json" \
+              -d "$(python3 -c 'import json,sys,posixpath; p=sys.argv[3]; print(json.dumps({"workspaceId": sys.argv[1], "environment": sys.argv[2], "name": posixpath.basename(p), "path": posixpath.dirname(p) or "/"}))' "$INFISICAL_PROJECT_ID" "$INFISICAL_ENV_SLUG" "$folder_spec")"
+          done
+          set -e
+
+          secrets_body=$(JWT_SECRET_KEY="$JWT_SECRET_KEY" ANALYST_PASSWORD="$ANALYST_PASSWORD" ADMIN_PASSWORD="$ADMIN_PASSWORD" python3 - "$INFISICAL_SECRET_PATH" "$INFISICAL_ENV_SLUG" "$INFISICAL_PROJECT_ID" <<'PYEOF'
+          import json
+          import os
+          import sys
+
+          secret_path, env_slug, project_id = sys.argv[1:4]
+          body = {
+              "workspaceId": project_id,
+              "environment": env_slug,
+              "secretPath": secret_path,
+              "secrets": [
+                  {"secretKey": "JWT_SECRET_KEY", "secretValue": os.environ["JWT_SECRET_KEY"]},
+                  {"secretKey": "DASHBOARD_ANALYST_USERNAME", "secretValue": "analyst"},
+                  {"secretKey": "DASHBOARD_ANALYST_PASSWORD", "secretValue": os.environ["ANALYST_PASSWORD"]},
+                  {"secretKey": "DASHBOARD_ADMINISTRATOR_USERNAME", "secretValue": "administrator"},
+                  {"secretKey": "DASHBOARD_ADMINISTRATOR_PASSWORD", "secretValue": os.environ["ADMIN_PASSWORD"]},
+              ],
+          }
+          print(json.dumps(body))
+          PYEOF
+          )
+
+          # POST creates (400 "Secret already exist" on a re-run/rotation); PATCH updates then.
+          http_code=$(curl -s -o /root/.dashboard_auth_infisical_resp.log -w '%{http_code}' \
+            -X POST "${INFISICAL_ADDRESS}/api/v3/secrets/batch/raw" \
+            -H "Authorization: Bearer ${access_token}" \
+            -H "Content-Type: application/json" \
+            -d "$secrets_body")
+
+          if [ "$http_code" = "400" ] && grep -q 'Secret already exist' /root/.dashboard_auth_infisical_resp.log; then
+            http_code=$(curl -s -o /root/.dashboard_auth_infisical_resp.log -w '%{http_code}' \
+              -X PATCH "${INFISICAL_ADDRESS}/api/v3/secrets/batch/raw" \
+              -H "Authorization: Bearer ${access_token}" \
+              -H "Content-Type: application/json" \
+              -d "$secrets_body")
+          fi
+
+          if [ "$http_code" != "200" ]; then
+            echo '{"status":"error","reason":"infisical push failed (http '"$http_code"') - credentials are live on-host but NOT recorded - see /root/.dashboard_auth_infisical_resp.log"}'
+            exit 1
+          fi
+          rm -f /root/.dashboard_auth_infisical_resp.log
+          echo '{"status":"success","infisical_path":"'"$INFISICAL_SECRET_PATH"'","accounts":["analyst","administrator"]}'
+
+    - name: Generate the JWT secret + demo accounts and push them to Infisical
+      ansible.builtin.command: "bash {{ provision_script_path }}"
+      environment:
+        INFISICAL_PROJECT_ID: "{{ INFISICAL_PROJECT_ID }}"
+        INFISICAL_CLIENT_ID: "{{ INFISICAL_CLIENT_ID }}"
+        INFISICAL_CLIENT_SECRET: "{{ INFISICAL_CLIENT_SECRET }}"
+      register: provision_result
+      changed_when: "'\"status\":\"success\"' in provision_result.stdout"
+      no_log: true
+
+    - name: Fail loudly if provisioning failed
+      ansible.builtin.fail:
+        msg: "dashboard auth provisioning failed: {{ provision_result.stdout }}"
+      when: "'\"status\":\"success\"' not in provision_result.stdout"
+
+    - name: Add the dashboard_auth EnvironmentFile line to airdr-flask.service, if not already present
+      ansible.builtin.lineinfile:
+        path: /etc/systemd/system/airdr-flask.service
+        line: "EnvironmentFile=-{{ dashboard_auth_env_path }}"
+        insertbefore: "^ExecStart=.*$"
+        state: present
+        backup: true
+      register: env_wire_edit
+
+    - name: Reload systemd and restart airdr-flask.service to pick up the new credential
+      ansible.builtin.systemd:
+        name: airdr-flask
+        daemon_reload: true
+        state: restarted
+      when: env_wire_edit.changed
+
+    - name: Show what was provisioned (for audit - no secret values)
+      ansible.builtin.debug:
+        msg:
+          accounts: ["analyst", "administrator"]
+          users_file: "{{ users_production_path }}"
+          infisical_path: "{{ infisical_secret_path }}"
+          wired_into_airdr_flask: "{{ env_wire_edit.changed }}"
+          note: "Retrieve the real analyst/administrator passwords from Infisical, never from this task's own log."

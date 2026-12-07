@@ -1,0 +1,197 @@
+---
+# AI-RDR - detection/response host (airdr-detect): ARM backend (Flask).
+#
+# Sets up:
+#   - a git checkout of this repository at /opt/airdr-src, with /opt/airdr-detect linked to its platform/ folder
+#     (owned by the automation user, so deploy_ai_rdr_backend.yml /
+#     deploy_dashboard.yml can fast-forward it later);
+#   - a Python venv with the backend's requirements (CPU-only torch);
+#   - airdr-flask.service running the ARM (Automated Response Module) backend:
+#     HostController abstraction, the SDD action catalogue, playbooks
+#     PB-01..PB-04 + fast-freeze cases, orchestrator with idempotency /
+#     rate-limiting / allow-list / approval gating, and the Flask API on :5000.
+#
+# The unit references every per-component credential env file with the
+# optional "-" prefix, so the service starts before the credential playbooks
+# have run (each component degrades to an in-memory / no-op implementation
+# while its credential is missing) and picks them up on restart:
+#   arm_opensearch.env          setup_airdr_arm_opensearch.yml
+#   aicm_opensearch.env         setup_airdr_aicm_opensearch.yml
+#   response_audit_opensearch.env setup_airdr_response_audit_opensearch.yml
+#   ml_detections_reader.env    setup_airdr_ml_detections_reader.yml
+#   storage_health.env          setup_airdr_storage_health_credential.yml
+#   dashboard_auth.env          setup_airdr_dashboard_auth.yml
+#   irdp.env                    setup_airdr_irdp_writer.yml
+#   zeek_network.env            40_target/setup_airdr_zeek_network_opensearch.yml
+#   pathpredict.env, threat_intel*.env  optional components (not provisioned here)
+#
+# ARM acts on airdr-target over SSH as the dedicated, narrowly scoped
+# `arm-executor` account (40_target/setup_airdr_arm_executor.yml puts its key
+# at /opt/airdr-detect/.ssh/arm_executor_ed25519).
+#
+# The React dashboard is served by setup_airdr_dashboard_service.yml.
+#
+# Required vars: airdr_backend_repo_url (and airdr_backend_repo_version).
+# For a private repository, make the checkout reachable for the automation
+# user first (deploy key / credential helper).
+#
+# Usage:
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/30_detect/setup_airdr_detect.yml
+
+- name: Set up AI-RDR detection host (ARM backend)
+  hosts: airdr-detect
+  become: true
+  gather_facts: true
+
+  vars:
+    airdr_dir: /opt/airdr-detect
+    venv_dir: "{{ airdr_dir }}/venv"
+    flask_port: 5000
+    ssh_user: "{{ hostvars[inventory_hostname]['ssh_user'] | default(hostvars[inventory_hostname]['ansible_user']) }}"
+    arm_executor_ssh_key_path: "{{ airdr_dir }}/.ssh/arm_executor_ed25519"
+    airdr_flask_env_files:
+      - arm_opensearch.env
+      - aicm_opensearch.env
+      - response_audit_opensearch.env
+      - ml_detections_reader.env
+      - storage_health.env
+      - dashboard_auth.env
+      - irdp.env
+      - zeek_network.env
+      - pathpredict.env
+      - threat_intel.env
+      - threat_intel_read.env
+
+  tasks:
+    - name: Fail fast if the backend repository URL isn't set
+      ansible.builtin.assert:
+        that:
+          - airdr_backend_repo_url is defined
+          - "'CHANGE_ME' not in airdr_backend_repo_url"
+        fail_msg: "Set airdr_backend_repo_url (inventory/group_vars/all.yml) to this repository's git URL."
+
+    - name: Install Python build deps, venv support and git
+      ansible.builtin.apt:
+        name:
+          - python3
+          - python3-venv
+          - python3-pip
+          - build-essential
+          - git
+        state: present
+        update_cache: true
+
+    - name: Ensure source directory exists (owned by the automation user)
+      ansible.builtin.file:
+        path: "{{ airdr_src_dir }}"
+        state: directory
+        owner: "{{ ssh_user }}"
+        group: "{{ ssh_user }}"
+        mode: "0755"
+
+    - name: Clone the AI-RDR repository (first run only - later updates go through deploy_ai_rdr_backend.yml)
+      ansible.builtin.git:
+        repo: "{{ airdr_backend_repo_url }}"
+        dest: "{{ airdr_src_dir }}"
+        version: "{{ airdr_backend_repo_version | default('main') }}"
+        update: false
+      become_user: "{{ ssh_user }}"
+
+    - name: Point {{ airdr_dir }} at the repository's platform/ folder
+      ansible.builtin.file:
+        src: "{{ airdr_src_dir }}/{{ airdr_repo_platform_subdir }}"
+        dest: "{{ airdr_dir }}"
+        state: link
+        owner: "{{ ssh_user }}"
+        group: "{{ ssh_user }}"
+
+    - name: Create Python venv
+      ansible.builtin.command: python3 -m venv {{ venv_dir }}
+      args:
+        creates: "{{ venv_dir }}/bin/activate"
+      become_user: "{{ ssh_user }}"
+
+    - name: Install CPU-only torch first (avoids pulling the multi-GB CUDA build)
+      ansible.builtin.pip:
+        name: torch
+        virtualenv: "{{ venv_dir }}"
+        extra_args: "--index-url https://download.pytorch.org/whl/cpu"
+      become_user: "{{ ssh_user }}"
+
+    - name: Install the backend's requirements.txt into the venv
+      ansible.builtin.pip:
+        requirements: "{{ airdr_dir }}/backend/requirements.txt"
+        virtualenv: "{{ venv_dir }}"
+      become_user: "{{ ssh_user }}"
+
+    - name: Ensure the ARM backend's SSH key directory exists (arm-executor's private key lands here)
+      ansible.builtin.file:
+        path: "{{ airdr_dir }}/.ssh"
+        state: directory
+        owner: "{{ ssh_user }}"
+        group: "{{ ssh_user }}"
+        mode: "0700"
+
+    - name: Write the airdr-flask systemd unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/airdr-flask.service
+        owner: root
+        group: root
+        mode: "0644"
+        force: false # later playbooks add Environment= lines in place; never clobber them on a re-run
+        content: |
+          [Unit]
+          Description=AI-RDR ARM backend (Flask) - see backend/*.py
+          After=network.target
+
+          [Service]
+          Type=simple
+          User={{ ssh_user }}
+          WorkingDirectory={{ airdr_dir }}
+          # arm-executor is a dedicated, narrowly scoped SSH account on
+          # airdr-target (setup_airdr_arm_executor.yml) - never the
+          # automation user. Only the non-secret user name and key path are
+          # referenced here.
+          Environment=AIRDR_SSH_USER=arm-executor
+          Environment=AIRDR_SSH_KEY_PATH={{ arm_executor_ssh_key_path }}
+          # Per-component OpenSearch / auth credentials. The "-" prefix makes
+          # each optional: the backend falls back to in-memory / no-op
+          # implementations while a credential is missing.
+          {% for f in airdr_flask_env_files %}
+          EnvironmentFile=-{{ airdr_dir }}/{{ f }}
+          {% endfor %}
+          ExecStart={{ venv_dir }}/bin/python -m backend.app
+          Restart=always
+          RestartSec=5
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Enable and start the ARM backend service
+      ansible.builtin.systemd:
+        name: airdr-flask
+        daemon_reload: true
+        enabled: true
+        state: started
+
+    - name: Allow the Flask backend port through UFW (ARM API, used by the target's watchers and the ML pipeline)
+      community.general.ufw:
+        rule: allow
+        port: "{{ flask_port | string }}"
+        proto: tcp
+        comment: "airdr-detect flask backend"
+
+    - name: Wait for the ARM backend to answer
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ flask_port }}/health"
+        status_code: 200
+      register: flask_health
+      retries: 15
+      delay: 2
+      until: flask_health.status == 200
+
+    - name: Show access info
+      ansible.builtin.debug:
+        msg:
+          - "ARM backend:     http://{{ ansible_host }}:{{ flask_port }}/health"
+          - "ARM trigger API: http://{{ ansible_host }}:{{ flask_port }}/api/arm/trigger"

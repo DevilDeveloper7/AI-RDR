@@ -1,0 +1,59 @@
+---
+# AI-RDR - operator verdict on processes the fast local watcher froze into
+# the airdr-quarantine cgroup. The watcher keeps pids frozen past the hold
+# deadline (QUARANTINE_TIMEOUT_ACTION=hold, fail closed) unless ARM's
+# corroboration resolves the case, so a human can decide here.
+#
+#   -e quarantine_action=list     (default) members, frozen state, trips tail
+#   -e quarantine_action=kill     cgroup.kill - the process AND its children
+#   -e quarantine_action=release  thaw + move to the root cgroup
+#
+# release does not restore the original systemd slice (the watcher's
+# in-memory origin map belongs to the watcher process); restart the owning
+# unit afterwards if that matters.
+#
+# Usage:
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/80_ops/airdr_quarantine_admin.yml -e quarantine_action=list
+
+- name: AI-RDR quarantine operator action
+  hosts: airdr-target
+  become: true
+  gather_facts: false
+
+  vars:
+    # Not named `action` - that is a reserved Ansible keyword.
+    quarantine_op: "{{ quarantine_action | default('list') }}"
+    watcher_dir: /opt/airdr-fast-local-watcher
+
+  tasks:
+    - name: Refuse unknown actions
+      ansible.builtin.assert:
+        that: quarantine_op in ['list', 'kill', 'release']
+        fail_msg: "quarantine_action must be list, kill or release (got {{ quarantine_op }})"
+
+    - name: Show what is quarantined, before acting
+      ansible.builtin.shell: |
+        set -o pipefail
+        for p in $(cat /sys/fs/cgroup/airdr-quarantine/cgroup.procs 2>/dev/null); do
+          printf '%s exe=%s cmd=%s\n' "$p" "$(readlink /proc/$p/exe 2>/dev/null)" "$(tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | cut -c1-120)"
+        done
+        echo "frozen: $(grep frozen /sys/fs/cgroup/airdr-quarantine/cgroup.events 2>/dev/null)"
+        echo "--- last trips"
+        tail -n 5 {{ watcher_dir }}/trips.jsonl 2>/dev/null | cut -c1-300 || true
+      args:
+        executable: /bin/bash
+      register: before
+      changed_when: false
+
+    - name: Before
+      ansible.builtin.debug:
+        var: before.stdout_lines
+
+    - name: "Apply: {{ quarantine_op }}"
+      ansible.builtin.command: python3 {{ watcher_dir }}/airdr_containment.py {{ quarantine_op }}
+      register: result
+      changed_when: quarantine_op != 'list' and (result.stdout | from_json).members_before | length > 0
+
+    - name: Result
+      ansible.builtin.debug:
+        msg: "{{ result.stdout | from_json }}"

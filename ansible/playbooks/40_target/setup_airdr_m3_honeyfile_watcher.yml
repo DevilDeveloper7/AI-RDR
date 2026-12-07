@@ -1,0 +1,173 @@
+---
+# AI-RDR - M3 honeyfile watcher on airdr-target.
+#
+# Deploys the M3 component straight from this repository's m3/ folder
+# (decoy_registry.py + m3_checkpoint3.py), plus the production entrypoint
+# from files/airdr/m3_honeyfile/, as a running detector pointed at the real decoy files from
+# setup_airdr_target.yml, POSTing straight to ARM's /api/arm/trigger.
+#
+# Runs ALONGSIDE the Falco honeyfile rule, deliberately: M3 is inotify-based
+# (operation-aware cooldown/dedup, correlated rename/move detection); Falco
+# is eBPF-based and provides real process attribution (exe/pid/cmdline),
+# which inotify structurally cannot. M3 correlates each touch with Falco's
+# output to attach the PID. Each path produces its own ActionRecord - two
+# corroborating detections, not a duplicate to suppress. See
+# files/airdr/m3_honeyfile/run_m3_watcher.py.
+#
+# Requires ARM on airdr-detect (30_detect) and, if the Proxmox firewall is
+# used, OUT -> airdr-detect tcp 5000 (configure_airdr_target_firewall.yml).
+#
+# Usage:
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/40_target/setup_airdr_m3_honeyfile_watcher.yml
+
+- name: Deploy the M3 honeyfile watcher, POSTing straight to ARM
+  hosts: airdr-target
+  become: true
+  gather_facts: false
+
+  vars:
+    m3_dir: /opt/airdr-m3-honeyfile
+    m3_team_files:
+      - decoy_registry.py
+      - m3_checkpoint3.py
+    m3_vendor_files:
+      - decoy_registry.py
+      - m3_checkpoint3.py
+      - inotify_simple.py
+      - run_m3_watcher.py
+
+  tasks:
+    - name: Create the M3 watcher directory
+      ansible.builtin.file:
+        path: "{{ m3_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0750"
+
+    - name: Deploy the M3 files + the entrypoint
+      ansible.builtin.copy:
+        # M3's own code comes straight from the repository's m3/ folder; the
+        # production entrypoint and the vendored inotify library from files/.
+        src: "{{ playbook_dir }}/../../{{ '../m3' if item in m3_team_files else 'files/airdr/m3_honeyfile' }}/{{ item }}"
+        dest: "{{ m3_dir }}/{{ item }}"
+        owner: root
+        group: root
+        mode: "0640"
+      loop: "{{ m3_vendor_files }}"
+      register: m3_files_write
+
+    - name: Validate every deployed file compiles cleanly before (re)starting the service
+      ansible.builtin.command: python3 -m py_compile {{ m3_dir }}/{{ item }}
+      loop: "{{ m3_vendor_files }}"
+      changed_when: false
+
+    - name: Write the systemd unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/airdr-m3-honeyfile.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=AI-RDR M3 honeyfile watcher (inotify) — see {{ m3_dir }}/run_m3_watcher.py
+          After=network.target
+
+          [Service]
+          Type=simple
+          User=root
+          WorkingDirectory={{ m3_dir }}
+          # Root: the decoys are root:root 0640/0750 (setup_airdr_target.yml).
+          Environment=ARM_TRIGGER_URL=http://{{ hostvars['airdr-detect'].ansible_host }}:5000/api/arm/trigger
+          ExecStart=/usr/bin/python3 {{ m3_dir }}/run_m3_watcher.py
+          Restart=always
+          RestartSec=5
+
+          [Install]
+          WantedBy=multi-user.target
+      register: m3_unit_write
+
+    - name: Reload systemd and (re)start the M3 watcher
+      ansible.builtin.systemd:
+        name: airdr-m3-honeyfile
+        daemon_reload: true
+        enabled: true
+        state: restarted
+      when: m3_files_write.changed or m3_unit_write.changed
+
+    - name: Wait for the watcher to finish its first registry build + inotify setup
+      ansible.builtin.wait_for:
+        timeout: 5
+
+    - name: Confirm the service is actually active (not crash-looping)
+      ansible.builtin.command: systemctl is-active airdr-m3-honeyfile
+      register: m3_active
+      changed_when: false
+      failed_when: false
+
+    - name: Fail loudly if the watcher isn't active
+      ansible.builtin.assert:
+        that: m3_active.stdout == "active"
+        fail_msg: "airdr-m3-honeyfile is not active - check `journalctl -u airdr-m3-honeyfile` before going any further."
+
+    - name: "Verify: touch a real decoy and confirm the watcher's log shows it reached ARM"
+      block:
+        - name: Read-open a real honeyfile decoy (non-destructive)
+          ansible.builtin.command: cat /srv/finance/Q3_2026_Payroll_Master.xlsx
+          changed_when: false
+          failed_when: false
+
+        - name: Wait for the watcher to process the event and POST to ARM
+          ansible.builtin.wait_for:
+            timeout: 3
+
+        - name: Check the watcher's own journal for a successful ARM POST
+          ansible.builtin.shell: journalctl -u airdr-m3-honeyfile --no-pager -n 100 | grep -c 'ARM 200' || true
+          args:
+            executable: /bin/bash
+          register: m3_check
+          changed_when: false
+
+        - name: Fail loudly if the watcher produced no successful ARM POST at all
+          ansible.builtin.assert:
+            that: (m3_check.stdout | trim | int) > 0
+            fail_msg: "M3 watcher produced zero successful 'ARM 200' log lines after a real honeyfile read - check `journalctl -u airdr-m3-honeyfile` for the real error (ARM unreachable, firewall rule missing, or the watcher itself not catching the event)."
+      always:
+        - name: Report M3 verification result
+          ansible.builtin.debug:
+            msg: "M3 watcher ARM-200 match count in its recent journal: {{ m3_check.stdout | default('(check did not run)') | trim }}"
+
+    - name: "Verify (regression test): a RENAME on a real decoy correlates to a Falco-identified PID"
+      block:
+        - name: Rename a real decoy away (the operation ransomware performs - a rename, not an open/unlink)
+          ansible.builtin.command: mv /srv/finance/Q3_2026_Payroll_Master.xlsx /srv/finance/Q3_2026_Payroll_Master.xlsx.rename_verify
+          changed_when: true
+
+        - name: Wait for the watcher to process the event, correlate with Falco, and POST to ARM
+          ansible.builtin.wait_for:
+            timeout: 3
+
+        - name: Check the watcher's own journal for a successful Falco PID correlation (not just an ARM POST - the open-based check above already proves that half works)
+          ansible.builtin.shell: journalctl -u airdr-m3-honeyfile --no-pager -n 100 | grep -c 'Correlated decoy=.*op=RENAME' || true
+          args:
+            executable: /bin/bash
+          register: m3_rename_correlation_check
+          changed_when: false
+
+        - name: Fail loudly if the rename produced no Falco PID correlation
+          ansible.builtin.assert:
+            that: (m3_rename_correlation_check.stdout | trim | int) > 0
+            fail_msg: "M3 watcher's own Falco correlation produced zero matches for a real RENAME on a real decoy - _query_falco_once() may have regressed back to matching only fd.name (null for renames) instead of also checking evt.arg.oldpath/evt.arg.newpath. Check `journalctl -u airdr-m3-honeyfile` for 'No Falco correlation found' lines."
+      always:
+        - name: Rename the decoy back regardless of outcome (never leave a real decoy's filename altered)
+          ansible.builtin.command: mv /srv/finance/Q3_2026_Payroll_Master.xlsx.rename_verify /srv/finance/Q3_2026_Payroll_Master.xlsx
+          changed_when: true
+          failed_when: false
+
+        - name: Wait for the rename-back to also process (keeps the registry's own state consistent before this playbook exits)
+          ansible.builtin.wait_for:
+            timeout: 3
+
+        - name: Report M3 rename-correlation verification result
+          ansible.builtin.debug:
+            msg: "M3 watcher Falco-correlated RENAME match count in its recent journal: {{ m3_rename_correlation_check.stdout | default('(check did not run)') | trim }}"

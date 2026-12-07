@@ -1,0 +1,55 @@
+---
+# AI-RDR - open the M4 threat-intel service port (5004) on airdr-ml through
+# UFW, ONLY from airdr-detect.
+#
+# ARM (airdr-flask on airdr-detect) calls M4's /enrich endpoint for
+# honeyfile/threat-intel enrichment. M4 has no authentication of its own, so
+# the rule is a named from_ip, never a blanket allow. (Docker-published ports
+# bypass UFW's INPUT chain; the rule documents intent and covers host-mode
+# deployments - the Proxmox per-VM firewall, configure_airdr_ml_firewall.yml,
+# is the enforcing layer.)
+#
+# The original version also opened the aggregator ingest port (8100) for the
+# retired Wazuh active-response / IRDP poll callers; that path is not part of
+# the current pipeline and is omitted.
+#
+# Usage:
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/50_ml/setup_airdr_ml_pipeline_firewall.yml
+
+- name: Open M4 (5004) to airdr-detect only
+  hosts: airdr-ml
+  become: true
+  gather_facts: false
+
+  vars:
+    m4_port: 5004
+    m4_allowed_from:
+      - "{{ hostvars['airdr-detect'].ansible_host }}"
+
+  tasks:
+    - name: Check UFW is present
+      ansible.builtin.command: which ufw
+      register: ufw_present
+      changed_when: false
+      failed_when: false
+
+    - name: Allow airdr-detect to reach M4's /enrich endpoint
+      community.general.ufw:
+        rule: allow
+        proto: tcp
+        port: "{{ m4_port | string }}"
+        from_ip: "{{ item }}"
+        comment: "m4-threat-intel - airdr-flask threat-intel lookup only"
+      loop: "{{ m4_allowed_from }}"
+      when: ufw_present.rc == 0
+
+    - name: Show the resulting UFW rules (for audit)
+      ansible.builtin.command: ufw status numbered
+      register: ufw_status
+      changed_when: false
+      when: ufw_present.rc == 0
+
+    - name: Report
+      ansible.builtin.debug:
+        msg: "{{ ufw_status.stdout_lines | default([]) | select('search', m4_port | string) | list }}"
+      when: ufw_present.rc == 0

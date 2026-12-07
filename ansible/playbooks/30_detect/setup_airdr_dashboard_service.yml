@@ -1,0 +1,127 @@
+---
+# AI-RDR - airdr-dashboard.service on airdr-detect (first-time setup).
+#
+# Builds the git-tracked React/Vite frontend in /opt/airdr-detect/dashboard
+# (npm ci + build) and serves the static build (Vite outputs to dist/) on
+# port 3000. Upgrades Node.js to 22.x via NodeSource if the installed version
+# is too old for the build tooling. Idempotent - safe to re-run as a full
+# rebuild. Ongoing redeploys use deploy_dashboard.yml.
+#
+# Usage:
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/30_detect/setup_airdr_dashboard_service.yml
+
+- name: Set up airdr-dashboard.service for the real frontend scaffold
+  hosts: airdr-detect
+  become: true
+  gather_facts: false
+
+  vars:
+    airdr_dir: /opt/airdr-detect
+    dashboard_dir: "{{ airdr_dir }}/dashboard"
+    ssh_user: "{{ hostvars[inventory_hostname]['ssh_user'] | default(hostvars[inventory_hostname]['ansible_user']) }}"
+
+  tasks:
+    - name: Confirm the real dashboard/ scaffold is present (this playbook wires up serving it, it doesn't pull it)
+      ansible.builtin.stat:
+        path: "{{ dashboard_dir }}/package.json"
+      register: dashboard_package_json_stat
+
+    - name: Fail if dashboard/package.json is missing - pull the repository at least once first
+      ansible.builtin.fail:
+        msg: "{{ dashboard_dir }}/package.json not found - run setup_airdr_detect.yml first (the frontend must be on disk)."
+      when: not dashboard_package_json_stat.stat.exists
+
+    - name: Check the installed Node.js version
+      ansible.builtin.command: node --version
+      register: node_version_check
+      changed_when: false
+
+    - name: Upgrade Node.js to 22.x via NodeSource, if the installed version is too old for this scaffold's build tooling
+      # Vite's bundler imports node:util's `styleText`, only available in
+      # Node 20+; older Node fails the build with a SyntaxError.
+      when: node_version_check.stdout is version('v20.0.0', '<')
+      block:
+        - name: Add the NodeSource 22.x APT repo
+          ansible.builtin.shell: curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+          args:
+            executable: /bin/bash
+
+        - name: Install the upgraded nodejs package
+          ansible.builtin.apt:
+            name: nodejs
+            state: latest
+            update_cache: true
+
+        - name: Confirm the new Node.js version
+          ansible.builtin.command: node --version
+          register: node_version_after_upgrade
+          changed_when: false
+
+        - name: Show the upgraded Node.js version
+          ansible.builtin.debug:
+            msg: "Node.js upgraded: {{ node_version_check.stdout }} -> {{ node_version_after_upgrade.stdout }}"
+
+    - name: Build the dashboard for the first time (npm ci + build)
+      ansible.builtin.command: bash -c "cd '{{ dashboard_dir }}' && npm ci --silent && npm run build"
+      become_user: "{{ ssh_user }}"
+      register: dashboard_build_result
+
+    - name: Show the build output
+      ansible.builtin.debug:
+        msg: "{{ dashboard_build_result.stdout_lines }}"
+
+    - name: Write the airdr-dashboard.service unit (Vite's dist/, not the old CRA-style build/)
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/airdr-dashboard.service
+        mode: "0644"
+        owner: root
+        group: root
+        backup: true
+        content: |
+          [Unit]
+          Description=AI-RDR React dashboard (Vite build, served)
+          After=network.target
+
+          [Service]
+          Type=simple
+          User={{ ssh_user }}
+          WorkingDirectory={{ dashboard_dir }}
+          ExecStart=/usr/bin/npx --yes serve -s dist -l 3000
+          Restart=always
+          RestartSec=5
+
+          [Install]
+          WantedBy=multi-user.target
+      register: unit_file_edit
+
+    - name: Reload systemd, enable and (re)start airdr-dashboard.service
+      ansible.builtin.systemd:
+        name: airdr-dashboard
+        daemon_reload: true
+        enabled: true
+        state: restarted
+
+    - name: Allow the dashboard port through UFW
+      community.general.ufw:
+        rule: allow
+        port: "{{ dashboard_port | default(3000) | string }}"
+        proto: tcp
+        comment: "airdr-detect dashboard"
+
+    - name: Give the service a moment to come up
+      ansible.builtin.pause:
+        seconds: 2
+
+    - name: Health-check the dashboard
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:3000"
+        method: GET
+        status_code: 200
+      register: health_check
+
+    - name: Confirm result
+      ansible.builtin.debug:
+        msg:
+          unit_file_changed: "{{ unit_file_edit.changed }}"
+          health_check_status: "{{ health_check.status }}"
+          note: "Dashboard reachable at http://{{ ansible_host }}:{{ dashboard_port | default(3000) }}"

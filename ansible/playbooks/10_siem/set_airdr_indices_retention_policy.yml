@@ -1,0 +1,193 @@
+---
+# AI-RDR - ISM retention policies for the rotating ai-rdr-* indices.
+#
+# Implements the SDD's capacity design ("high-value incident, response and
+# threat-intelligence records are retained while raw telemetry can be deleted
+# first"; 90-day lab retention within ~50 GB):
+#   ROTATING (daily index-per-day, prune-eligible):
+#     ai-rdr-fs-events-*, ai-rdr-ml-detections-*, ai-rdr-network-events-*,
+#     ai-rdr-normalized-events-*, ai-rdr-raw-wazuh-logs-*  -> 90 days
+#     ai-rdr-response-audit-*  -> 365 days (higher value, but still bounded)
+#   NON-ROTATING single indices (ai-rdr-arm-action-state,
+#     ai-rdr-incident-cases, ai-rdr-pathpredict-*, ai-rdr-threat-intel-cache)
+#     deliberately get NO policy: an age-based delete on a single
+#     never-rolling index would eventually delete the ENTIRE index at once.
+#
+# Idempotent create-or-update of each policy, then explicitly attached to
+# already-existing indices (ISM only auto-attaches to newly created ones).
+#
+# Usage:
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/10_siem/set_airdr_indices_retention_policy.yml
+
+- name: Set explicit ISM retention policies on the ai-rdr-* rotating indices
+  hosts: airdr-siem
+  become: true
+  gather_facts: false
+
+  vars:
+    wazuh_docker_dir: /opt/wazuh-docker/single-node
+    indexer_url: https://localhost:9200
+    retention_tiers:
+      - policy_id: ai_rdr_raw_telemetry_retention
+        retention_days: 90
+        index_patterns:
+          - "ai-rdr-fs-events-*"
+          - "ai-rdr-ml-detections-*"
+          - "ai-rdr-network-events-*"
+          - "ai-rdr-normalized-events-*"
+          - "ai-rdr-raw-wazuh-logs-*"
+      - policy_id: ai_rdr_response_audit_retention
+        retention_days: 365
+        index_patterns:
+          - "ai-rdr-response-audit-*"
+
+  tasks:
+    - name: Check the wazuh-docker single-node deployment exists
+      ansible.builtin.stat:
+        path: "{{ wazuh_docker_dir }}/docker-compose.yml"
+      register: wazuh_compose_stat
+
+    - name: Fail if this host has no wazuh-docker deployment
+      ansible.builtin.fail:
+        msg: "{{ wazuh_docker_dir }}/docker-compose.yml not found — is this really airdr-siem?"
+      when: not wazuh_compose_stat.stat.exists
+
+    - name: Read the current live INDEXER_PASSWORD out of docker-compose.yml
+      ansible.builtin.shell: >
+        set -o pipefail;
+        grep -m1 -oP '(?<=INDEXER_PASSWORD=).*' docker-compose.yml
+      args:
+        chdir: "{{ wazuh_docker_dir }}"
+        executable: /bin/bash
+      register: indexer_pass_raw
+      changed_when: false
+      no_log: true
+
+    - name: Record the indexer admin password as a fact (not logged)
+      ansible.builtin.set_fact:
+        indexer_admin_pass: "{{ indexer_pass_raw.stdout }}"
+      no_log: true
+
+    - name: Check whether each tier's policy already exists (for idempotent update)
+      ansible.builtin.uri:
+        url: "{{ indexer_url }}/_plugins/_ism/policies/{{ item.policy_id }}"
+        method: GET
+        user: admin
+        password: "{{ indexer_admin_pass }}"
+        validate_certs: false
+        force_basic_auth: true
+        status_code: [200, 404]
+      register: existing_policies
+      no_log: true
+      loop: "{{ retention_tiers }}"
+      loop_control:
+        label: "{{ item.policy_id }}"
+
+    - name: Create or update each tier's ISM policy (hot -> delete after retention_days, ism_template for future indices)
+      ansible.builtin.uri:
+        url: >-
+          {{ indexer_url }}/_plugins/_ism/policies/{{ item.0.policy_id }}{{
+            ('?if_seq_no=' ~ item.1.json._seq_no ~ '&if_primary_term=' ~ item.1.json._primary_term)
+            if item.1.status == 200 else '' }}
+        method: PUT
+        user: admin
+        password: "{{ indexer_admin_pass }}"
+        validate_certs: false
+        force_basic_auth: true
+        status_code: [200, 201, 400, 409]
+        body_format: json
+        body:
+          policy:
+            description: >-
+              Delete {{ item.0.index_patterns | join(', ') }} indices older than
+              {{ item.0.retention_days }} days - set explicitly by
+              playbooks/10_siem/set_airdr_indices_retention_policy.yml (no implicit/
+              default retention existed for any ai-rdr-* index before this).
+            default_state: hot
+            states:
+              - name: hot
+                actions: []
+                transitions:
+                  - state_name: delete
+                    conditions:
+                      min_index_age: "{{ item.0.retention_days }}d"
+              - name: delete
+                actions:
+                  - delete: {}
+                transitions: []
+            ism_template:
+              - index_patterns: "{{ item.0.index_patterns }}"
+                priority: 100
+      register: policy_put_results
+      no_log: true
+      loop: "{{ retention_tiers | zip(existing_policies.results) | list }}"
+      loop_control:
+        label: "{{ item.0.policy_id }}"
+
+    - name: Show policy create/update results (HTTP status + response body only - no secrets)
+      ansible.builtin.debug:
+        msg:
+          policy_id: "{{ item.item.0.policy_id }}"
+          http_status: "{{ item.status | default('n/a') }}"
+          response: "{{ item.json | default(item.content | default('n/a')) }}"
+      loop: "{{ policy_put_results.results }}"
+      loop_control:
+        label: "{{ item.item.0.policy_id }}"
+
+    - name: Fail cleanly if any policy create/update did not succeed
+      ansible.builtin.fail:
+        msg: "ISM policy create/update failed for {{ item.item.0.policy_id }}: HTTP {{ item.status }}"
+      loop: "{{ policy_put_results.results }}"
+      loop_control:
+        label: "{{ item.item.0.policy_id }}"
+      when: item.status not in [200, 201]
+
+    - name: Explicitly attach each tier's policy to every currently-existing matching index
+      ansible.builtin.uri:
+        url: "{{ indexer_url }}/_plugins/_ism/add/{{ item.index_patterns | join(',') }}"
+        method: POST
+        user: admin
+        password: "{{ indexer_admin_pass }}"
+        validate_certs: false
+        force_basic_auth: true
+        status_code: [200, 404]
+        body_format: json
+        body:
+          policy_id: "{{ item.policy_id }}"
+      register: attach_results
+      loop: "{{ retention_tiers }}"
+      loop_control:
+        label: "{{ item.policy_id }}"
+
+    - name: Show attach results (per-index success/failure, no secrets)
+      ansible.builtin.debug:
+        msg:
+          policy_id: "{{ item.item.policy_id }}"
+          response: "{{ item.json | default('n/a') }}"
+      loop: "{{ attach_results.results }}"
+      loop_control:
+        label: "{{ item.item.policy_id }}"
+
+    - name: Verify - confirm every matching index now shows the right policy_id attached
+      ansible.builtin.uri:
+        url: "{{ indexer_url }}/_plugins/_ism/explain/{{ item.index_patterns | join(',') }}"
+        method: GET
+        user: admin
+        password: "{{ indexer_admin_pass }}"
+        validate_certs: false
+        force_basic_auth: true
+        status_code: 200
+      register: verify_results
+      no_log: true
+      loop: "{{ retention_tiers }}"
+      loop_control:
+        label: "{{ item.policy_id }}"
+
+    - name: Show verification (every index should show the right policy_id - not null)
+      ansible.builtin.debug:
+        msg:
+          policy_id: "{{ item.item.policy_id }}"
+          explain: "{{ item.json }}"
+      loop: "{{ verify_results.results }}"
+      loop_control:
+        label: "{{ item.item.policy_id }}"

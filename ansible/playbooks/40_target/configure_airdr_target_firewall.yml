@@ -1,0 +1,46 @@
+---
+# AI-RDR - hypervisor-level network containment for airdr-target (the
+# endpoint that runs ransomware samples). OPTIONAL: only applies when the
+# lab runs on Proxmox VE and the `proxmox` inventory group is populated;
+# with an empty group this play is skipped.
+#
+# airdr-target would otherwise sit on a flat LAN with a default route - a
+# live sample could reach every other host. Enforcement is on the VM's own
+# vNIC at the hypervisor (see tasks/proxmox_vm_firewall.yml), so a
+# root-compromised guest cannot disable it. Everything not listed below is
+# DROPPED in both directions and logged (blocked attempts become part of the
+# detonation dataset).
+#
+# Allowlist:
+#   IN  <- Ansible control node          tcp 22   (automation)
+#   IN  <- airdr-detect                  tcp 22   (ARM response actions run
+#                                                  over SSH as arm-executor)
+#   OUT -> airdr-siem                    tcp 9200 (Zeek shipper -> OpenSearch)
+#   OUT -> airdr-kafka                   tcp 9092 (Falcosidekick -> Kafka)
+#   OUT -> airdr-detect                  tcp 5000 (M3 honeyfile watcher and
+#                                                  fast local watcher -> ARM)
+# DNS is deliberately NOT allowed: every dependency is addressed by IP, and
+# DNS is a classic C2 / exfiltration channel for a live sample.
+#
+# Usage:
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/40_target/configure_airdr_target_firewall.yml
+
+- name: Proxmox per-VM firewall for airdr-target
+  hosts: proxmox
+  become: false
+  gather_facts: false
+
+  vars:
+    fw_vmid: "{{ airdr_target_vmid }}"
+    fw_net0: "{{ airdr_target_net0 }}"
+    fw_guest_ip: "{{ hostvars['airdr-target'].ansible_host }}"
+    fw_rules:
+      - "IN ACCEPT -p tcp -dport 22 -source {{ ansible_controller_ip }}"
+      - "IN ACCEPT -p tcp -dport 22 -source {{ hostvars['airdr-detect'].ansible_host }}"
+      - "OUT ACCEPT -p tcp -dest {{ hostvars['airdr-siem'].ansible_host }} -dport 9200"
+      - "OUT ACCEPT -p tcp -dest {{ hostvars['airdr-kafka'].ansible_host }} -dport 9092"
+      - "OUT ACCEPT -p tcp -dest {{ hostvars['airdr-detect'].ansible_host }} -dport 5000"
+
+  tasks:
+    - name: Apply the per-VM firewall
+      ansible.builtin.include_tasks: ../../tasks/proxmox_vm_firewall.yml

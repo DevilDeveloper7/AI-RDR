@@ -1,0 +1,63 @@
+---
+# AI-RDR - point ARM at the M4 threat-intel service on airdr-ml.
+#
+# Adds Environment=M4_THREAT_INTEL_URL=http://<airdr-ml>:5004 to
+# airdr-flask.service (narrow lineinfile edit, never a re-template), so
+# backend/app.py's _default_threat_intel_client() (ARM's honeyfile path)
+# builds a real M4ThreatIntelClient instead of None. M4 has no auth of its
+# own; access is restricted to airdr-detect by
+# setup_airdr_ml_pipeline_firewall.yml (and the Proxmox firewall).
+#
+# Refuses to wire the URL unless M4's /health answers 200 from airdr-detect.
+#
+# Usage:
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/50_ml/wire_m4_threat_intel_into_airdr_flask.yml
+
+- name: Wire M4's real URL into airdr-flask.service's environment
+  hosts: airdr-detect
+  become: true
+  gather_facts: false
+
+  vars:
+    m4_url: "http://{{ hostvars['airdr-ml'].ansible_host }}:5004" # airdr-ml
+
+  tasks:
+    - name: Confirm M4 is actually reachable from here before wiring it in (fail loud, not silently point at an unreachable service)
+      ansible.builtin.command: "curl -s -m 5 -o /dev/null -w '%{http_code}' {{ m4_url }}/health"
+      register: m4_health_check
+      changed_when: false
+      failed_when: false
+
+    - name: Fail if M4's /health isn't reachable/healthy (HTTP 200 expected)
+      ansible.builtin.fail:
+        msg: >-
+          {{ m4_url }}/health did not return 200 (got '{{ m4_health_check.stdout }}', rc={{ m4_health_check.rc }}) -
+          not wiring M4_THREAT_INTEL_URL to point at an unreachable service. Make sure
+          deploy_ml_pipeline.yml (m4-threat-intel publishes 5004) and setup_airdr_ml_pipeline_firewall.yml
+          have run against airdr-ml first.
+      when: m4_health_check.stdout | trim != "200"
+
+    - name: Add the M4_THREAT_INTEL_URL environment line to the already-deployed airdr-flask.service unit, if not already present
+      ansible.builtin.lineinfile:
+        path: /etc/systemd/system/airdr-flask.service
+        line: "Environment=M4_THREAT_INTEL_URL={{ m4_url }}"
+        insertbefore: "^ExecStart=.*$"
+        state: present
+        backup: true
+      register: m4_edit
+
+    - name: Reload systemd and restart airdr-flask.service to pick up the new environment
+      ansible.builtin.systemd:
+        name: airdr-flask
+        daemon_reload: true
+        state: restarted
+      when: m4_edit.changed
+
+    - name: Show verification info
+      ansible.builtin.debug:
+        msg:
+          m4_health_before_wiring: "{{ m4_health_check.stdout }}"
+          m4_url_wired: "{{ m4_edit.changed }}"
+          note: >-
+            airdr-flask.service restarted only if the unit file actually changed - a second
+            run of this playbook is then a correct no-op (lineinfile dedupes an exact match).

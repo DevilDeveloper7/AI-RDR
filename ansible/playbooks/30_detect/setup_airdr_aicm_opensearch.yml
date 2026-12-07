@@ -1,0 +1,358 @@
+---
+# AI-RDR - dedicated OpenSearch credential: AICM incident-case store.
+#
+# Used by backend/aicm.py's OpenSearchCaseStore to persist incident cases.
+#
+# Least privilege per component: a separate credential rather than reusing
+# another component's, so no component holds standing access to indices it
+# has no reason to touch.
+#   - role `aicm_case_store_role`: read+write+create_index on ai-rdr-incident-cases* only - no other permissions;
+#   - internal user `aicm-case-store`, mapped to that role only;
+#   - password generated ON airdr-siem and pushed straight to Infisical
+#     (/airdr/aicm); never written to the repo or a task log.
+# Created via the OpenSearch Security REST API (persists into the
+# .opendistro_security index; no securityadmin.sh/restart needed), then
+# verified with a real request using the new user.
+#
+# Play 2 (airdr-detect) fetches it into aicm_opensearch.env and makes sure
+# airdr-flask.service references that file (EnvironmentFile=-...).
+#
+# Requires extra-vars INFISICAL_PROJECT_ID, INFISICAL_CLIENT_ID,
+# INFISICAL_CLIENT_SECRET (Infisical machine identity) - see README.
+#
+# Usage:
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/30_detect/setup_airdr_aicm_opensearch.yml -e @secrets.yml
+
+- name: Provision the AICM incident-case-store OpenSearch credential on airdr-siem
+  hosts: airdr-siem
+  become: true
+  gather_facts: false
+
+  vars:
+    wazuh_docker_dir: /opt/wazuh-docker/single-node
+    indexer_url: https://localhost:9200
+    infisical_address: "{{ airdr_infisical_address }}"
+    infisical_env: "{{ airdr_infisical_env }}"
+    infisical_secret_path: "/airdr/aicm"
+    aicm_role_name: aicm_case_store_role
+    aicm_user_name: aicm-case-store
+    provision_script_path: /root/.provision_aicm_case_store.sh
+
+  tasks:
+    - name: Fail fast if Infisical machine-identity credentials aren't set
+      ansible.builtin.assert:
+        that:
+          - infisical_project_id_var is defined
+          - infisical_client_id_var is defined
+          - infisical_client_secret_var is defined
+        fail_msg: >-
+          INFISICAL_PROJECT_ID / INFISICAL_CLIENT_ID / INFISICAL_CLIENT_SECRET must be set via
+          extra-vars from a vars file / environment (see README) - never as plain -e on a shared/logged CLI.
+      vars:
+        infisical_project_id_var: "{{ INFISICAL_PROJECT_ID | default(omit) }}"
+        infisical_client_id_var: "{{ INFISICAL_CLIENT_ID | default(omit) }}"
+        infisical_client_secret_var: "{{ INFISICAL_CLIENT_SECRET | default(omit) }}"
+
+    - name: Check the wazuh-docker single-node directory exists
+      ansible.builtin.stat:
+        path: "{{ wazuh_docker_dir }}/docker-compose.yml"
+      register: wazuh_compose_stat
+
+    - name: Fail if this host has no wazuh-docker deployment
+      ansible.builtin.fail:
+        msg: "{{ wazuh_docker_dir }}/docker-compose.yml not found — is this really airdr-siem?"
+      when: not wazuh_compose_stat.stat.exists
+
+    - name: Write the provisioning script (admin credential + new password never touch this playbook's own stdout/log)
+      ansible.builtin.copy:
+        dest: "{{ provision_script_path }}"
+        mode: "0700"
+        owner: root
+        group: root
+        content: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          cd {{ wazuh_docker_dir }}
+          INDEXER_URL="{{ indexer_url }}"
+          ADMIN_PASS=$(grep -m1 'INDEXER_PASSWORD' docker-compose.yml | sed 's/.*=//')
+          ROLE="{{ aicm_role_name }}"
+          USER="{{ aicm_user_name }}"
+
+          INFISICAL_ADDRESS="{{ infisical_address }}"
+          INFISICAL_ENV_SLUG="{{ infisical_env }}"
+          INFISICAL_SECRET_PATH="{{ infisical_secret_path }}"
+          INFISICAL_FOLDER_NAME="{{ infisical_secret_path | regex_replace('^/', '') }}"
+
+          : "${INFISICAL_PROJECT_ID:?missing}"
+          : "${INFISICAL_CLIENT_ID:?missing}"
+          : "${INFISICAL_CLIENT_SECRET:?missing}"
+
+          NEW_PASS=$(openssl rand -base64 48 | tr -dc 'A-Za-z0-9' | cut -c1-32)
+
+          # --- create the scoped role: read+write+create_index on ai-rdr-incident-cases* only ---
+          role_code=$(curl -sk -o /root/.aicm_os_role_resp.log -w '%{http_code}' \
+            -X PUT "${INDEXER_URL}/_plugins/_security/api/roles/${ROLE}" \
+            -u "admin:${ADMIN_PASS}" -H 'Content-Type: application/json' \
+            -d '{
+              "cluster_permissions": [],
+              "index_permissions": [
+                {"index_patterns": ["ai-rdr-incident-cases*"], "allowed_actions": ["read", "write", "create_index"]}
+              ]
+            }')
+          if [ "$role_code" != "200" ] && [ "$role_code" != "201" ]; then
+            echo '{"status":"error","reason":"role create/update failed (http '"$role_code"') - see /root/.aicm_os_role_resp.log"}'
+            exit 1
+          fi
+          rm -f /root/.aicm_os_role_resp.log
+
+          # --- create the internal user, mapped to that role only ---
+          user_code=$(curl -sk -o /root/.aicm_os_user_resp.log -w '%{http_code}' \
+            -X PUT "${INDEXER_URL}/_plugins/_security/api/internalusers/${USER}" \
+            -u "admin:${ADMIN_PASS}" -H 'Content-Type: application/json' \
+            -d "$(python3 -c 'import json,sys; print(json.dumps({"password": sys.argv[1], "opendistro_security_roles": [sys.argv[2]], "description": "AICM incident-case store - read+write ai-rdr-incident-cases* only"}))' "$NEW_PASS" "$ROLE")")
+          if [ "$user_code" != "200" ] && [ "$user_code" != "201" ]; then
+            echo '{"status":"error","reason":"user create/update failed (http '"$user_code"') - see /root/.aicm_os_user_resp.log","role_created":true}'
+            exit 1
+          fi
+          rm -f /root/.aicm_os_user_resp.log
+
+          # --- verify: new user can write+read its own index, and is rejected for an out-of-scope index ---
+          write_check=$(curl -sk -o /dev/null -w '%{http_code}' -u "${USER}:${NEW_PASS}" \
+            -X PUT "${INDEXER_URL}/ai-rdr-incident-cases/_doc/_provision_check" \
+            -H 'Content-Type: application/json' -d '{"case_id":"_provision_check","entity":"probe"}')
+          read_check=$(curl -sk -o /dev/null -w '%{http_code}' -u "${USER}:${NEW_PASS}" "${INDEXER_URL}/ai-rdr-incident-cases/_doc/_provision_check")
+          scope_check=$(curl -sk -o /dev/null -w '%{http_code}' -u "${USER}:${NEW_PASS}" "${INDEXER_URL}/wazuh-alerts-*/_search?size=0")
+          curl -sk -o /dev/null -u "admin:${ADMIN_PASS}" -X DELETE "${INDEXER_URL}/ai-rdr-incident-cases/_doc/_provision_check" || true
+
+          if [ "$write_check" != "200" ] && [ "$write_check" != "201" ]; then
+            echo '{"status":"error","reason":"new user cannot write ai-rdr-incident-cases (http '"$write_check"') - scope is wrong"}'
+            exit 1
+          fi
+          if [ "$read_check" != "200" ]; then
+            echo '{"status":"error","reason":"new user cannot read back ai-rdr-incident-cases (http '"$read_check"') - scope is wrong"}'
+            exit 1
+          fi
+          if [ "$scope_check" = "200" ]; then
+            echo '{"status":"error","reason":"new user CAN read wazuh-alerts-* - role is too broad, not scoped correctly"}'
+            exit 1
+          fi
+
+          # --- push to Infisical ---
+          infisical_login() {
+            local resp token
+            resp=$(curl -s -X POST "${INFISICAL_ADDRESS}/api/v1/auth/universal-auth/login" \
+              -H "Content-Type: application/json" \
+              -d "$(python3 -c 'import json,sys; print(json.dumps({"clientId": sys.argv[1], "clientSecret": sys.argv[2]}))' "$INFISICAL_CLIENT_ID" "$INFISICAL_CLIENT_SECRET")" 2>/dev/null)
+            token=$(echo "$resp" | python3 -c 'import sys,json; print(json.load(sys.stdin)["accessToken"])' 2>/dev/null)
+            echo "$token"
+          }
+
+          access_token=$(infisical_login)
+          if [ -z "$access_token" ]; then
+            echo '{"status":"error","reason":"infisical universal-auth login failed - credential was NOT pushed (but is live on the indexer)"}'
+            exit 1
+          fi
+
+          # ensure the target folder (and its parent, e.g. /airdr) exists
+          set +e
+          for folder_spec in "$(dirname "$INFISICAL_SECRET_PATH")" "$INFISICAL_SECRET_PATH"; do
+            [ "$folder_spec" = "/" ] && continue
+            curl -s -o /dev/null -X POST "${INFISICAL_ADDRESS}/api/v1/folders" \
+              -H "Authorization: Bearer ${access_token}" -H "Content-Type: application/json" \
+              -d "$(python3 -c 'import json,sys,posixpath; p=sys.argv[3]; print(json.dumps({"workspaceId": sys.argv[1], "environment": sys.argv[2], "name": posixpath.basename(p), "path": posixpath.dirname(p) or "/"}))' "$INFISICAL_PROJECT_ID" "$INFISICAL_ENV_SLUG" "$folder_spec")"
+          done
+          set -e
+
+          secrets_body=$(NEW_PASS="$NEW_PASS" python3 - "$INFISICAL_SECRET_PATH" "$INFISICAL_ENV_SLUG" "$INFISICAL_PROJECT_ID" "$USER" <<'PYEOF'
+          import json
+          import os
+          import sys
+
+          secret_path, env_slug, project_id, user = sys.argv[1:5]
+          password = os.environ["NEW_PASS"]
+          body = {
+              "workspaceId": project_id,
+              "environment": env_slug,
+              "secretPath": secret_path,
+              "secrets": [
+                  {"secretKey": "AICM_OPENSEARCH_PASSWORD", "secretValue": password},
+                  {"secretKey": "AICM_OPENSEARCH_USER", "secretValue": user},
+                  {"secretKey": "AICM_OPENSEARCH_HOST", "secretValue": "{{ hostvars[\'airdr-siem\'].ansible_host }}"},
+                  {"secretKey": "AICM_OPENSEARCH_PORT", "secretValue": "9200"},
+              ],
+          }
+          print(json.dumps(body))
+          PYEOF
+          )
+
+          # POST creates (400 "Secret already exist" if this path was already populated by an
+          # earlier run - e.g. a rotation); PATCH updates in that case - same idempotency fix
+          # every prior credential playbook already applies.
+          http_code=$(curl -s -o /root/.aicm_os_infisical_resp.log -w '%{http_code}' \
+            -X POST "${INFISICAL_ADDRESS}/api/v3/secrets/batch/raw" \
+            -H "Authorization: Bearer ${access_token}" \
+            -H "Content-Type: application/json" \
+            -d "$secrets_body")
+
+          if [ "$http_code" = "400" ] && grep -q 'Secret already exist' /root/.aicm_os_infisical_resp.log; then
+            http_code=$(curl -s -o /root/.aicm_os_infisical_resp.log -w '%{http_code}' \
+              -X PATCH "${INFISICAL_ADDRESS}/api/v3/secrets/batch/raw" \
+              -H "Authorization: Bearer ${access_token}" \
+              -H "Content-Type: application/json" \
+              -d "$secrets_body")
+          fi
+
+          if [ "$http_code" != "200" ]; then
+            echo '{"status":"error","reason":"infisical push failed (http '"$http_code"') - credential is live but NOT recorded - see /root/.aicm_os_infisical_resp.log"}'
+            exit 1
+          fi
+          rm -f /root/.aicm_os_infisical_resp.log
+          echo '{"status":"success","role":"'"$ROLE"'","user":"'"$USER"'","write_check_http":"'"$write_check"'","read_check_http":"'"$read_check"'","out_of_scope_check_http":"'"$scope_check"'"}'
+
+    - name: Provision the role+user and push the credential to Infisical
+      ansible.builtin.command: "bash {{ provision_script_path }}"
+      environment:
+        INFISICAL_PROJECT_ID: "{{ INFISICAL_PROJECT_ID }}"
+        INFISICAL_CLIENT_ID: "{{ INFISICAL_CLIENT_ID }}"
+        INFISICAL_CLIENT_SECRET: "{{ INFISICAL_CLIENT_SECRET }}"
+      register: provision_result
+      changed_when: "'\"status\":\"success\"' in provision_result.stdout"
+      no_log: true
+
+    - name: Fail loudly if provisioning failed
+      ansible.builtin.fail:
+        msg: "aicm-case-store provisioning failed: {{ provision_result.stdout }}"
+      when: "'\"status\":\"success\"' not in provision_result.stdout"
+
+    - name: Show what was granted (for audit)
+      ansible.builtin.debug:
+        msg:
+          aicm_os_user: "{{ aicm_user_name }}"
+          aicm_os_role: "{{ aicm_role_name }}"
+          scope: "read+write+create_index on ai-rdr-incident-cases* only — verified (write+read succeeded, other indices denied)"
+          infisical_path: "{{ infisical_secret_path }}"
+
+- name: Wire the AICM case-store credential into airdr-detect's systemd env
+  hosts: airdr-detect
+  become: true
+  gather_facts: false
+
+  vars:
+    infisical_address: "{{ airdr_infisical_address }}"
+    infisical_env: "{{ airdr_infisical_env }}"
+    infisical_secret_path: "/airdr/aicm"
+    airdr_dir: /opt/airdr-detect
+    aicm_os_env_path: "{{ airdr_dir }}/aicm_opensearch.env"
+    ssh_user: "{{ hostvars[inventory_hostname]['ssh_user'] | default(hostvars[inventory_hostname]['ansible_user']) }}"
+
+  tasks:
+    - name: Fail fast if Infisical machine-identity credentials aren't set
+      ansible.builtin.assert:
+        that:
+          - infisical_project_id_var is defined
+          - infisical_client_id_var is defined
+          - infisical_client_secret_var is defined
+        fail_msg: >-
+          INFISICAL_PROJECT_ID / INFISICAL_CLIENT_ID / INFISICAL_CLIENT_SECRET must be set via
+          extra-vars from a vars file / environment (see README) - never as plain -e on a shared/logged CLI.
+      vars:
+        infisical_project_id_var: "{{ INFISICAL_PROJECT_ID | default(omit) }}"
+        infisical_client_id_var: "{{ INFISICAL_CLIENT_ID | default(omit) }}"
+        infisical_client_secret_var: "{{ INFISICAL_CLIENT_SECRET | default(omit) }}"
+
+    - name: Write the Infisical fetch script (credential never touches this playbook's own stdout/log)
+      ansible.builtin.copy:
+        dest: /root/.fetch_aicm_opensearch_from_infisical.sh
+        mode: "0700"
+        owner: root
+        group: root
+        content: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          INFISICAL_ADDRESS="{{ infisical_address }}"
+          INFISICAL_ENV_SLUG="{{ infisical_env }}"
+          INFISICAL_SECRET_PATH="{{ infisical_secret_path }}"
+          DEST="{{ aicm_os_env_path }}"
+
+          : "${INFISICAL_PROJECT_ID:?missing}"
+          : "${INFISICAL_CLIENT_ID:?missing}"
+          : "${INFISICAL_CLIENT_SECRET:?missing}"
+
+          resp=$(curl -s -X POST "${INFISICAL_ADDRESS}/api/v1/auth/universal-auth/login" \
+            -H "Content-Type: application/json" \
+            -d "$(python3 -c 'import json,sys; print(json.dumps({"clientId": sys.argv[1], "clientSecret": sys.argv[2]}))' "$INFISICAL_CLIENT_ID" "$INFISICAL_CLIENT_SECRET")" 2>/dev/null)
+          access_token=$(echo "$resp" | python3 -c 'import sys,json; print(json.load(sys.stdin)["accessToken"])' 2>/dev/null)
+          if [ -z "$access_token" ]; then
+            echo '{"status":"error","reason":"infisical universal-auth login failed"}'
+            exit 1
+          fi
+
+          raw=$(curl -s -G "${INFISICAL_ADDRESS}/api/v3/secrets/raw" \
+            --data-urlencode "workspaceId=${INFISICAL_PROJECT_ID}" \
+            --data-urlencode "environment=${INFISICAL_ENV_SLUG}" \
+            --data-urlencode "secretPath=${INFISICAL_SECRET_PATH}" \
+            -H "Authorization: Bearer ${access_token}")
+
+          env_lines=$(echo "$raw" | python3 -c '
+          import sys, json
+          d = json.load(sys.stdin)
+          for s in d.get("secrets", []):
+              key = s["secretKey"]
+              value = s["secretValue"]
+              print(f"{key}={value}")
+          ')
+          if [ -z "$env_lines" ]; then
+            echo '{"status":"error","reason":"no secrets found at '"$INFISICAL_SECRET_PATH"'"}'
+            exit 1
+          fi
+
+          umask 077
+          printf '%s\n' "$env_lines" > "$DEST"
+          chmod 600 "$DEST"
+          chown {{ ssh_user }}:{{ ssh_user }} "$DEST"
+          echo '{"status":"success"}'
+
+    - name: Fetch the credential and write it to the AICM OpenSearch env file
+      ansible.builtin.command: bash /root/.fetch_aicm_opensearch_from_infisical.sh
+      environment:
+        INFISICAL_PROJECT_ID: "{{ INFISICAL_PROJECT_ID }}"
+        INFISICAL_CLIENT_ID: "{{ INFISICAL_CLIENT_ID }}"
+        INFISICAL_CLIENT_SECRET: "{{ INFISICAL_CLIENT_SECRET }}"
+      register: infisical_fetch_result
+      changed_when: "'\"status\":\"success\"' in infisical_fetch_result.stdout"
+      no_log: true
+
+    - name: Fail loudly if the Infisical fetch failed
+      ansible.builtin.fail:
+        msg: "Infisical fetch failed: {{ infisical_fetch_result.stdout }}"
+      when: "'\"status\":\"success\"' not in infisical_fetch_result.stdout"
+
+    # Deliberately NOT done via setup_airdr_detect.yml - see this file's own
+    # header comment for why (that playbook re-extracts a pinned, stale
+    # tarball snapshot over /opt/airdr-detect/backend/, which would wipe out
+    # every real change made since). A narrow, idempotent lineinfile edit
+    # against the already-deployed unit instead.
+    - name: Add the AICM EnvironmentFile line to the already-deployed airdr-flask.service unit, if not already present
+      ansible.builtin.lineinfile:
+        path: /etc/systemd/system/airdr-flask.service
+        line: "EnvironmentFile=-{{ aicm_os_env_path }}"
+        insertbefore: "^ExecStart=.*$"
+        state: present
+        backup: true
+      register: unit_edit
+
+    # insertbefore the single ExecStart= line keeps every EnvironmentFile=
+    # line grouped together above it, matching the unit's existing layout
+    # (arm_opensearch.env's own line is already there the same way) - purely
+    # cosmetic, systemd collects every EnvironmentFile= regardless of its
+    # position relative to ExecStart=. A second run with the exact same
+    # `line:` is a correct no-op (lineinfile dedupes an exact match), not a
+    # growing pile of duplicate EnvironmentFile lines.
+    - name: Reload systemd and restart airdr-flask.service to pick up the new env file
+      ansible.builtin.systemd:
+        name: airdr-flask
+        daemon_reload: true
+        state: restarted
+      when: unit_edit.changed

@@ -1,0 +1,226 @@
+---
+# AI-RDR - fast local watcher on airdr-target.
+#
+# A small daemon that reads Falco's own events directly on the host (no
+# Kafka/Faust hop) and runs three independent heuristics - write+delete
+# burst, ransom-note spray, mass rename - see
+# files/airdr/fast_local_watcher/run_fast_local_watcher.py's module docstring.
+# It exists because the ML path (Falco -> Kafka -> Faust -> ARM) is
+# seconds-to-tens-of-seconds behind a payload that can encrypt thousands of
+# files in that time.
+#
+# Observe-only by DEFAULT. With -e local_fast_freeze_enabled=1 the watcher
+# also contains the matching process locally (zero network hop) and reports
+# it to ARM (/api/arm/fast_freeze), which opens a PB-FAST-FREEZE case that
+# the ML path must corroborate. This is a real safety boundary: any process
+# matching a heuristic gets frozen, including a false positive on ambient
+# noise. Only enable it on a host that can be snapshotted/rolled back.
+#
+# Containment layers (files/airdr/fast_local_watcher/airdr_containment.py):
+#   -e containment_layers=signal            (default - SIGSTOP)
+#   -e containment_layers=cgroup            (cpu.max + io.max + cgroup freeze)
+#   -e containment_layers=cgroup,bpf        (+ in-kernel deny-write)
+#   -e containment_layers=cgroup,bpf,fanotify
+#   -e containment_measure_seconds=5 -e quarantine_hold_seconds=240
+#   -e quarantine_timeout_action=hold|release
+#   -e containment_selftest=true  -> after deploy, run airdr_containment.py's
+#      synthetic 4-thread write-storm self-test once per layer set in
+#      containment_selftest_matrix (proves each layer in isolation, no
+#      malware involved).
+# Note: SIGSTOP alone can be defeated by a payload that ptraces itself; the
+# cgroup/bpf layers do not depend on signal delivery.
+#
+# Requires setup_airdr_falco_fast_output_path.yml (event source "file").
+#
+# Usage:
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/40_target/setup_airdr_fast_local_watcher.yml
+#   ansible-playbook ... setup_airdr_fast_local_watcher.yml -e local_fast_freeze_enabled=1 -e containment_layers=cgroup,bpf
+
+- name: Deploy the fast local watcher (PoC - observe-only by default, real freeze if local_fast_freeze_enabled=1)
+  hosts: airdr-target
+  become: true
+  gather_facts: false
+
+  vars:
+    watcher_dir: /opt/airdr-fast-local-watcher
+    # Paths relative to files/airdr/; each lands in watcher_dir by basename.
+    # falco_file_tail.py is shared with the forwarder and the M3 watcher.
+    watcher_files:
+      - fast_local_watcher/run_fast_local_watcher.py
+      - fast_local_watcher/airdr_containment.py
+      - falco_forwarder/falco_file_tail.py
+    watcher_event_source: "{{ falco_event_source | default('file') }}"
+    # Separate var name from the -e override below (local_fast_freeze_
+    # enabled) deliberately - a self-referencing "x: {{ x | default() }}"
+    # default is fragile across Ansible versions (merge-order-dependent
+    # recursive-template warnings on some), so this computes the
+    # effective value into its own name instead.
+    watcher_local_fast_freeze_enabled: "{{ local_fast_freeze_enabled | default('0') }}"
+    watcher_containment_layers: "{{ containment_layers | default('signal') }}"
+    watcher_measure_seconds: "{{ containment_measure_seconds | default('5') }}"
+    watcher_hold_seconds: "{{ quarantine_hold_seconds | default('240') }}"
+    # hold (default): keep pids frozen past the deadline, fail closed;
+    # release: auto-thaw. See _timeout_action().
+    watcher_timeout_action: "{{ quarantine_timeout_action | default('hold') }}"
+    watcher_selftest_matrix: "{{ containment_selftest_matrix | default(['signal', 'cgroup', 'bpf', 'fanotify', 'cgroup,bpf,fanotify']) }}"
+
+  tasks:
+    - name: Create the fast local watcher directory
+      ansible.builtin.file:
+        path: "{{ watcher_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0750"
+
+    - name: Deploy the watcher script
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../files/airdr/{{ item }}"
+        dest: "{{ watcher_dir }}/{{ item | basename }}"
+        owner: root
+        group: root
+        mode: "0640"
+      loop: "{{ watcher_files }}"
+      register: watcher_files_write
+
+    - name: Validate the deployed script compiles cleanly before (re)starting the service
+      ansible.builtin.command: python3 -m py_compile {{ watcher_dir }}/{{ item | basename }}
+      loop: "{{ watcher_files }}"
+      changed_when: false
+
+    - name: Write the systemd unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/airdr-fast-local-watcher.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=AI-RDR fast local watcher (PoC; real local freeze when LOCAL_FAST_FREEZE_ENABLED=1) — see {{ watcher_dir }}/run_fast_local_watcher.py
+          After=network.target falco-modern-bpf.service
+
+          [Service]
+          Type=simple
+          User=root
+          WorkingDirectory={{ watcher_dir }}
+          # Root: reads Falco's output (same access level Falco itself
+          # runs with) and must be able to contain any pid on the host.
+          Environment=LOCAL_FAST_FREEZE_ENABLED={{ watcher_local_fast_freeze_enabled }}
+          Environment=CONTAINMENT_LAYERS={{ watcher_containment_layers }}
+          Environment=CONTAINMENT_MEASURE_SECONDS={{ watcher_measure_seconds }}
+          Environment=QUARANTINE_HOLD_SECONDS={{ watcher_hold_seconds }}
+          Environment=QUARANTINE_TIMEOUT_ACTION={{ watcher_timeout_action }}
+          Environment=FALCO_EVENT_SOURCE={{ watcher_event_source }}
+          Environment=ARM_FAST_FREEZE_URL=http://{{ hostvars['airdr-detect'].ansible_host }}:5000/api/arm/fast_freeze
+          ExecStart=/usr/bin/python3 {{ watcher_dir }}/run_fast_local_watcher.py
+          Restart=always
+          RestartSec=5
+
+          [Install]
+          WantedBy=multi-user.target
+      register: watcher_unit_write
+
+    - name: Reload systemd and (re)start the fast local watcher
+      ansible.builtin.systemd:
+        name: airdr-fast-local-watcher
+        daemon_reload: true
+        enabled: true
+        state: restarted
+      when: watcher_files_write.changed or watcher_unit_write.changed
+
+    - name: Wait for the watcher to attach to Falco's journal
+      ansible.builtin.wait_for:
+        timeout: 3
+
+    - name: Confirm the service is actually active (not crash-looping)
+      ansible.builtin.command: systemctl is-active airdr-fast-local-watcher
+      register: watcher_active
+      changed_when: false
+      failed_when: false
+
+    - name: Fail loudly if the watcher isn't active
+      ansible.builtin.assert:
+        that: watcher_active.stdout == "active"
+        fail_msg: "airdr-fast-local-watcher is not active - check `journalctl -u airdr-fast-local-watcher` before going any further."
+
+    - name: "Verify: a safe synthetic burst in /tmp trips the heuristic (5+ write-opens + 2+ deletes within 2 s)"
+      block:
+        - name: Generate the synthetic burst (6 writes, 3 deletes, well-formed real syscalls, never touches real data)
+          ansible.builtin.shell: |
+            for i in 1 2 3 4 5 6; do
+              echo "synthetic $i" > /tmp/airdr_fast_watcher_synthetic_$i.txt
+            done
+            rm -f /tmp/airdr_fast_watcher_synthetic_1.txt /tmp/airdr_fast_watcher_synthetic_2.txt /tmp/airdr_fast_watcher_synthetic_3.txt
+          args:
+            executable: /bin/bash
+          changed_when: true
+
+        - name: Wait for Falco to emit the events and the watcher to process them
+          ansible.builtin.wait_for:
+            timeout: 5
+
+        - name: Check the watcher's own trips log for a real trip from this verification run
+          ansible.builtin.shell: tail -n 20 {{ watcher_dir }}/trips.jsonl 2>/dev/null | grep -c 'write_delete_burst' || true
+          args:
+            executable: /bin/bash
+          register: watcher_trip_check
+          changed_when: false
+          failed_when: false
+
+        # _log_trip() logs "TRIP (observe-only, no freeze): ..." or
+        # "TRIP (froze pid=...): ..." - both contain "TRIP (".
+        - name: Also check the service's own journal (belt-and-suspenders, in case the trips file write itself failed)
+          ansible.builtin.shell: journalctl -u airdr-fast-local-watcher --no-pager -n 50 | grep -c 'TRIP (' || true
+          args:
+            executable: /bin/bash
+          register: watcher_journal_check
+          changed_when: false
+
+        - name: Fail loudly if the synthetic burst produced zero trips anywhere
+          ansible.builtin.assert:
+            that: (watcher_journal_check.stdout | trim | int) > 0
+            fail_msg: "Synthetic burst produced zero 'TRIP (' log lines - check `journalctl -u airdr-fast-local-watcher` for the real reason (Falco rule not matching /tmp, journalctl -f not attached, or a bug in the heuristic)."
+      always:
+        - name: Clean up any synthetic files left over (never leave test artifacts behind)
+          ansible.builtin.shell: rm -f /tmp/airdr_fast_watcher_synthetic_*.txt
+          args:
+            executable: /bin/bash
+          changed_when: false
+          failed_when: false
+
+        - name: Report fast local watcher verification result
+          ansible.builtin.debug:
+            msg: "Fast local watcher TRIP count in its recent journal: {{ watcher_journal_check.stdout | default('(check did not run)') | trim }} - trips log check: {{ watcher_trip_check.stdout | default('(check did not run)') | trim }}"
+
+    - name: Show the watcher's containment initialisation lines (layer load results)
+      ansible.builtin.shell: journalctl -u airdr-fast-local-watcher --no-pager -n 40 | grep -E 'containment' || true
+      args:
+        executable: /bin/bash
+      register: watcher_containment_init
+      changed_when: false
+
+    - name: Print containment initialisation
+      ansible.builtin.debug:
+        msg: "{{ watcher_containment_init.stdout_lines }}"
+
+    # Synthetic proof of each layer in isolation: a 4-thread fsync'ing
+    # write+rename storm in /var/tmp (the real sample's shape, nothing
+    # destructive) is contained with one layer set at a time and measured
+    # with the same sampler the watcher uses on real trips. Transient: the
+    # writer is killed and released afterwards, its BPF programs detach
+    # when the self-test process exits.
+    - name: "Containment self-test: one synthetic write storm per layer set"
+      ansible.builtin.command: python3 {{ watcher_dir }}/airdr_containment.py {{ item }}
+      loop: "{{ watcher_selftest_matrix }}"
+      register: containment_selftest_results
+      changed_when: false
+      failed_when: false
+      when: containment_selftest | default(false) | bool
+
+    - name: "Containment self-test: results"
+      ansible.builtin.debug:
+        msg: "{{ item.item }} rc={{ item.rc | default('?') }} -> {{ item.stdout | default('') }} || stderr: {{ item.stderr | default('') | truncate(1500) }}"
+      loop: "{{ containment_selftest_results.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: containment_selftest | default(false) | bool

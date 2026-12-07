@@ -1,0 +1,168 @@
+---
+# AI-RDR - install Falco (modern eBPF probe) on airdr-target and load the
+# AIRDR ransomware rules.
+#
+# Why Falco: the project originally used host-wide auditd watches. auditd's
+# single-threaded netlink kernel->userspace transport has a hard throughput
+# ceiling independent of CPU/disk; an unscoped watch on open/openat/execve
+# generated more events/s than it could drain, so its backlog refilled and
+# started dropping events under ordinary ambient load - a ransomware burst
+# lasting ~165 ms could land in that gap. eBPF-based tools (Falco, Tetragon)
+# use per-CPU ring buffers and in-kernel filtering instead. Falco was chosen
+# because detection-only is all this project needs, and its modern eBPF probe
+# is bundled into the userspace binary (no kernel module; needs BTF, i.e.
+# /sys/kernel/btf/vmlinux - present on Ubuntu 22.04's 5.15 kernel).
+#
+# Output: JSON to a local file (/var/log/falco/falco_events.json), capped by
+# logrotate (copytruncate - Falco keeps the fd open and does not reopen on a
+# signal). Later playbooks add the Falcosidekick/Kafka path
+# (setup_airdr_falco_json_and_falcosidekick.yml) and then move it off Falco's
+# hot path (setup_airdr_falco_fast_output_path.yml).
+#
+# Rules: files/airdr/falco/airdr_ransomware_pattern.yaml (re-deploy changes
+# with deploy_falco_ransomware_rules_update.yml).
+#
+# Usage:
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/40_target/setup_airdr_falco_ransomware_watch.yml
+
+- name: Install Falco (modern eBPF) with the AIRDR ransomware rules
+  hosts: airdr-target
+  become: true
+  gather_facts: true
+
+  tasks:
+    - name: Ensure prerequisites for Falco's official apt repo are present
+      ansible.builtin.apt:
+        name:
+          - curl
+          - gnupg
+          - apt-transport-https
+          - ca-certificates
+        state: present
+        update_cache: true
+
+    - name: Add Falco's official GPG key
+      ansible.builtin.get_url:
+        url: https://falco.org/repo/falcosecurity-packages.asc
+        dest: /usr/share/keyrings/falco-archive-keyring.asc
+        mode: "0644"
+
+    - name: Add Falco's official apt repository
+      ansible.builtin.apt_repository:
+        repo: "deb [signed-by=/usr/share/keyrings/falco-archive-keyring.asc] https://download.falco.org/packages/deb stable main"
+        filename: falcosecurity
+        state: present
+
+    - name: Install Falco (modern eBPF driver - no kernel module/headers needed)
+      ansible.builtin.apt:
+        name: falco
+        state: present
+        update_cache: true
+
+    - name: Ensure Falco's own log directory exists
+      ansible.builtin.file:
+        path: /var/log/falco
+        state: directory
+        owner: root
+        group: root
+        mode: "0750"
+
+    - name: Write the AIRDR ransomware-pattern rules (host-wide, no path scoping)
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../files/airdr/falco/airdr_ransomware_pattern.yaml"
+        dest: /etc/falco/rules.d/airdr_ransomware_pattern.yaml
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Configure Falco to emit JSON
+      ansible.builtin.lineinfile:
+        path: /etc/falco/falco.yaml
+        regexp: "^json_output:"
+        line: "json_output: true"
+
+    - name: Enable Falco's file_output channel
+      ansible.builtin.blockinfile:
+        path: /etc/falco/falco.yaml
+        # The marker is an idempotency key blockinfile matches against;
+        # setup_airdr_falco_fast_output_path.yml relies on the same block.
+        marker: "# {mark} ANSIBLE MANAGED BLOCK: airdr experiment file_output"
+        block: |
+          file_output:
+            enabled: true
+            keep_alive: true
+            filename: /var/log/falco/falco_events.json
+
+    # With keep_alive: true Falco holds this file open and writes forever;
+    # uncapped it once filled the target's root disk. copytruncate (not
+    # create) because Falco keeps its fd open and has no reopen-on-signal.
+    - name: Cap /var/log/falco/falco_events.json with logrotate (copytruncate - Falco holds the fd open, no reopen-on-signal support)
+      ansible.builtin.copy:
+        dest: /etc/logrotate.d/airdr-falco-json
+        content: |
+          /var/log/falco/falco_events.json {
+              size 100M
+              rotate 3
+              compress
+              missingok
+              notifempty
+              copytruncate
+          }
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Ensure Falco starts on boot and is running
+      ansible.builtin.systemd:
+        name: falco
+        enabled: true
+        state: restarted
+        daemon_reload: true
+
+    - name: Wait for Falco to finish loading its eBPF probe
+      ansible.builtin.wait_for:
+        timeout: 5
+
+    - name: Confirm Falco is actually active (not crash-looping on the eBPF probe)
+      ansible.builtin.command: systemctl is-active falco
+      register: falco_active
+      changed_when: false
+      failed_when: false
+
+    - name: Fail loudly if Falco isn't active
+      ansible.builtin.assert:
+        that: falco_active.stdout == "active"
+        fail_msg: "Falco is not active - check `journalctl -u falco` for the real error (common causes: BTF missing, probe load failure)."
+
+    - name: "Verify: perform a write + unlink and confirm Falco's log catches it"
+      block:
+        - name: Run the exact pattern - open a new file for write, close it, then unlink an unrelated throwaway file
+          ansible.builtin.shell: |
+            set -e
+            echo test > /root/.falco_verify_write_target_$$
+            touch /root/.falco_verify_delete_target_$$
+            rm -f /root/.falco_verify_delete_target_$$
+            rm -f /root/.falco_verify_write_target_$$
+          changed_when: false
+
+        - name: Wait 2s for Falco to write its own output
+          ansible.builtin.wait_for:
+            timeout: 2
+
+        - name: Check Falco's JSON log for a fresh AIRDR broad fs write-open entry
+          ansible.builtin.shell: "grep -c 'AIRDR broad fs write-open' /var/log/falco/falco_events.json || true"
+          register: falco_write_check
+          changed_when: false
+
+        - name: Fail loudly if Falco caught nothing at all
+          ansible.builtin.assert:
+            that: (falco_write_check.stdout | trim | int) > 0
+            fail_msg: "Falco produced zero AIRDR broad fs write-open events after a real file write - the eBPF probe or rule may not actually be working."
+      always:
+        - name: Report Falco verification result
+          ansible.builtin.debug:
+            msg: "Falco AIRDR broad-fs-write-open events logged so far: {{ falco_write_check.stdout | trim }}"
+
+    - name: Report
+      ansible.builtin.debug:
+        msg: "Falco installed via modern eBPF probe, AIRDR rules loaded, JSON file output verified. Next: setup_airdr_falco_json_and_falcosidekick.yml"

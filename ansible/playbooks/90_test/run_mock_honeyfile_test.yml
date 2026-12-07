@@ -1,0 +1,288 @@
+---
+# AI-RDR - end-to-end smoke test with a SAFE mock ransomware script, plus a
+# fired -> detected -> responded timing table.
+#
+# Runs files/airdr/testing/mock_ransomware_behavior.py on airdr-target:
+#
+#   1. --honeyfiles - touches the seeded decoy files. Exercises both
+#      honeyfile paths:
+#        a. Falco "AIRDR Honeyfile access" (CRITICAL) -> Falcosidekick ->
+#           Kafka -> Faust -> ARM (honeyfile_triggered=true -> PB-04)
+#        b. the M3 inotify watcher -> ARM directly, correlated with Falco's
+#           eBPF process attribution
+#
+#   2. --simulate-mass-encryption - creates 50 synthetic files in its own
+#      scratch dir (/srv/.airdr-mock-scratch), overwrites them with
+#      high-entropy bytes and renames them .locked (never touches the real
+#      decoys). Exercises the ML path: Falco's broad write-open rule ->
+#      Kafka -> Faust score_window() -> model v5 + host-burst corroboration
+#      -> ARM. Known scope limit: rename-family syscalls are not captured by
+#      that rule, so the live rename_rate feature stays 0.
+#
+# Timeline per test:
+#   fired_at     - the script's own per-action JSON timestamps
+#   detected_at  - Falco/M3 journal timestamps and/or
+#                  ai-rdr-ml-detections-* @timestamp
+#   responded_at - ai-rdr-arm-action-state created_at/executed_at
+# Latencies (seconds) are computed between stages by build_timing_report.py
+# on the control node.
+#
+# Usage:
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/90_test/run_mock_honeyfile_test.yml
+
+- name: "Phase 1 - run both smoke tests on airdr-target, capture fired_at + Falco/M3 detected_at"
+  hosts: airdr-target
+  become: true
+  gather_facts: false
+
+  vars:
+    test_dir: /opt/airdr-mock-test
+
+  tasks:
+    - name: Create the test script directory
+      ansible.builtin.file:
+        path: "{{ test_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0750"
+
+    - name: Deploy the test script + decoy registry
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../files/airdr/testing/{{ item }}"
+        dest: "{{ test_dir }}/{{ item }}"
+        owner: root
+        group: root
+        mode: "0640"
+      loop:
+        - mock_ransomware_behavior.py
+        - honeyfile_registry.json
+
+    - name: "Confirm the safety marker exists in /srv (this host's own decoy dir - already confirmed disposable test data by this project's own design, setup_airdr_target.yml)"
+      ansible.builtin.file:
+        path: /srv/.airdr-test-safe
+        state: touch
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: "t0 - start of the whole run (millisecond precision for later OpenSearch range queries)"
+      ansible.builtin.command: date -u '+%Y-%m-%dT%H:%M:%S.%3NZ'
+      register: t0
+      changed_when: false
+
+    # ---------------------------------------------------------------
+    # Test 1: --honeyfiles
+    # ---------------------------------------------------------------
+    - name: "TEST 1 - run the honeyfile smoke test against all 7 real decoys (PB-FAST-CONTAIN can genuinely SIGKILL this process mid-run if auto-containment wins the race - rc=-9 is a real pass for THAT behavior, not a script bug, so don't fail the whole playbook over it)"
+      ansible.builtin.command: >-
+        python3 {{ test_dir }}/mock_ransomware_behavior.py
+        --target-dir /srv
+        --honeyfiles {{ test_dir }}/honeyfile_registry.json
+      register: honeyfile_run
+      changed_when: false
+      failed_when: false
+
+    - name: Wait for both honeyfile detection paths to process and reach Kafka/Faust/ARM
+      ansible.builtin.wait_for:
+        timeout: 8
+
+    - name: "t1 - boundary between test 1 and test 2"
+      ansible.builtin.command: date -u '+%Y-%m-%dT%H:%M:%S.%3NZ'
+      register: t1
+      changed_when: false
+
+    - name: "TEST 1 detected_at - Falco's own 'AIRDR Honeyfile access' hits"
+      ansible.builtin.shell: >-
+        journalctl -u falco-modern-bpf --no-pager
+        --since "{{ t0.stdout[:19] | replace('T',' ') }}" --until "{{ t1.stdout[:19] | replace('T',' ') }}"
+        | grep 'audit.key=airdr_honeyfile_access' || true
+      args:
+        executable: /bin/bash
+      register: falco_honeyfile_hits
+      changed_when: false
+
+    - name: "TEST 1 detected_at - M3 watcher's Falco-correlated ARM POSTs"
+      ansible.builtin.shell: >-
+        journalctl -u airdr-m3-honeyfile --no-pager
+        --since "{{ t0.stdout[:19] | replace('T',' ') }}" --until "{{ t1.stdout[:19] | replace('T',' ') }}"
+        | grep -E 'ARM 200|Correlated decoy=' || true
+      args:
+        executable: /bin/bash
+      register: m3_hits
+      changed_when: false
+
+    # ---------------------------------------------------------------
+    # Test 2: --simulate-mass-encryption (own scratch dir only)
+    # ---------------------------------------------------------------
+    - name: "TEST 2 - run the mass-encryption simulation (scratch dir only, never touches real decoys) - same SIGKILL tolerance as TEST 1, for the same real reason"
+      ansible.builtin.command: >-
+        python3 {{ test_dir }}/mock_ransomware_behavior.py
+        --target-dir /srv
+        --simulate-mass-encryption --file-count 50 --files-per-second 10
+      register: mass_encryption_run
+      changed_when: false
+      failed_when: false
+
+    - name: Wait for the write-open bursts to reach Falco/Kafka/Faust and for a 30s scoring window to close
+      ansible.builtin.wait_for:
+        timeout: 35
+
+    - name: "t2 - end of the whole run"
+      ansible.builtin.command: date -u '+%Y-%m-%dT%H:%M:%S.%3NZ'
+      register: t2
+      changed_when: false
+
+    - name: "TEST 2 detected_at - Falco's existing broad write-open rule (the rule that actually covers the scratch dir)"
+      ansible.builtin.shell: >-
+        journalctl -u falco-modern-bpf --no-pager
+        --since "{{ t1.stdout[:19] | replace('T',' ') }}" --until "{{ t2.stdout[:19] | replace('T',' ') }}"
+        | grep 'audit.key=airdr_falco_broad_fs_watch' || true
+      args:
+        executable: /bin/bash
+      register: falco_broadfs_hits
+      changed_when: false
+
+    - name: Clean up the mass-encryption scratch directory (never leaves synthetic files behind)
+      ansible.builtin.command: >-
+        python3 {{ test_dir }}/mock_ransomware_behavior.py --target-dir /srv --cleanup
+      changed_when: false
+
+    - name: Count results (cheap, on-host - avoids shipping megabytes of raw journal text off-host)
+      ansible.builtin.set_fact:
+        falco_honeyfile_count: "{{ falco_honeyfile_hits.stdout_lines | length }}"
+        m3_arm200_count: "{{ m3_hits.stdout_lines | select('search', 'ARM 200') | list | length }}"
+        m3_correlated_count: "{{ m3_hits.stdout_lines | select('search', 'Correlated decoy=') | list | length }}"
+        falco_broadfs_count: "{{ falco_broadfs_hits.stdout_lines | length }}"
+
+    - name: Share every fact phase 2 (airdr-detect) and phase 3 (localhost) need
+      ansible.builtin.set_fact:
+        target_run_facts:
+          t0: "{{ t0.stdout }}"
+          t1: "{{ t1.stdout }}"
+          t2: "{{ t2.stdout }}"
+          # Raw lines, not pre-parsed JSON: auto-containment may SIGKILL the
+          # script mid-write, truncating the last line; build_timing_report.py
+          # parses line by line with error recovery.
+          honeyfile_fired_lines: "{{ honeyfile_run.stdout_lines }}"
+          mass_encryption_fired_lines: "{{ mass_encryption_run.stdout_lines }}"
+          honeyfile_run_killed: "{{ honeyfile_run.rc | default(0) < 0 }}"
+          mass_encryption_run_killed: "{{ mass_encryption_run.rc | default(0) < 0 }}"
+          falco_honeyfile_count: "{{ falco_honeyfile_count }}"
+          falco_honeyfile_first: "{{ falco_honeyfile_hits.stdout_lines[0] | default('') }}"
+          m3_arm200_count: "{{ m3_arm200_count }}"
+          m3_correlated_count: "{{ m3_correlated_count }}"
+          m3_first_line: "{{ m3_hits.stdout_lines[0] | default('') }}"
+          falco_broadfs_count: "{{ falco_broadfs_count }}"
+          falco_broadfs_first: "{{ falco_broadfs_hits.stdout_lines[0] | default('') }}"
+      delegate_to: localhost
+      delegate_facts: true
+
+    - name: Report what happened on airdr-target itself before moving to the OpenSearch-side timeline
+      ansible.builtin.debug:
+        msg:
+          - "Window t0={{ t0.stdout }} t1(test1/2 boundary)={{ t1.stdout }} t2(end)={{ t2.stdout }}"
+          - "TEST 1 (honeyfiles): {{ honeyfile_run.stdout_lines | length }} script events fired, Falco matched {{ falco_honeyfile_count }}, M3 ARM-200s {{ m3_arm200_count }} ({{ m3_correlated_count }} Falco-correlated)"
+          - "TEST 2 (mass-encryption): {{ mass_encryption_run.stdout_lines | length }} script events fired, Falco broad-fs-write-open matched {{ falco_broadfs_count }}"
+
+- name: "Phase 2 - query ARM's own OpenSearch-backed timeline (ai-rdr-ml-detections-*, ai-rdr-arm-action-state, ai-rdr-response-audit-*)"
+  hosts: airdr-detect
+  become: true
+  gather_facts: false
+
+  vars:
+    airdr_dir: /opt/airdr-detect
+    t0: "{{ hostvars['localhost']['target_run_facts']['t0'] }}"
+    t2: "{{ hostvars['localhost']['target_run_facts']['t2'] }}"
+
+  tasks:
+    - name: "Query ai-rdr-ml-detections-* for every window ML scored for airdr-target in this run's window"
+      ansible.builtin.shell: |
+        set -a && source {{ airdr_dir }}/ml_detections_reader.env && set +a
+        curl -sk --max-time 10 -u "${ML_DETECTIONS_READ_OPENSEARCH_USER}:${ML_DETECTIONS_READ_OPENSEARCH_PASSWORD}" \
+          "https://${ML_DETECTIONS_READ_OPENSEARCH_HOST}:${ML_DETECTIONS_READ_OPENSEARCH_PORT:-9200}/ai-rdr-ml-detections-*/_search" \
+          -H 'Content-Type: application/json' \
+          -d '{
+            "size": 200,
+            "sort": [{"@timestamp": {"order": "asc"}}],
+            "query": {"bool": {"filter": [
+              {"range": {"@timestamp": {"gte": "{{ t0 }}", "lte": "{{ t2 }}"}}},
+              {"term": {"host_id.keyword": "airdr-target"}}
+            ]}}
+          }'
+      args:
+        executable: /bin/bash
+      register: ml_detections_raw
+      changed_when: false
+      failed_when: false
+
+    - name: "Query ai-rdr-arm-action-state for every action ARM logged for airdr-target in this run's window"
+      ansible.builtin.shell: |
+        set -a && source {{ airdr_dir }}/arm_opensearch.env && set +a
+        curl -sk --max-time 10 -u "${AIRDR_OPENSEARCH_USER}:${AIRDR_OPENSEARCH_PASSWORD}" \
+          "https://${AIRDR_OPENSEARCH_HOST}:${AIRDR_OPENSEARCH_PORT:-9200}/ai-rdr-arm-action-state/_search" \
+          -H 'Content-Type: application/json' \
+          -d '{
+            "size": 200,
+            "sort": [{"created_at": {"order": "asc"}}],
+            "query": {"bool": {"filter": [
+              {"range": {"created_at": {"gte": "{{ t0 }}", "lte": "{{ t2 }}"}}},
+              {"term": {"host": "airdr-target"}}
+            ]}}
+          }'
+      args:
+        executable: /bin/bash
+      register: arm_actions_raw
+      changed_when: false
+      failed_when: false
+
+    - name: "Query today's ai-rdr-response-audit-* index for the raw audit trail of whatever action_ids ARM just logged (no timestamp field exists on this index - see backend/arm.py's AuditLog.write()/_event_to_response_audit_doc(), so this is fetched by action_id, not time-ranged)"
+      ansible.builtin.shell: |
+        set -a && source {{ airdr_dir }}/response_audit_opensearch.env && set +a
+        TODAY=$(date -u '+%Y.%m.%d')
+        curl -sk --max-time 10 -u "${RESPONSE_AUDIT_OPENSEARCH_USER}:${RESPONSE_AUDIT_OPENSEARCH_PASSWORD}" \
+          "https://${RESPONSE_AUDIT_OPENSEARCH_HOST}:${RESPONSE_AUDIT_OPENSEARCH_PORT:-9200}/ai-rdr-response-audit-${TODAY}/_search" \
+          -H 'Content-Type: application/json' \
+          -d '{"size": 500, "query": {"term": {"target_entity": "airdr-target"}}}'
+      args:
+        executable: /bin/bash
+      register: response_audit_raw
+      changed_when: false
+      failed_when: false
+
+    - name: Share the three raw OpenSearch responses with localhost for the final timing report
+      ansible.builtin.set_fact:
+        opensearch_facts:
+          ml_detections_raw: "{{ ml_detections_raw.stdout | default('{}') }}"
+          arm_actions_raw: "{{ arm_actions_raw.stdout | default('{}') }}"
+          response_audit_raw: "{{ response_audit_raw.stdout | default('{}') }}"
+      delegate_to: localhost
+      delegate_facts: true
+
+- name: "Phase 3 - build the fired_at / detected_at / responded_at timing report"
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  tasks:
+    - name: Write the combined facts to a scratch file (python3 below reads it - cleaner than quoting megabytes of JSON through Jinja)
+      ansible.builtin.copy:
+        dest: /tmp/airdr_mock_test_facts.json
+        content: "{{ {'target': hostvars['localhost']['target_run_facts'], 'opensearch': hostvars['localhost']['opensearch_facts']} | to_json }}"
+        mode: "0600"
+
+    - name: Build and print the fired_at -> detected_at -> responded_at timing table
+      ansible.builtin.script: >-
+        {{ playbook_dir }}/../../files/airdr/testing/build_timing_report.py
+        /tmp/airdr_mock_test_facts.json
+      register: timing_report
+      changed_when: false
+
+    - name: Timing report
+      ansible.builtin.debug:
+        msg: "{{ timing_report.stdout_lines }}"
+
+    - name: Remove the scratch facts file
+      ansible.builtin.file:
+        path: /tmp/airdr_mock_test_facts.json
+        state: absent

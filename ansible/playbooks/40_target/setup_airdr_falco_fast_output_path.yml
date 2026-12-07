@@ -1,0 +1,275 @@
+---
+# AI-RDR - take slow outputs off Falco's alert hot path.
+#
+# Finding (real ransomware sample on airdr-target): Falco saw the payload
+# within ~0.85 s, but the fast local watcher only tripped 60-110 s later.
+# Falco hands every alert to every enabled output in turn on ONE output
+# worker; with syslog_output (-> journald, which the watchers used to read)
+# and http_output (-> Falcosidekick -> Kafka, synchronous acks) enabled it
+# drained ~250-300 events/s against ~1,400 events/s from the payload.
+# Measured on a 6,000-event burst: ~20-24 s max lag with all outputs,
+# ~11 s with http off.
+#
+# What this playbook does (falco_fast_output_path=true, the default):
+#   * Falco keeps ONLY file_output (/var/log/falco/falco_events.json, JSON,
+#     keep_alive) - a page-cache append. syslog_output and http_output are
+#     switched off in place (stock stanzas, `enabled:` only).
+#   * airdr-falco-forwarder (files/airdr/falco_forwarder/) tails that file and
+#     POSTs each event to the same Falcosidekick URL from a worker pool -
+#     Kafka and the ML pipeline get the same events, but a slow Kafka can no
+#     longer stall Falco.
+#   * The M3 honeyfile watcher gets falco_file_tail.py and reads the file for
+#     Falco correlation (journal fallback kept) - run
+#     setup_airdr_m3_honeyfile_watcher.yml first.
+#   * The fast local watcher reads the file too (its default event source is
+#     "file") - (re)deploy it with setup_airdr_fast_local_watcher.yml.
+#
+# Revert: -e falco_fast_output_path=false re-enables syslog_output and
+# http_output and stops/disables the forwarder (watchers keep working: the
+# file is still written either way).
+#
+# Usage:
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/40_target/setup_airdr_falco_fast_output_path.yml
+
+- name: Falco fast output path (file_output only + async forwarder)
+  hosts: airdr-target
+  become: true
+  gather_facts: false
+
+  vars:
+    fast_path: "{{ falco_fast_output_path | default(true) | bool }}"
+    falco_config: /etc/falco/falco.yaml
+    falco_unit: falco-modern-bpf
+    falco_events_file: /var/log/falco/falco_events.json
+    forwarder_dir: /opt/airdr-falco-forwarder
+    forwarder_workers: "{{ falco_forwarder_workers | default(8) }}"
+    # IP literal on purpose - see airdr_falco_forwarder.py (avoids a
+    # per-request /etc/hosts open that the broad open/openat rule would see).
+    sidekick_url: "http://127.0.0.1:2801/"
+    m3_dir: /opt/airdr-m3-honeyfile
+    # Stanza-scoped: "<name>:" then any comment/blank lines, then the
+    # first indented "enabled:" of that stanza only (the stock file has
+    # many stanzas sharing an identical "  enabled: ..." line).
+    syslog_enabled_re: '^(syslog_output:\n(?:[ \t]*#[^\n]*\n|[ \t]*\n)*[ \t]+enabled:)[ \t]*(?:true|false)[ \t]*$'
+    http_enabled_re: '^(http_output:\n(?:[ \t]*#[^\n]*\n|[ \t]*\n)*[ \t]+enabled:)[ \t]*(?:true|false)[ \t]*$'
+
+  tasks:
+    - name: Read Falco's current output stanzas
+      ansible.builtin.shell: |
+        set -o pipefail
+        for s in file_output syslog_output http_output; do
+          printf '%s ' "$s"; sed -n "/^$s:/,/^[a-z]/p" {{ falco_config }} | grep -v '^\s*#' | grep -E 'enabled:|keep_alive:|filename:|url:' | tr -s ' ' | tr '\n' ' '; echo
+        done
+      args:
+        executable: /bin/bash
+      register: stanzas_before
+      changed_when: false
+
+    - name: Show current output stanzas
+      ansible.builtin.debug:
+        var: stanzas_before.stdout_lines
+
+    - name: Refuse to continue unless file_output is enabled, keep_alive, JSON, at the expected path
+      ansible.builtin.assert:
+        that:
+          - "'file_output' in stanzas_before.stdout"
+          - "stanzas_before.stdout_lines | select('match', '^file_output .*enabled: true') | list | length == 1"
+          - "stanzas_before.stdout_lines | select('match', '^file_output .*keep_alive: true') | list | length == 1"
+          - "falco_events_file in stanzas_before.stdout"
+        fail_msg: >-
+          file_output is not the expected always-on JSON channel - run
+          setup_airdr_falco_ransomware_watch.yml / setup_airdr_falco_json_and_falcosidekick.yml
+          first; refusing to switch off Falco's other outputs.
+
+    - name: Check json_output is on (the file must be JSON for every consumer)
+      ansible.builtin.command: "grep -c '^json_output: true' {{ falco_config }}"
+      register: json_on
+      changed_when: false
+      failed_when: json_on.stdout | int != 1
+
+    - name: "syslog_output.enabled -> {{ 'false' if fast_path else 'true' }}"
+      ansible.builtin.replace:
+        path: "{{ falco_config }}"
+        regexp: "{{ syslog_enabled_re }}"
+        replace: '\g<1> {{ "false" if fast_path else "true" }}'
+      register: syslog_edit
+
+    - name: "http_output.enabled -> {{ 'false' if fast_path else 'true' }} (url left as is)"
+      ansible.builtin.replace:
+        path: "{{ falco_config }}"
+        regexp: "{{ http_enabled_re }}"
+        replace: '\g<1> {{ "false" if fast_path else "true" }}'
+      register: http_edit
+
+    - name: Create the forwarder directory
+      ansible.builtin.file:
+        path: "{{ forwarder_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0750"
+
+    - name: Deploy the forwarder and the shared file-tail helper
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../files/airdr/falco_forwarder/{{ item }}"
+        dest: "{{ forwarder_dir }}/{{ item }}"
+        owner: root
+        group: root
+        mode: "0640"
+      loop:
+        - airdr_falco_forwarder.py
+        - falco_file_tail.py
+      register: forwarder_files
+
+    - name: Validate the forwarder compiles
+      ansible.builtin.command: python3 -m py_compile {{ forwarder_dir }}/{{ item }}
+      loop:
+        - airdr_falco_forwarder.py
+        - falco_file_tail.py
+      changed_when: false
+
+    - name: Write the forwarder unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/airdr-falco-forwarder.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=AI-RDR async Falco file_output -> Falcosidekick forwarder
+          After=network-online.target docker.service {{ falco_unit }}.service
+
+          [Service]
+          Type=simple
+          Environment=FALCO_EVENTS_FILE={{ falco_events_file }}
+          Environment=SIDEKICK_URL={{ sidekick_url }}
+          Environment=FORWARDER_WORKERS={{ forwarder_workers }}
+          ExecStart=/usr/bin/python3 {{ forwarder_dir }}/airdr_falco_forwarder.py
+          Restart=always
+          RestartSec=2
+          # Below the watchers: it must never compete with the fast path.
+          Nice=5
+          MemoryMax=512M
+
+          [Install]
+          WantedBy=multi-user.target
+      register: forwarder_unit
+
+    # --- M3 honeyfile watcher: read the file for Falco correlation ---
+    - name: Deploy the file-tail helper and the updated M3 watcher
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../files/airdr/{{ item }}"
+        dest: "{{ m3_dir }}/{{ item | basename }}"
+        owner: root
+        group: root
+        mode: "0640"
+      loop:
+        - falco_forwarder/falco_file_tail.py
+        - m3_honeyfile/run_m3_watcher.py
+      register: m3_files
+
+    - name: Validate the M3 watcher compiles
+      ansible.builtin.command: python3 -m py_compile {{ m3_dir }}/run_m3_watcher.py
+      changed_when: false
+
+    - name: Restart the M3 watcher if its code changed
+      ansible.builtin.systemd:
+        name: airdr-m3-honeyfile
+        state: restarted
+      when: m3_files.changed
+
+    # --- apply ---
+    - name: Restart Falco if its outputs changed
+      ansible.builtin.systemd:
+        name: "{{ falco_unit }}"
+        state: restarted
+      when: syslog_edit.changed or http_edit.changed
+
+    - name: Wait for Falco to load its probe
+      ansible.builtin.pause:
+        seconds: 8
+      when: syslog_edit.changed or http_edit.changed
+
+    - name: Falco must be active
+      ansible.builtin.command: systemctl is-active {{ falco_unit }}
+      changed_when: false
+
+    - name: "Forwarder: {{ 'enabled + (re)started' if fast_path else 'stopped + disabled' }}"
+      ansible.builtin.systemd:
+        name: airdr-falco-forwarder
+        daemon_reload: true
+        enabled: "{{ fast_path }}"
+        state: "{{ ('restarted' if (forwarder_files.changed or forwarder_unit.changed or syslog_edit.changed or http_edit.changed) else 'started') if fast_path else 'stopped' }}"
+
+    # --- smoke test: a harmless 200-file rename burst must show up in the
+    # file within 2 s and be forwarded to Sidekick without failures ---
+    - name: Smoke test - rename burst, file arrival lag, forwarder delivery
+      ansible.builtin.shell: |
+        set -o pipefail
+        d=/var/tmp/airdr_fastpath_smoke_$$; mkdir -p $d
+        python3 - "$d" "{{ falco_events_file }}" <<'PYEOF'
+        import json, os, sys, threading, time
+        sys.path.insert(0, "{{ forwarder_dir }}")
+        import falco_file_tail as t
+        d, path = sys.argv[1], sys.argv[2]
+        tag = os.path.basename(d)
+        lags, done = [], threading.Event()
+        def reader():
+            for line in t.follow(path, start_at_end=True):
+                if tag in line:
+                    try:
+                        ev = json.loads(line)
+                    except ValueError:
+                        continue
+                    te = t.event_epoch(ev)
+                    if te:
+                        lags.append(time.time() - te)
+                if len(lags) >= 400 or done.is_set():
+                    return
+        th = threading.Thread(target=reader, daemon=True); th.start()
+        time.sleep(0.2)
+        for i in range(200):
+            p = f"{d}/f{i}"
+            open(p, "w").write("x")
+            os.rename(p, p + ".r")
+        th.join(30); done.set()
+        lags.sort()
+        print(json.dumps({"events_seen": len(lags),
+                          "file_lag_first_s": round(lags[0], 3) if lags else None,
+                          "file_lag_p50_s": round(lags[len(lags) // 2], 3) if lags else None,
+                          "file_lag_max_s": round(lags[-1], 3) if lags else None}))
+        PYEOF
+        rm -rf $d
+      args:
+        executable: /bin/bash
+      register: smoke
+      changed_when: false
+
+    - name: Forwarder stats after the smoke test
+      ansible.builtin.shell: sleep 11; journalctl -u airdr-falco-forwarder --no-pager -n 3 -o cat | grep FORWARDER_STATS | tail -1
+      register: fwd_stats
+      changed_when: false
+      failed_when: false
+      when: fast_path
+
+    - name: Report
+      ansible.builtin.debug:
+        msg:
+          - "fast_path={{ fast_path }} syslog_edit={{ syslog_edit.changed }} http_edit={{ http_edit.changed }}"
+          - "SMOKE {{ smoke.stdout }}"
+          - "{{ fwd_stats.stdout | default('forwarder not running (revert mode)') }}"
+
+    # What the fast watcher needs is the FIRST events of a burst quickly
+    # (its heuristics trip on ~10 renames / 3 note dirs); the tail of a
+    # large burst is bounded by Falco's own formatting throughput (~450
+    # events/s on the lab VM at ~120% CPU), not by the output path, so only
+    # first-event latency is asserted. 3 s, not 1 s: this playbook's own
+    # sudo tasks right before the burst put a few hundred exec/write-open
+    # alerts ahead of it (measured: ~1.1 s first / ~1.8 s max with these
+    # fixes, a few ms on an idle host; 13-27 s before them).
+    - name: Smoke test must see the burst start in the file quickly
+      ansible.builtin.assert:
+        that:
+          - (smoke.stdout | from_json).events_seen >= 200
+          - (smoke.stdout | from_json).file_lag_first_s < (3 if fast_path else 60)
+        fail_msg: "Falco file_output arrival too slow or incomplete: {{ smoke.stdout }}"

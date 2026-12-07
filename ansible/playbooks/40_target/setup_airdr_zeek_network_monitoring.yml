@@ -1,0 +1,447 @@
+---
+# AI-RDR - network-layer telemetry: Zeek on airdr-target.
+#
+# Installs Zeek (zeek-lts, pinned, from the official openSUSE Build Service
+# repo) in standalone mode on the target's interface, with JSON conn.log /
+# dns.log output, wrapped in systemd units (airdr-zeek.service +
+# airdr-zeek-cron.timer). A small stdlib-only shipper
+# (airdr-zeek-shipper.timer, every 60 s) bulk-writes new conn.log rows into
+# OpenSearch's daily ai-rdr-network-events-* index, which ARM's risk fusion
+# (backend/risk_fusion.py, OpenSearchNetworkSignalSource) reads on
+# airdr-detect.
+#
+# This playbook only gets real telemetry flowing; the known-good-peers
+# allowlist and internal/external classification live in the backend.
+#
+# The shipper's credential (/opt/zeek_network.env) comes from
+# setup_airdr_zeek_network_opensearch.yml - run that first (the shipper logs
+# a clean failure every tick until it exists; it never crashes the timer).
+#
+# `hosts: airdr-target` explicitly (not `all` + --limit), so a forgotten
+# --limit can never install Zeek on the other lab hosts.
+#
+# Usage:
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/40_target/setup_airdr_zeek_network_monitoring.yml
+
+- name: Set up Zeek network monitoring on AI-RDR target host
+  hosts: airdr-target
+  become: true
+  gather_facts: true
+
+  vars:
+    zeek_package_version: "8.0.10-0"
+    zeek_obs_repo_url: "https://download.opensuse.org/repositories/security:/zeek/xUbuntu_22.04/"
+    zeek_obs_gpg_key_url: "https://download.opensuse.org/repositories/security:/zeek/xUbuntu_22.04/Release.key"
+    zeek_monitor_interface: "{{ airdr_target_monitor_interface | default('eth0') }}"
+    # Must match backend/risk_fusion.py's ZeekNetworkSignalSource.zeek_log_dir
+    # default exactly - zeekctl's own `current` symlink always points at
+    # whichever timestamped log directory is actively being written to.
+    zeek_current_log_dir: /opt/zeek/logs/current
+
+  tasks:
+    # ---------------------------------------------------------------
+    # Repo + package
+    # ---------------------------------------------------------------
+    - name: Add Zeek (openSUSE Build Service) apt GPG key
+      ansible.builtin.get_url:
+        url: "{{ zeek_obs_gpg_key_url }}"
+        dest: /etc/apt/keyrings/zeek.asc
+        mode: "0644"
+      register: zeek_gpg_key_download
+
+    # OBS serves the key ASCII-armored; apt's signed-by needs the binary
+    # form, so dearmor explicitly.
+    - name: Dearmor the Zeek GPG key
+      ansible.builtin.shell: |
+        set -eo pipefail
+        gpg --dearmor < /etc/apt/keyrings/zeek.asc > /etc/apt/keyrings/zeek.gpg
+      args:
+        executable: /bin/bash
+        creates: /etc/apt/keyrings/zeek.gpg
+      when: zeek_gpg_key_download.changed
+
+    - name: Add Zeek apt repository (xUbuntu_22.04, pinned to this host's real OS version)
+      ansible.builtin.apt_repository:
+        repo: "deb [signed-by=/etc/apt/keyrings/zeek.gpg] {{ zeek_obs_repo_url }} /"
+        filename: security-zeek
+        state: present
+
+    - name: Install zeek-lts (pinned)
+      ansible.builtin.apt:
+        name: "zeek-lts={{ zeek_package_version }}"
+        state: present
+        update_cache: true
+
+    - name: Put /opt/zeek/bin on PATH for interactive shells (zeekctl/zeek-cut live there)
+      ansible.builtin.copy:
+        dest: /etc/profile.d/zeek-path.sh
+        content: |
+          export PATH="/opt/zeek/bin:$PATH"
+        owner: root
+        group: root
+        mode: "0644"
+
+    # ---------------------------------------------------------------
+    # Standalone-mode config: one interface, this host only (no worker/
+    # manager/proxy split - that's for a multi-sensor deployment this
+    # project doesn't have).
+    # ---------------------------------------------------------------
+    - name: Configure Zeek standalone node (node.cfg)
+      ansible.builtin.copy:
+        dest: /opt/zeek/etc/node.cfg
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [zeek]
+          type=standalone
+          host=localhost
+          interface={{ zeek_monitor_interface }}
+
+    # JSON output, not Zeek's default TSV - ZeekNetworkSignalSource.check()
+    # (backend/risk_fusion.py) parses conn.log/dns.log as JSON lines, same
+    # reasoning every other real log-reading piece of this codebase already
+    # follows (structured, not hand-rolled TSV column parsing).
+    - name: Enable JSON log output (local site policy)
+      ansible.builtin.lineinfile:
+        path: /opt/zeek/share/zeek/site/local.zeek
+        line: "@load policy/tuning/json-logs.zeek"
+        insertafter: EOF
+
+    # A fresh zeek-lts install has no deployed spool/broker state yet, so `zeekctl start` (what the
+    # systemd unit below calls) fails outright with "Hint: Run the zeekctl
+    # 'deploy' command to get started" - and a notify-triggered handler
+    # fires too late (handlers run at END of play, after the systemd
+    # start task below would already have failed). Fixed by running
+    # `zeekctl deploy` as an explicit, always-run, idempotent task BEFORE
+    # that systemd task - not a handler - so first-time init is guaranteed
+    # to have happened already. zeekctl deploy applies node.cfg/local.zeek
+    # changes AND starts Zeek; safe to re-run on every play, not just the
+    # first one.
+    - name: zeekctl deploy (first-time init + apply any config changes)
+      ansible.builtin.command: /opt/zeek/bin/zeekctl deploy
+      register: zeekctl_deploy_result
+      changed_when: "'done' in zeekctl_deploy_result.stdout or 'starting' in zeekctl_deploy_result.stdout"
+
+    # ---------------------------------------------------------------
+    # systemd unit, matching this project's established convention (every
+    # other AI-RDR component - wazuh-agent, auditd, airdr-flask,
+    # irdp-poll.timer - is systemd-managed, not cron-managed). Wraps
+    # zeekctl's own start/stop/check rather than reimplementing process
+    # supervision - zeekctl already owns the actual Zeek worker process
+    # lifecycle (restarting a crashed Zeek process is zeekctl's own job via
+    # `zeekctl cron`, not this unit's).
+    # ---------------------------------------------------------------
+    - name: Install airdr-zeek systemd service (wraps zeekctl start/stop)
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/airdr-zeek.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=AI-RDR Zeek network monitoring (task 2.7)
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/opt/zeek/bin/zeekctl start
+          ExecStop=/opt/zeek/bin/zeekctl stop
+          ExecReload=/opt/zeek/bin/zeekctl restart
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: reload systemd
+
+    # Self-healing: zeekctl's own documented pattern is a periodic
+    # `zeekctl cron` call to notice and restart a crashed worker - run via a
+    # systemd timer (matching irdp-poll.timer's own existing pattern in this
+    # project) instead of a real crontab entry.
+    - name: Install airdr-zeek-cron systemd service (one-shot - zeekctl cron)
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/airdr-zeek-cron.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=AI-RDR Zeek health-check (zeekctl cron)
+
+          [Service]
+          Type=oneshot
+          ExecStart=/opt/zeek/bin/zeekctl cron
+      notify: reload systemd
+
+    - name: Install airdr-zeek-cron systemd timer (every 5 minutes, matching zeekctl's own doc-recommended cadence)
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/airdr-zeek-cron.timer
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Run airdr-zeek-cron every 5 minutes
+
+          [Timer]
+          OnBootSec=5min
+          OnUnitActiveSec=5min
+
+          [Install]
+          WantedBy=timers.target
+      notify: reload systemd
+
+    - name: Enable and start airdr-zeek.service
+      ansible.builtin.systemd:
+        name: airdr-zeek.service
+        daemon_reload: true
+        enabled: true
+        state: started
+
+    - name: Enable and start airdr-zeek-cron.timer
+      ansible.builtin.systemd:
+        name: airdr-zeek-cron.timer
+        enabled: true
+        state: started
+
+    # ---------------------------------------------------------------
+    # Ships conn.log into OpenSearch's
+    # ai-rdr-network-events-* index, which backend.risk_fusion's
+    # OpenSearchNetworkSignalSource reads from on airdr-detect -
+    # ZeekNetworkSignalSource's own local-file read can never see this
+    # log across the airdr-target/airdr-detect host boundary. Needs
+    # zeek_network.env (setup_airdr_zeek_network_opensearch.yml) to
+    # already exist - runs and logs a clean failure every tick if it
+    # doesn't yet, never crashes the timer.
+    # ---------------------------------------------------------------
+    - name: Deploy the Zeek -> OpenSearch shipper script
+      ansible.builtin.copy:
+        dest: /opt/zeek_shipper.py
+        owner: root
+        group: root
+        mode: "0700"
+        content: |
+          #!/usr/bin/env python3
+          """
+          Zeek conn.log -> OpenSearch shipper.
+
+          Tails /opt/zeek/logs/current/conn.log from a persisted byte offset,
+          bulk-writes new rows into ai-rdr-network-events-{date} on airdr-siem's
+          indexer (daily-rotating, matching OpenSearchEventWriter's own append-only-
+          log convention, not a single non-rotating index the way the threat-intel
+          cache is). Renames Zeek's dotted field names to underscore form
+          (id.orig_h -> id_orig_h) and tags host_id - see
+          backend/risk_fusion.py's OpenSearchNetworkSignalSource docstring (the
+          class that reads this index back) for why.
+
+          Run via airdr-zeek-shipper.timer (every 60s,
+          setup_airdr_zeek_network_monitoring.yml). stdlib only, no pip/venv needed.
+
+          Never crashes the timer: a missing conn.log, a missing credential env
+          file, or an OpenSearch write failure all log a line and exit non-zero
+          without raising - the checkpoint is only advanced after a successful
+          write, so a failed run's lines are retried next tick, never silently lost.
+          """
+          from __future__ import annotations
+
+          import base64
+          import json
+          import ssl
+          import sys
+          import urllib.error
+          import urllib.request
+          from datetime import datetime, timezone
+
+          CONN_LOG_PATH = "/opt/zeek/logs/current/conn.log"
+          CHECKPOINT_PATH = "/opt/zeek_shipper_checkpoint.json"
+          ENV_PATH = "/opt/zeek_network.env"
+          HOST_ID = "airdr-target"
+
+
+          def _load_env(path: str) -> dict:
+              env = {}
+              with open(path) as f:
+                  for line in f:
+                      line = line.strip()
+                      if not line or "=" not in line:
+                          continue
+                      key, value = line.split("=", 1)
+                      env[key] = value
+              return env
+
+
+          def _load_checkpoint() -> int:
+              try:
+                  with open(CHECKPOINT_PATH) as f:
+                      return int(json.load(f).get("offset", 0))
+              except (OSError, ValueError, json.JSONDecodeError):
+                  return 0
+
+
+          def _save_checkpoint(offset: int) -> None:
+              with open(CHECKPOINT_PATH, "w") as f:
+                  json.dump({"offset": offset}, f)
+
+
+          def _read_new_lines(offset: int):
+              """Returns (new lines since offset, the new offset to persist). A
+              missing conn.log (Zeek not started yet, or mid-restart) degrades to
+              "no new lines," not a crash. If the file is now SMALLER than the
+              persisted offset (log rotated/truncated since the last run), restarts
+              from the top rather than seeking past end-of-file."""
+              try:
+                  with open(CONN_LOG_PATH, "rb") as f:
+                      f.seek(0, 2)
+                      size = f.tell()
+                      if offset > size:
+                          offset = 0
+                      f.seek(offset)
+                      data = f.read()
+              except OSError:
+                  return [], offset
+
+              new_offset = offset + len(data)
+              lines = data.decode("utf-8", errors="replace").splitlines()
+              return lines, new_offset
+
+
+          def _translate(doc: dict) -> dict:
+              """Zeek's real dotted field names -> this index's underscore form.
+              Only the fields OpenSearchNetworkSignalSource's own query/heuristics
+              actually use, plus a few kept for a human looking at the raw index -
+              not every field conn.log can ever carry."""
+              return {
+                  "ts": doc.get("ts"),
+                  "host_id": HOST_ID,
+                  "uid": doc.get("uid"),
+                  "id_orig_h": doc.get("id.orig_h"),
+                  "id_resp_h": doc.get("id.resp_h"),
+                  "id_orig_p": doc.get("id.orig_p"),
+                  "id_resp_p": doc.get("id.resp_p"),
+                  "proto": doc.get("proto"),
+                  "conn_state": doc.get("conn_state"),
+                  "duration": doc.get("duration"),
+                  "orig_bytes": doc.get("orig_bytes"),
+                  "resp_bytes": doc.get("resp_bytes"),
+                  "orig_ip_bytes": doc.get("orig_ip_bytes"),
+                  "resp_ip_bytes": doc.get("resp_ip_bytes"),
+              }
+
+
+          def _bulk_write(host: str, username: str, password: str, port: int, docs: list) -> int:
+              if not docs:
+                  return 0
+
+              date_str = datetime.now(timezone.utc).strftime("%Y.%m.%d")
+              index = f"ai-rdr-network-events-{date_str}"
+              lines = []
+              for doc in docs:
+                  lines.append(json.dumps({"index": {"_index": index}}))
+                  lines.append(json.dumps(doc))
+              body = ("\n".join(lines) + "\n").encode("utf-8")
+
+              auth = base64.b64encode(f"{username}:{password}".encode()).decode()
+              req = urllib.request.Request(
+                  f"https://{host}:{port}/_bulk",
+                  data=body,
+                  method="POST",
+                  headers={"Content-Type": "application/x-ndjson", "Authorization": f"Basic {auth}"},
+              )
+
+              ctx = ssl.create_default_context()
+              ctx.check_hostname = False
+              ctx.verify_mode = ssl.CERT_NONE  # same self-signed-indexer-cert handling every sibling writer already needs
+
+              with urllib.request.urlopen(req, context=ctx, timeout=10) as resp:
+                  resp.read()
+              return len(docs)
+
+
+          def main() -> int:
+              try:
+                  env = _load_env(ENV_PATH)
+              except OSError as exc:
+                  print(f"zeek_shipper: {ENV_PATH} not readable, nothing shipped this run: {exc}")
+                  return 1
+
+              offset = _load_checkpoint()
+              lines, new_offset = _read_new_lines(offset)
+
+              docs = []
+              for line in lines:
+                  line = line.strip()
+                  if not line:
+                      continue
+                  try:
+                      doc = json.loads(line)
+                  except json.JSONDecodeError:
+                      continue
+                  docs.append(_translate(doc))
+
+              try:
+                  written = _bulk_write(
+                      env["ZEEK_NETWORK_OPENSEARCH_HOST"],
+                      env["ZEEK_NETWORK_OPENSEARCH_USER"],
+                      env["ZEEK_NETWORK_OPENSEARCH_PASSWORD"],
+                      int(env["ZEEK_NETWORK_OPENSEARCH_PORT"]),
+                      docs,
+                  )
+              except (urllib.error.URLError, OSError, KeyError, ValueError) as exc:
+                  # Not advancing the checkpoint - these same lines are retried next
+                  # tick, never silently dropped.
+                  print(f"zeek_shipper: bulk write failed, checkpoint NOT advanced: {exc}")
+                  return 1
+
+              _save_checkpoint(new_offset)
+              print(f"zeek_shipper: shipped {written} docs, offset {offset} -> {new_offset}")
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+
+    - name: Install airdr-zeek-shipper systemd service (one-shot)
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/airdr-zeek-shipper.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=AI-RDR Zeek conn.log -> OpenSearch shipper (task 2.7 Phase C)
+
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/bin/python3 /opt/zeek_shipper.py
+      notify: reload systemd
+
+    - name: Install airdr-zeek-shipper systemd timer (every 60s)
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/airdr-zeek-shipper.timer
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Run airdr-zeek-shipper every 60 seconds
+
+          [Timer]
+          OnBootSec=60s
+          OnUnitActiveSec=60s
+
+          [Install]
+          WantedBy=timers.target
+      notify: reload systemd
+
+    - name: Enable and start airdr-zeek-shipper.timer
+      ansible.builtin.systemd:
+        name: airdr-zeek-shipper.timer
+        daemon_reload: true
+        enabled: true
+        state: started
+
+  handlers:
+    - name: reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true

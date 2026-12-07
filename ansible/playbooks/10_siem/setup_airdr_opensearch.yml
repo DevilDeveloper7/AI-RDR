@@ -1,0 +1,160 @@
+---
+# AI-RDR - single-node OpenSearch store on airdr-siem.
+#
+# Derived from the project's original SIEM playbook (Wazuh manager + indexer +
+# dashboard via the official wazuh-docker single-node compose stack). Wazuh
+# itself has since been retired as a detection source (Falco -> Kafka -> Faust
+# replaced it), but its OpenSearch-based INDEXER is still the backing store for
+# every ai-rdr-* index (ARM action state, incident cases, response audit, ML
+# detections, network events, ...). This playbook therefore deploys ONLY the
+# `wazuh.indexer` service from that compose project - the manager and
+# dashboard containers are never started.
+#
+# Using the vendor compose project (pinned tag) rather than a hand-rolled one
+# gives a correctly TLS-configured OpenSearch with the Security plugin
+# enabled. All later credential playbooks create narrowly scoped internal
+# users via the Security REST API and read the admin password from the
+# compose file on this host (INDEXER_PASSWORD) - it is never stored in this
+# repository.
+#
+# SECURITY NOTE: wazuh-docker ships a documented default admin password. For
+# anything beyond an isolated lab, change it (wazuh-docker docs: "Change the
+# password of Wazuh users") before running the credential playbooks.
+#
+# Requires Docker (00_base/setup_airdr_production.yml).
+#
+# Usage:
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/10_siem/setup_airdr_opensearch.yml
+
+- name: Deploy single-node OpenSearch (wazuh-docker indexer only) on airdr-siem
+  hosts: airdr-siem
+  become: true
+  gather_facts: true
+
+  vars:
+    opensearch_stack_version: "{{ airdr_opensearch_stack_version | default('4.11.2') }}"
+    wazuh_docker_dir: /opt/wazuh-docker
+    compose_dir: "{{ wazuh_docker_dir }}/single-node"
+    indexer_url: https://localhost:9200
+    # Initial index templates (settings only - setup_airdr_index_mappings.yml
+    # adds the real field mappings afterwards).
+    airdr_index_patterns:
+      - ai-rdr-raw-wazuh-logs
+      - ai-rdr-fs-events
+      - ai-rdr-normalized-events
+      - ai-rdr-ml-detections
+      - ai-rdr-threat-intel
+      - ai-rdr-response-audit
+      - ai-rdr-incident-cases
+
+  tasks:
+    - name: Check if Docker daemon is running
+      ansible.builtin.stat:
+        path: /var/run/docker.sock
+      register: docker_sock_stat
+
+    - name: Fail if Docker is not running
+      ansible.builtin.fail:
+        msg: "Docker is not running on this host. Run playbooks/00_base/setup_airdr_production.yml first."
+      when: not docker_sock_stat.stat.exists
+
+    - name: Set vm.max_map_count for OpenSearch (required, persistent)
+      ansible.posix.sysctl:
+        name: vm.max_map_count
+        value: "262144"
+        sysctl_set: true
+        state: present
+        reload: true
+
+    - name: Install git
+      ansible.builtin.apt:
+        name: git
+        state: present
+
+    - name: Check if wazuh-docker repo is already cloned
+      ansible.builtin.stat:
+        path: "{{ wazuh_docker_dir }}/.git"
+      register: wazuh_repo_stat
+
+    - name: Clone wazuh-docker at pinned release tag
+      ansible.builtin.git:
+        repo: https://github.com/wazuh/wazuh-docker.git
+        dest: "{{ wazuh_docker_dir }}"
+        version: "v{{ opensearch_stack_version }}"
+        depth: 1
+      when: not wazuh_repo_stat.stat.exists
+
+    - name: Check whether indexer TLS certs already exist
+      ansible.builtin.stat:
+        path: "{{ compose_dir }}/config/wazuh_indexer_ssl_certs/root-ca.pem"
+      register: indexer_certs_stat
+
+    - name: Generate indexer TLS certs (one-time)
+      ansible.builtin.command: docker compose -f generate-indexer-certs.yml run --rm generator
+      args:
+        chdir: "{{ compose_dir }}"
+      when: not indexer_certs_stat.stat.exists
+      changed_when: true
+
+    - name: Start ONLY the indexer (OpenSearch) service
+      ansible.builtin.command: docker compose up -d wazuh.indexer
+      args:
+        chdir: "{{ compose_dir }}"
+      register: indexer_up
+      changed_when: "'Started' in indexer_up.stderr or 'Created' in indexer_up.stderr"
+
+    - name: Read the indexer admin password from the compose file (stays on-host)
+      ansible.builtin.shell: grep -m1 'INDEXER_PASSWORD' {{ compose_dir }}/docker-compose.yml | sed 's/.*=//'
+      register: indexer_admin_pass
+      changed_when: false
+      no_log: true
+
+    - name: Wait for the OpenSearch API to respond (first boot takes a few minutes)
+      ansible.builtin.uri:
+        url: "{{ indexer_url }}"
+        method: GET
+        user: admin
+        password: "{{ indexer_admin_pass.stdout }}"
+        validate_certs: false
+        force_basic_auth: true
+        status_code: 200
+      register: indexer_health
+      until: indexer_health.status == 200
+      retries: 30
+      delay: 15
+
+    - name: Create the base ai-rdr-* index templates (settings only)
+      ansible.builtin.uri:
+        url: "{{ indexer_url }}/_index_template/{{ item }}"
+        method: PUT
+        user: admin
+        password: "{{ indexer_admin_pass.stdout }}"
+        validate_certs: false
+        force_basic_auth: true
+        body_format: json
+        body:
+          index_patterns:
+            - "{{ item }}-*"
+          template:
+            settings:
+              number_of_shards: 1
+              number_of_replicas: 0
+        status_code: [200, 201]
+      loop: "{{ airdr_index_patterns }}"
+      loop_control:
+        label: "{{ item }}-*"
+
+    - name: Allow the OpenSearch REST port from the lab hosts that use it
+      community.general.ufw:
+        rule: allow
+        port: "9200"
+        proto: tcp
+        from_ip: "{{ hostvars[item].ansible_host }}"
+        comment: "opensearch from {{ item }}"
+      loop: "{{ groups['airdr'] | difference([inventory_hostname]) }}"
+
+    - name: Show access info
+      ansible.builtin.debug:
+        msg:
+          - "OpenSearch: {{ indexer_url | replace('localhost', ansible_host) }} (admin password: INDEXER_PASSWORD in {{ compose_dir }}/docker-compose.yml)"
+          - "{{ airdr_index_patterns | length }} ai-rdr-* index templates created"

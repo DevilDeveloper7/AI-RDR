@@ -1,0 +1,166 @@
+---
+# AI-RDR - get the Falcosidekick image onto airdr-target without giving the
+# target any internet/Docker Hub egress.
+#
+# airdr-target's containment firewall is default-deny egress (see
+# configure_airdr_target_firewall.yml), so `docker pull` on the target would
+# hang. Instead the image is pulled on the Ansible CONTROL NODE with a pure
+# shell Docker Registry v2 API client (curl + jq; no docker/skopeo needed),
+# assembled as an OCI image-layout tarball, copied over the already-allowed
+# SSH path and `docker load`-ed on the target. Zero new firewall rules.
+#
+# Version pin: 2.35.1 - deliberately not `latest` and not 3.x, which ships a
+# rewritten config schema (nested outputs.kafka.brokers) incompatible with
+# the flat KAFKA_* env vars setup_airdr_falco_json_and_falcosidekick.yml sets.
+#
+# Control-node requirements: curl, jq, internet access to Docker Hub.
+#
+# Usage:
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/40_target/mirror_falcosidekick_image.yml
+
+- name: Pull falcosecurity/falcosidekick:2.35.1 via the control node's own registry access (pure shell, no docker needed)
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    image_repo: falcosecurity/falcosidekick
+    image_tag: "2.35.1"
+    local_tarball: /tmp/falcosidekick-images/falcosidekick-2.35.1.tar
+
+  tasks:
+    - name: Build the OCI image tarball via the registry v2 API
+      # {% raw %} wrapping: the jq filter below has enough literal { } characters to trip
+      # Ansible's "unbalanced jinja2 block" check once real variables are
+      # templated inline. Passing IMAGE/TAG/OUT as real environment
+      # variables (resolved by Ansible outside the script) avoids that
+      # entirely.
+      environment:
+        IMAGE: "{{ image_repo }}"
+        TAG: "{{ image_tag }}"
+        OUT: "{{ local_tarball }}"
+      ansible.builtin.shell: |
+        {% raw %}
+        set -euo pipefail
+        WORKDIR=$(mktemp -d)
+        BLOBS="$WORKDIR/blobs/sha256"
+        mkdir -p "$BLOBS" "$(dirname "$OUT")"
+        printf '%s' '{"imageLayoutVersion":"1.0.0"}' > "$WORKDIR/oci-layout"
+
+        TOKEN=$(curl -s "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${IMAGE}:pull" | jq -r .token)
+
+        ACCEPT='application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.v2+json,application/vnd.oci.image.manifest.v1+json'
+
+        LIST_JSON=$(curl -s -H "Authorization: Bearer $TOKEN" -H "Accept: $ACCEPT" \
+          "https://registry-1.docker.io/v2/${IMAGE}/manifests/${TAG}")
+        LIST_MEDIA_TYPE=$(echo "$LIST_JSON" | jq -r '.mediaType // empty')
+
+        REF="$TAG"
+        if echo "$LIST_MEDIA_TYPE" | grep -qE 'manifest.list|image.index'; then
+          PLATFORM_DIGEST=$(echo "$LIST_JSON" | jq -r '[.manifests[] | select(.platform.architecture=="amd64" and .platform.os=="linux")][0].digest')
+          if [ -n "$PLATFORM_DIGEST" ] && [ "$PLATFORM_DIGEST" != "null" ]; then
+            REF="$PLATFORM_DIGEST"
+          fi
+        fi
+
+        curl -s -D "$WORKDIR/manifest_headers.txt" -H "Authorization: Bearer $TOKEN" -H "Accept: $ACCEPT" \
+          "https://registry-1.docker.io/v2/${IMAGE}/manifests/${REF}" -o "$WORKDIR/manifest.raw"
+
+        MANIFEST_DIGEST=$(grep -i '^docker-content-digest:' "$WORKDIR/manifest_headers.txt" | awk '{print $2}' | tr -d '\r\n')
+        MANIFEST_MEDIA_TYPE=$(jq -r '.mediaType' "$WORKDIR/manifest.raw")
+        MANIFEST_HASH="${MANIFEST_DIGEST#sha256:}"
+        cp "$WORKDIR/manifest.raw" "$BLOBS/$MANIFEST_HASH"
+        MANIFEST_SIZE=$(stat -c%s "$BLOBS/$MANIFEST_HASH")
+
+        CONFIG_DIGEST=$(jq -r '.config.digest' "$WORKDIR/manifest.raw")
+        CONFIG_HASH="${CONFIG_DIGEST#sha256:}"
+        curl -sL -H "Authorization: Bearer $TOKEN" \
+          "https://registry-1.docker.io/v2/${IMAGE}/blobs/${CONFIG_DIGEST}" -o "$BLOBS/$CONFIG_HASH"
+
+        for LD in $(jq -r '.layers[].digest' "$WORKDIR/manifest.raw"); do
+          LH="${LD#sha256:}"
+          curl -sL -H "Authorization: Bearer $TOKEN" \
+            "https://registry-1.docker.io/v2/${IMAGE}/blobs/${LD}" -o "$BLOBS/$LH"
+        done
+
+        # Without an explicit platform
+        # object on the manifest descriptor in index.json, docker images
+        # lists the loaded image fine but docker compose up container
+        # creation fails with No such image against that same tag.
+        jq -n --arg mt "$MANIFEST_MEDIA_TYPE" --arg d "$MANIFEST_DIGEST" --argjson sz "$MANIFEST_SIZE" \
+          --arg ref "falcosidekick:${TAG}" \
+          '{schemaVersion:2, manifests:[{mediaType:$mt, digest:$d, size:$sz, platform:{architecture:"amd64",os:"linux"}, annotations:{"org.opencontainers.image.ref.name":$ref}}]}' \
+          > "$WORKDIR/index.json"
+
+        tar -C "$WORKDIR" -cf "$OUT" oci-layout index.json blobs
+        echo "TARBALL_READY path=$OUT size=$(stat -c%s "$OUT") manifest_digest=$MANIFEST_DIGEST"
+        rm -rf "$WORKDIR"
+        {% endraw %}
+      args:
+        executable: /bin/bash
+      register: build_result
+      changed_when: true
+
+    - name: Show build result
+      ansible.builtin.debug:
+        var: build_result.stdout_lines
+
+- name: Copy the image tarball to airdr-target and load it (no new firewall rules - uses the already-open SSH path)
+  hosts: airdr-target
+  become: true
+  gather_facts: false
+
+  vars:
+    local_tarball: /tmp/falcosidekick-images/falcosidekick-2.35.1.tar
+    remote_tarball: /tmp/falcosidekick-2.35.1.tar
+
+  tasks:
+    - name: Copy the tarball to airdr-target
+      ansible.builtin.copy:
+        src: "{{ local_tarball }}"
+        dest: "{{ remote_tarball }}"
+        mode: "0600"
+
+    - name: Load the image into docker
+      ansible.builtin.command: docker load -i {{ remote_tarball }}
+      register: load_result
+      changed_when: "'Loaded image' in load_result.stdout"
+
+    - name: Confirm the image is now present and correctly tagged
+      ansible.builtin.command: docker images falcosidekick:2.35.1
+      register: image_check
+      changed_when: false
+
+    - name: Show image check
+      ansible.builtin.debug:
+        var: image_check.stdout_lines
+
+    # Belt-and-suspenders retag: the annotation-based tag lists fine but
+    # compose's container-creation path doesn't always trust it.
+    - name: Get the real image ID (not trusting the annotation-based tag alone)
+      ansible.builtin.command: docker images --no-trunc --format "{{ '{{.ID}}' }}" falcosidekick:2.35.1
+      register: image_id
+      changed_when: false
+
+    - name: Explicitly (re)tag by image ID - belt and suspenders over the OCI annotation tag
+      ansible.builtin.command: docker tag {{ image_id.stdout_lines[0] }} falcosidekick:2.35.1
+      changed_when: true
+
+    - name: Clean up the tarball on airdr-target
+      ansible.builtin.file:
+        path: "{{ remote_tarball }}"
+        state: absent
+
+- name: Clean up the local tarball on the control node
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    local_tarball: /tmp/falcosidekick-images/falcosidekick-2.35.1.tar
+
+  tasks:
+    - name: Remove local tarball
+      ansible.builtin.file:
+        path: "{{ local_tarball }}"
+        state: absent

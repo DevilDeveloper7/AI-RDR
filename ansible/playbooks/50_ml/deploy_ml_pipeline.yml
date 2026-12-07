@@ -1,0 +1,242 @@
+---
+# AI-RDR - deploy platform/ml_pipeline onto airdr-ml and bring the
+# docker-compose stack up (redis, aggregator, ml-worker, faust-app,
+# m4-threat-intel). faust-app consumes falco-events from Kafka, scores with
+# model v5 and posts high/critical detections to ARM.
+#
+# The checkout is done HERE (never by a script that could pull and rewrite
+# itself mid-run). Pass GIT_DEPLOY_PRIVATE_KEY_B64 (base64 of an OpenSSH
+# private key - base64 keeps the multi-line PEM intact through extra-vars)
+# for a private SSH remote, plus airdr_git_known_hosts with the pinned host
+# key line(s); for a public HTTPS remote neither is needed.
+#
+# Run setup_airdr_ml_pipeline_credentials.yml first (writes
+# ml_pipeline/.env), or ml-worker exits immediately with
+# "No IRDP_OPENSEARCH_* credential configured".
+#
+# Image builds need Docker Hub + PyPI, so run this BEFORE
+# configure_airdr_ml_firewall.yml (default-deny egress). To rebuild later,
+# relax that firewall temporarily or pre-load the images.
+#
+# Play 2 makes Faust's windowed-table changelog topic log-compacted: Faust
+# auto-creates it with Kafka's default "delete" policy, which lets it grow
+# without bound and can fill the broker's disk.
+#
+# Usage:
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/50_ml/deploy_ml_pipeline.yml [-e @secrets.yml]
+
+- name: Deploy ml_pipeline to airdr-ml
+  hosts: airdr-ml
+  become: true
+  gather_facts: false
+
+  vars:
+    airdr_ml_dir: /opt/airdr-ml
+    repo_dir: "{{ airdr_ml_dir }}/AI-RDR"
+    git_url: "{{ airdr_backend_repo_url }}"
+    ssh_user: "{{ hostvars[inventory_hostname]['ssh_user'] | default(hostvars[inventory_hostname]['ansible_user']) }}"
+    deploy_key_path: "{{ airdr_ml_dir }}/.ssh/id_deploy"
+    use_deploy_key: "{{ GIT_DEPLOY_PRIVATE_KEY_B64 is defined and GIT_DEPLOY_PRIVATE_KEY_B64 | length > 0 }}"
+    git_ssh_command: >-
+      {{ ('ssh -i ' ~ deploy_key_path ~ ' -o UserKnownHostsFile=' ~ airdr_ml_dir ~ '/.ssh/known_hosts')
+         if use_deploy_key else 'ssh' }}
+    ai_rdr_backend_version: "{{ airdr_backend_repo_version | default('main') }}"
+
+  tasks:
+    - name: Ensure /opt/airdr-ml exists
+      ansible.builtin.file:
+        path: "{{ airdr_ml_dir }}"
+        state: directory
+        owner: "{{ ssh_user }}"
+        group: "{{ ssh_user }}"
+        mode: "0750"
+
+    - name: Ensure the deploy key's directory exists
+      ansible.builtin.file:
+        path: "{{ airdr_ml_dir }}/.ssh"
+        state: directory
+        owner: "{{ ssh_user }}"
+        group: "{{ ssh_user }}"
+        mode: "0700"
+      when: use_deploy_key | bool
+
+    - name: Write the git deploy key (never logged)
+      ansible.builtin.copy:
+        dest: "{{ deploy_key_path }}"
+        content: "{{ GIT_DEPLOY_PRIVATE_KEY_B64 | b64decode }}"
+        owner: "{{ ssh_user }}"
+        group: "{{ ssh_user }}"
+        mode: "0600"
+      no_log: true
+      when: use_deploy_key | bool
+
+    - name: Pin the git server's host key (never accept-new)
+      ansible.builtin.copy:
+        dest: "{{ airdr_ml_dir }}/.ssh/known_hosts"
+        content: "{{ airdr_git_known_hosts }}\n"
+        owner: "{{ ssh_user }}"
+        group: "{{ ssh_user }}"
+        mode: "0644"
+      when: use_deploy_key | bool
+
+    - name: Check whether the repo is already cloned
+      ansible.builtin.stat:
+        path: "{{ repo_dir }}/.git"
+      register: repo_already_cloned
+
+    # Not ansible.builtin.git's clone: setup_airdr_ml_pipeline_credentials.yml
+    # already created {{ repo_dir }}/{{ airdr_repo_platform_subdir }}/ml_pipeline/.env, and `git clone` refuses
+    # a non-empty destination. init + fetch + checkout tolerates it; the
+    # untracked .env simply sits alongside the checked-out tree.
+    - name: "First clone: git init"
+      ansible.builtin.command: git init {{ repo_dir }}
+      become_user: "{{ ssh_user }}"
+      when: not repo_already_cloned.stat.exists
+
+    - name: "First clone: add origin"
+      ansible.builtin.command: git -C {{ repo_dir }} remote add origin {{ git_url }}
+      become_user: "{{ ssh_user }}"
+      when: not repo_already_cloned.stat.exists
+
+    - name: "First clone: fetch {{ ai_rdr_backend_version }}"
+      ansible.builtin.command: git -C {{ repo_dir }} fetch origin {{ ai_rdr_backend_version }}
+      become_user: "{{ ssh_user }}"
+      environment:
+        GIT_SSH_COMMAND: "{{ git_ssh_command }}"
+      when: not repo_already_cloned.stat.exists
+
+    - name: "First clone: checkout {{ ai_rdr_backend_version }}"
+      ansible.builtin.command: git -C {{ repo_dir }} checkout -f -B {{ ai_rdr_backend_version }} origin/{{ ai_rdr_backend_version }}
+      become_user: "{{ ssh_user }}"
+      when: not repo_already_cloned.stat.exists
+
+    - name: Record the current HEAD SHA before pulling
+      ansible.builtin.command: git -C {{ repo_dir }} rev-parse HEAD
+      become_user: "{{ ssh_user }}"
+      register: pre_pull_sha
+      changed_when: false
+
+    - name: "Pull latest {{ ai_rdr_backend_version }}"
+      ansible.builtin.git:
+        repo: "{{ git_url }}"
+        dest: "{{ repo_dir }}"
+        version: "{{ ai_rdr_backend_version }}"
+        accept_hostkey: false
+        force: false
+      become_user: "{{ ssh_user }}"
+      environment:
+        GIT_SSH_COMMAND: "{{ git_ssh_command }}"
+
+    - name: Record HEAD SHA after pulling
+      ansible.builtin.command: git -C {{ repo_dir }} rev-parse HEAD
+      become_user: "{{ ssh_user }}"
+      register: post_pull_sha
+      changed_when: false
+
+    - name: Check ml_pipeline/.env already exists (setup_airdr_ml_pipeline_credentials.yml's job, not this playbook's)
+      ansible.builtin.stat:
+        path: "{{ repo_dir }}/{{ airdr_repo_platform_subdir }}/ml_pipeline/.env"
+      register: ml_pipeline_env_stat
+
+    - name: Warn loudly if credentials haven't been wired yet (worker will exit immediately without them)
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: {{ repo_dir }}/{{ airdr_repo_platform_subdir }}/ml_pipeline/.env does not exist yet - run
+          setup_airdr_ml_pipeline_credentials.yml first, or ml-worker will exit
+          immediately on "No IRDP_OPENSEARCH_* credential configured".
+      when: not ml_pipeline_env_stat.stat.exists
+
+    - name: Build the ml_pipeline images (docker compose plugin)
+      ansible.builtin.command: docker compose build
+      args:
+        chdir: "{{ repo_dir }}/{{ airdr_repo_platform_subdir }}/ml_pipeline"
+      become_user: "{{ ssh_user }}"
+      register: compose_build
+      changed_when: "'Building' in compose_build.stderr or 'Building' in compose_build.stdout"
+
+    - name: Bring the stack up (redis + aggregator + 1 ml-worker to start - scale separately once validated)
+      ansible.builtin.command: docker compose up -d
+      args:
+        chdir: "{{ repo_dir }}/{{ airdr_repo_platform_subdir }}/ml_pipeline"
+      become_user: "{{ ssh_user }}"
+      register: compose_up
+      changed_when: "'Started' in compose_up.stderr or 'Running' in compose_up.stderr or 'Started' in compose_up.stdout"
+      when: ml_pipeline_env_stat.stat.exists
+
+    - name: Show compose ps (what's actually running)
+      ansible.builtin.command: docker compose ps
+      args:
+        chdir: "{{ repo_dir }}/{{ airdr_repo_platform_subdir }}/ml_pipeline"
+      become_user: "{{ ssh_user }}"
+      register: compose_ps
+      changed_when: false
+      when: ml_pipeline_env_stat.stat.exists
+
+    # Checked from localhost on airdr-ml; 8100 is not exposed externally.
+    - name: Health-check the aggregator (localhost only)
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:8100/healthz"
+        return_content: true
+      register: aggregator_health
+      retries: 5
+      delay: 2
+      until: aggregator_health.status is defined and aggregator_health.status == 200
+      when: ml_pipeline_env_stat.stat.exists
+      ignore_errors: true
+
+    - name: Dump aggregator/ml-worker logs if the health check failed
+      ansible.builtin.command: docker compose logs --no-color --tail=50 aggregator ml-worker
+      args:
+        chdir: "{{ repo_dir }}/{{ airdr_repo_platform_subdir }}/ml_pipeline"
+      become_user: "{{ ssh_user }}"
+      register: compose_logs
+      changed_when: false
+      when: ml_pipeline_env_stat.stat.exists and aggregator_health.status | default(-1) != 200
+
+    - name: Report
+      ansible.builtin.debug:
+        msg:
+          pulled_from_sha: "{{ pre_pull_sha.stdout | default('(first clone)') }}"
+          pulled_to_sha: "{{ post_pull_sha.stdout }}"
+          compose_ps: "{{ compose_ps.stdout_lines | default(['(not started - missing .env, see warning above)']) }}"
+          aggregator_health: "{{ aggregator_health.json | default(aggregator_health.msg) | default('(not checked - missing .env)') }}"
+          compose_logs: "{{ compose_logs.stdout_lines | default(['(health check passed - not fetched)']) }}"
+
+# Faust creates its changelog topic with Kafka's default cleanup.policy
+# ("delete"); a changelog must be compacted (only the latest value per key
+# is needed to rebuild table state), otherwise it grows until the broker's
+# disk fills and the whole detection pipeline stops. Runs after the stack is
+# up because the topic only exists once Faust has created it.
+- name: Ensure the Faust windowed-table changelog topic is log-compacted, not retained (idempotent)
+  hosts: airdr-kafka
+  become: true
+  gather_facts: false
+
+  vars:
+    faust_changelog_topic: airdr-faust-entity-windows-changelog
+
+  tasks:
+    - name: Check whether the changelog topic exists yet (it's Faust's own, not Ansible-provisioned)
+      ansible.builtin.command: >-
+        docker exec airdr-kafka /opt/kafka/bin/kafka-topics.sh
+        --bootstrap-server localhost:9092 --list
+      register: kafka_topic_list
+      changed_when: false
+      failed_when: false
+
+    - name: Set cleanup.policy=compact (only if the topic already exists; no-op otherwise, Faust will still create it with the default policy on first run - rerun this playbook after that)
+      ansible.builtin.command: >-
+        docker exec airdr-kafka /opt/kafka/bin/kafka-configs.sh
+        --bootstrap-server localhost:9092
+        --entity-type topics --entity-name {{ faust_changelog_topic }}
+        --alter --add-config cleanup.policy=compact,segment.ms=60000,min.cleanable.dirty.ratio=0.1
+      when: faust_changelog_topic in (kafka_topic_list.stdout_lines | default([]))
+      register: compaction_fix
+      changed_when: "'Completed updating config' in compaction_fix.stdout"
+
+    - name: Report
+      ansible.builtin.debug:
+        msg: >-
+          {{ (faust_changelog_topic in (kafka_topic_list.stdout_lines | default([])))
+             | ternary('cleanup.policy=compact ensured on ' + faust_changelog_topic,
+                        faust_changelog_topic + ' does not exist yet (Faust has not created it) - rerun this playbook once ml_pipeline has processed at least one event') }}

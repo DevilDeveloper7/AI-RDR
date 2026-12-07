@@ -1,0 +1,31 @@
+---
+# ===============================
+# AI-RDR bootstrap phase - fresh VMs, root + shared bootstrap key access.
+#
+# Creates the automation user (ssh_user, passwordless sudo, per-host SSH key)
+# and verifies it works BEFORE the production phase disables root login.
+#
+# Run with the bootstrap connection settings (ansible_user=root):
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/00_base/setup_airdr_bootstrap.yml -e ansible_user=root
+# ===============================
+
+- name: Bootstrap - Update and upgrade system
+  import_playbook: update_upgrade_ubuntu.yml
+
+- name: Bootstrap - Create common (automation) user
+  import_playbook: setup_common_user.yml
+
+- name: Bootstrap - Setup sudo permissions
+  import_playbook: setup_automation_user_permissions.yml
+
+- name: Bootstrap - Generate and upload SSH keys
+  import_playbook: setup_ssh_key.yml
+
+# The per-host key generated above may not persist if the control node runs
+# in an ephemeral workspace; the production phase can authenticate with the
+# shared bootstrap key instead.
+- name: Bootstrap - Authorize the shared bootstrap key as a fallback for the automation user
+  import_playbook: authorize_shared_bootstrap_key.yml
+
+- name: Bootstrap - Verify transition readiness
+  import_playbook: transition_verification.yml

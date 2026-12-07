@@ -1,0 +1,19 @@
+---
+# ===============================
+# AI-RDR production phase - key-based automation user access.
+#
+# Only run after setup_airdr_bootstrap.yml has completed and
+# transition_verification.yml passed for every host. Hardens SSH (root login
+# disabled), installs Docker + base tooling and configures fail2ban.
+#
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/00_base/setup_airdr_production.yml
+# ===============================
+
+- name: Production - Server hardening
+  import_playbook: setup_server_base_protection.yml
+
+- name: Production - Install base applications (Docker, lazydocker, gdu, dysk, iperf3)
+  import_playbook: setup_server_base_applications_installation.yml
+
+- name: Production - Configure fail2ban
+  import_playbook: setup_fail2ban.yml

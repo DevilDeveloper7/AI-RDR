@@ -1,0 +1,280 @@
+---
+# AI-RDR - single-node Kafka broker on airdr-kafka (KRaft, no ZooKeeper).
+#
+# Day-2 configuration only: the VM itself (CPU/RAM/disk/network/cloud-init)
+# is expected to exist already.
+#
+# Install method: docker compose running the official Apache `apache/kafka`
+# image (KRaft-native since 3.7), under /opt/docker-compose/<name>, with
+# network_mode: host. Broker config is supplied entirely as KAFKA_<PROPERTY>
+# environment variables (dots -> underscores, uppercased, KAFKA_ prefix -
+# e.g. offsets.topic.replication.factor -> KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR).
+# Beyond the tuning values two pieces of plumbing are needed:
+#   - KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER is not a protocol name
+#     Kafka recognises on its own; both listeners map to PLAINTEXT.
+#   - KAFKA_LOG_DIRS on a named volume, so data survives a container recreate.
+#
+# Single-node quorum: KAFKA_CONTROLLER_QUORUM_VOTERS (1@host:9093), not the
+# newer controller.quorum.bootstrap.servers (KIP-919) - with the latter the
+# official image's entrypoint does not pass a storage-format flag
+# (--standalone / --initial-controllers) and the container crash-loops.
+#
+# Topics, created idempotently via `kafka-topics.sh --if-not-exists`:
+#   falco-events : 6 partitions, RF 1, cleanup.policy=delete (Falcosidekick -> Faust)
+#   detections   : 3 partitions, RF 1
+# Faust's internal repartition topic gets an explicit retention cap (see the
+# task below) - re-run this playbook once the ML pipeline has connected.
+#
+# Firewall: UFW allows 9092 only from airdr-target (Falcosidekick/forwarder)
+# and airdr-ml (Faust).
+#
+# Usage:
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/20_kafka/setup_airdr_kafka_broker.yml
+
+- name: Deploy the AI-RDR Kafka broker (KRaft, single-node) and create its topics
+  hosts: airdr-kafka
+  become: true
+  gather_facts: true
+
+  vars:
+    kafka_dir: /opt/docker-compose/kafka
+    kafka_container_name: airdr-kafka
+    kafka_image: "apache/kafka:4.3.2"
+    kafka_bootstrap: "localhost:9092"
+    ssh_user: "{{ hostvars[inventory_hostname]['ssh_user'] | default(hostvars[inventory_hostname]['ansible_user']) }}"
+
+    # JVM heap: keeps the G1GC/low-max-pause pattern from Kafka's reference
+    # production settings, but sized for this single broker's ~11-100
+    # events/s load instead of -Xmx6g/-Xms6g.
+    kafka_heap_opts: "-Xmx1g -Xms1g -XX:MetaspaceSize=96m -XX:+UseG1GC -XX:MaxGCPauseMillis=20 -XX:InitiatingHeapOccupancyPercent=35"
+
+    # Topics: partition counts / replication factor for a single broker.
+    kafka_topics:
+      - name: falco-events
+        partitions: 6
+        replication_factor: 1
+        cleanup_policy: delete
+      - name: detections
+        partitions: 3
+        replication_factor: 1
+        cleanup_policy: delete
+
+  tasks:
+    - name: Install Docker prerequisite packages
+      ansible.builtin.apt:
+        name:
+          - apt-transport-https
+          - ca-certificates
+          - curl
+          - gnupg
+          - lsb-release
+        state: present
+        update_cache: true
+
+    - name: Create directory for Docker's GPG key
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: Download Docker's GPG key
+      ansible.builtin.get_url:
+        url: https://download.docker.com/linux/ubuntu/gpg
+        dest: /etc/apt/keyrings/docker.asc
+        mode: "0644"
+
+    - name: Add the Docker apt repository
+      ansible.builtin.apt_repository:
+        repo: "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu {{ ansible_lsb.codename }} stable"
+        state: present
+        filename: docker
+
+    - name: Install Docker Engine + the compose plugin
+      ansible.builtin.apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-compose-plugin
+        state: present
+        update_cache: true
+
+    - name: Ensure the Docker service is running
+      ansible.builtin.systemd:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Add the automation user to the docker group
+      ansible.builtin.user:
+        name: "{{ ssh_user }}"
+        groups: docker
+        append: true
+
+    - name: Create the Kafka docker-compose directory
+      ansible.builtin.file:
+        path: "{{ kafka_dir }}"
+        state: directory
+        owner: "{{ ssh_user }}"
+        group: "{{ ssh_user }}"
+        mode: "0755"
+
+    - name: Write docker-compose.yml for the Kafka broker
+      ansible.builtin.copy:
+        dest: "{{ kafka_dir }}/docker-compose.yml"
+        owner: "{{ ssh_user }}"
+        group: "{{ ssh_user }}"
+        mode: "0644"
+        content: |
+          services:
+            kafka:
+              image: {{ kafka_image }}
+              container_name: {{ kafka_container_name }}
+              hostname: {{ kafka_container_name }}
+              restart: unless-stopped
+              # host networking: this VM's only job is this broker, so there's
+              # no bridge-network hairpin to work around and
+              # advertised.listeners can point straight at the host's LAN IP.
+              network_mode: host
+              environment:
+                # --- broker config (KRaft server.properties equivalents) ---
+                KAFKA_PROCESS_ROLES: "broker,controller"
+                KAFKA_NODE_ID: "1"
+                KAFKA_CONTROLLER_QUORUM_VOTERS: "1@localhost:9093"
+                KAFKA_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093"
+                KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+                KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://{{ ansible_host }}:9092,CONTROLLER://{{ ansible_host }}:9093"
+                KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+                # CONTROLLER isn't a protocol Kafka knows by name on its own.
+                KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"
+
+                KAFKA_NUM_NETWORK_THREADS: "3"
+                KAFKA_NUM_IO_THREADS: "8"
+                KAFKA_SOCKET_SEND_BUFFER_BYTES: "102400"
+                KAFKA_SOCKET_RECEIVE_BUFFER_BYTES: "102400"
+
+                KAFKA_NUM_PARTITIONS: "1"
+                KAFKA_NUM_RECOVERY_THREADS_PER_DATA_DIR: "2"
+
+                # Single-broker-correct values (NOT multi-broker defaults) —
+                # these all WANT to be 1 here.
+                KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+                KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+                KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+
+                KAFKA_LOG_RETENTION_HOURS: "168"
+                KAFKA_LOG_SEGMENT_BYTES: "1073741824"
+
+                # Points broker data at a named volume
+                # instead of the image's own /tmp default so it survives a
+                # container recreate.
+                KAFKA_LOG_DIRS: "/var/lib/kafka/data"
+
+                # --- JVM heap ---
+                KAFKA_HEAP_OPTS: "{{ kafka_heap_opts }}"
+              volumes:
+                - kafka_data:/var/lib/kafka/data
+
+          volumes:
+            kafka_data:
+      register: kafka_compose
+
+    - name: Start/refresh the Kafka broker
+      # `docker compose up -d` recreates the container by itself when the
+      # compose file's content (including the environment: block) changes —
+      # all of Kafka's config lives in this compose file, so there's no
+      # separate "restart if only the config changed" step needed.
+      ansible.builtin.command: docker compose up -d
+      args:
+        chdir: "{{ kafka_dir }}"
+      register: kafka_up
+      changed_when: "'Started' in kafka_up.stderr or 'Created' in kafka_up.stderr or 'Running' in kafka_up.stderr"
+
+    - name: Wait for the broker to answer on its PLAINTEXT listener
+      # Bounded polling, not a long sleep (first boot runs kafka-storage.sh
+      # format once, then starts the broker — a few seconds, not minutes, at
+      # this scale).
+      ansible.builtin.command: >-
+        docker exec {{ kafka_container_name }}
+        /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server {{ kafka_bootstrap }}
+      register: kafka_ready
+      changed_when: false
+      failed_when: false
+      until: kafka_ready.rc == 0
+      retries: 20
+      delay: 5
+
+    - name: Fail fast if the broker never came up
+      ansible.builtin.fail:
+        msg: >-
+          Kafka broker did not answer on {{ kafka_bootstrap }} after 100s —
+          check `docker logs {{ kafka_container_name }}` on {{ inventory_hostname }}.
+      when: kafka_ready.rc != 0
+
+    - name: Create the AI-RDR Kafka topics (idempotent)
+      ansible.builtin.command: >-
+        docker exec {{ kafka_container_name }}
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server {{ kafka_bootstrap }}
+        --create --if-not-exists
+        --topic {{ item.name }}
+        --partitions {{ item.partitions }}
+        --replication-factor {{ item.replication_factor }}
+        --config cleanup.policy={{ item.cleanup_policy }}
+      loop: "{{ kafka_topics }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: topic_create
+      changed_when: "'Created topic' in topic_create.stdout"
+
+    # Faust auto-creates an internal repartition topic for the ingest
+    # agent's group_by step. Unlike the table changelog topic (which Faust
+    # caps itself), it gets the broker default retention (unlimited bytes).
+    # It is a transient shuffle buffer - every message is re-keyed and
+    # consumed within seconds - but uncapped it once grew to ~10 GB, filled
+    # the broker's disk and stopped the whole pipeline. Cap it at 60 s /
+    # 512 MB per partition.
+    #
+    # Only works once the topic exists (Faust creates it on first run), so
+    # failed_when: false; re-run this playbook once the pipeline is live.
+    - name: Cap retention on Faust's internal repartition topic (prevents it filling the disk)
+      ansible.builtin.command: >-
+        docker exec {{ kafka_container_name }}
+        /opt/kafka/bin/kafka-configs.sh --bootstrap-server {{ kafka_bootstrap }}
+        --entity-type topics --entity-name faust_app.ml_pipeline.app.ingest-falco-events-entity-repartition
+        --alter --add-config retention.ms=60000,retention.bytes=536870912
+      register: repartition_retention
+      changed_when: "'Completed updating config' in repartition_retention.stdout"
+      failed_when: false
+
+    - name: Warn if the repartition topic doesn't exist yet (re-run this playbook once the pipeline has run at least once)
+      ansible.builtin.debug:
+        msg: >-
+          Repartition topic retention NOT set ({{ repartition_retention.stderr | default('unknown error') }}) -
+          the topic doesn't exist yet (Faust creates it on first real run). Re-run this
+          playbook once ml_pipeline has connected and ingested at least one event.
+      when: repartition_retention.rc != 0
+
+    - name: Allow Kafka (9092) through UFW only from its producers/consumers
+      community.general.ufw:
+        rule: allow
+        port: "9092"
+        proto: tcp
+        from_ip: "{{ hostvars[item].ansible_host }}"
+        comment: "kafka from {{ item }}"
+      loop:
+        - airdr-target
+        - airdr-ml
+
+    - name: List topics on the broker (verification)
+      ansible.builtin.command: >-
+        docker exec {{ kafka_container_name }}
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server {{ kafka_bootstrap }} --list
+      register: kafka_topic_list
+      changed_when: false
+
+    - name: Show result
+      ansible.builtin.debug:
+        msg:
+          - "Kafka broker up on {{ ansible_host }}:9092 (KRaft, single-node, no ZooKeeper)."
+          - "KAFKA_BOOTSTRAP={{ ansible_host }}:9092 — the value Falcosidekick and the Faust app consume."
+          - "Topics on broker: {{ kafka_topic_list.stdout_lines }}"

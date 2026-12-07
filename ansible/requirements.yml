@@ -1,0 +1,5 @@
+---
+# ansible-galaxy collection install -r requirements.yml
+collections:
+  - name: community.general   # ufw
+  - name: ansible.posix       # sysctl, authorized_key

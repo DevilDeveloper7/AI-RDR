@@ -1,0 +1,50 @@
+---
+# AI-RDR - (re)deploy the dashboard frontend (platform/dashboard/)
+# on airdr-detect.
+#
+# Fast-forwards the shared /opt/airdr-detect checkout and runs the backend
+# repo's scripts/deploy_dashboard_to_airdr_detect.sh (build -> restart ->
+# health-check). Unlike the backend deploy no SHAs are passed: both deploys
+# share one checkout, so SHA-based change detection could be fooled by
+# whichever deploy pulled first - the script always builds and restarts.
+#
+# Requires airdr-dashboard.service (setup_airdr_dashboard_service.yml).
+#
+# Usage:
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/30_detect/deploy_dashboard.yml
+
+- name: Deploy the dashboard frontend to airdr-detect
+  hosts: airdr-detect
+  become: true
+  gather_facts: false
+
+  vars:
+    airdr_dir: /opt/airdr-detect
+
+  tasks:
+    - name: Fetch the deployed branch
+      ansible.builtin.command: git -C {{ airdr_dir }} fetch origin {{ airdr_backend_repo_version | default('main') }}
+      become_user: "{{ ssh_user }}"
+      changed_when: false
+
+    - name: Fast-forward-only merge to the deployed branch
+      ansible.builtin.command: git -C {{ airdr_dir }} merge --ff-only origin/{{ airdr_backend_repo_version | default('main') }}
+      become_user: "{{ ssh_user }}"
+
+    - name: Confirm the deploy script exists (platform/scripts/, from the repository)
+      ansible.builtin.stat:
+        path: "{{ airdr_dir }}/scripts/deploy_dashboard_to_airdr_detect.sh"
+      register: deploy_script_stat
+
+    - name: Fail if the deploy script is missing
+      ansible.builtin.fail:
+        msg: "{{ airdr_dir }}/scripts/deploy_dashboard_to_airdr_detect.sh not found - the pull above should have brought it in; check this is the right host/branch."
+      when: not deploy_script_stat.stat.exists
+
+    - name: Run the deploy script (build -> restart -> health-check; it reports/fails on its own)
+      ansible.builtin.command: bash {{ airdr_dir }}/scripts/deploy_dashboard_to_airdr_detect.sh
+      register: deploy_result
+
+    - name: Show deploy output
+      ansible.builtin.debug:
+        msg: "{{ deploy_result.stdout_lines }}"

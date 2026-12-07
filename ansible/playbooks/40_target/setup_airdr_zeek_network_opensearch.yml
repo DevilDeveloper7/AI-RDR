@@ -1,0 +1,401 @@
+---
+# AI-RDR - OpenSearch index + credential for Zeek network telemetry.
+#
+# Play 1 (airdr-siem): index template for ai-rdr-network-events-* (an
+#   extension beyond the SDD's original seven indices).
+# Play 2 (airdr-siem): a dedicated, narrowly scoped credential, following the
+#   project's least-privilege-per-component convention:
+#     - role `zeek_network_events_role`: read+write+create_index on
+#       ai-rdr-network-events-* only, no cluster permissions;
+#     - internal user `zeek-network-agent`, mapped to that role only;
+#     - password generated ON the host and pushed straight to Infisical
+#       (/airdr/zeek-network) - never written to the repo or a task log.
+#   Created via the OpenSearch Security REST API (no securityadmin.sh).
+#   One credential for both directions: the target's shipper writes, ARM's
+#   OpenSearchNetworkSignalSource on airdr-detect reads.
+# Play 3 (airdr-target + airdr-detect): fetch it into zeek_network.env.
+#
+# Requires extra-vars INFISICAL_PROJECT_ID, INFISICAL_CLIENT_ID,
+# INFISICAL_CLIENT_SECRET (Infisical machine identity) - see README.
+#
+# Usage:
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/40_target/setup_airdr_zeek_network_opensearch.yml -e @secrets.yml
+
+- name: Create the ai-rdr-network-events-* index template on airdr-siem
+  hosts: airdr-siem
+  become: true
+  gather_facts: false
+
+  vars:
+    indexer_url: https://localhost:9200
+    index_pattern: ai-rdr-network-events-*
+    wazuh_docker_dir: /opt/wazuh-docker/single-node
+
+  tasks:
+    - name: Check the wazuh-docker single-node directory exists
+      ansible.builtin.stat:
+        path: "{{ wazuh_docker_dir }}/docker-compose.yml"
+      register: wazuh_compose_stat
+
+    - name: Fail if this host has no wazuh-docker deployment
+      ansible.builtin.fail:
+        msg: "{{ wazuh_docker_dir }}/docker-compose.yml not found — is this really airdr-siem?"
+      when: not wazuh_compose_stat.stat.exists
+
+    - name: Resolve the real indexer admin password from docker-compose.yml
+      ansible.builtin.shell: grep -m1 'INDEXER_PASSWORD' {{ wazuh_docker_dir }}/docker-compose.yml | sed 's/.*=//'
+      register: indexer_admin_pass
+      changed_when: false
+      no_log: true
+
+    # Explicit field mapping - this index is new, not covered by any
+    # existing SDD-7 template (setup_airdr_index_mappings.yml's own scope),
+    # so dynamic mapping would otherwise guess types on first write
+    # (real risk: ts as a plain float with no usable date range query,
+    # id_orig_h/id_resp_h as full-text "text" instead of exact-match
+    # "ip" - both would break OpenSearchNetworkSignalSource's own term/
+    # range filters). Field names here are the shipper's own underscore
+    # form (id_orig_h/id_resp_h, host_id) - see backend/risk_fusion.py's
+    # OpenSearchNetworkSignalSource docstring for why dotted Zeek field
+    # names (id.orig_h) are deliberately not used on the wire.
+    - name: Apply the ai-rdr-network-events-* index template
+      ansible.builtin.uri:
+        url: "{{ indexer_url }}/_index_template/ai-rdr-network-events"
+        method: PUT
+        url_username: admin
+        url_password: "{{ indexer_admin_pass.stdout }}"
+        validate_certs: false
+        force_basic_auth: true
+        body_format: json
+        status_code: [200, 201]
+        body:
+          index_patterns: ["{{ index_pattern }}"]
+          template:
+            mappings:
+              properties:
+                # double, NOT date: OpenSearch's epoch_second/epoch_millis
+                # formats reject fractional seconds, and Zeek's `ts` always
+                # carries microseconds (e.g. 1792491128.925312). The reader
+                # computes gte/lte as plain floats, so a numeric type is the
+                # correct type for how this field is queried.
+                ts: { type: double }
+                host_id: { type: keyword }
+                uid: { type: keyword }
+                id_orig_h: { type: ip }
+                id_resp_h: { type: ip }
+                id_orig_p: { type: integer }
+                id_resp_p: { type: integer }
+                proto: { type: keyword }
+                conn_state: { type: keyword }
+                duration: { type: float }
+                orig_bytes: { type: long }
+                resp_bytes: { type: long }
+                orig_ip_bytes: { type: long }
+                resp_ip_bytes: { type: long }
+
+- name: Provision the zeek-network-agent OpenSearch credential on airdr-siem
+  hosts: airdr-siem
+  become: true
+  gather_facts: false
+
+  vars:
+    wazuh_docker_dir: /opt/wazuh-docker/single-node
+    indexer_url: https://localhost:9200
+    infisical_address: "{{ airdr_infisical_address }}"
+    infisical_env: "{{ airdr_infisical_env }}"
+    infisical_secret_path: "/airdr/zeek-network"
+    zn_role_name: zeek_network_events_role
+    zn_user_name: zeek-network-agent
+    zn_index_pattern: ai-rdr-network-events-*
+    provision_script_path: /root/.provision_zeek_network_opensearch.sh
+
+  tasks:
+    - name: Fail fast if Infisical machine-identity credentials aren't set
+      ansible.builtin.assert:
+        that:
+          - infisical_project_id_var is defined
+          - infisical_client_id_var is defined
+          - infisical_client_secret_var is defined
+        fail_msg: >-
+          INFISICAL_PROJECT_ID / INFISICAL_CLIENT_ID / INFISICAL_CLIENT_SECRET must be set via
+          extra-vars from a vars file / environment (see README) - never as plain -e on a shared/logged CLI.
+      vars:
+        infisical_project_id_var: "{{ INFISICAL_PROJECT_ID | default(omit) }}"
+        infisical_client_id_var: "{{ INFISICAL_CLIENT_ID | default(omit) }}"
+        infisical_client_secret_var: "{{ INFISICAL_CLIENT_SECRET | default(omit) }}"
+
+    - name: Write the provisioning script (admin credential + new password never touch this playbook's own stdout/log)
+      ansible.builtin.copy:
+        dest: "{{ provision_script_path }}"
+        mode: "0700"
+        owner: root
+        group: root
+        content: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          exec > >(tee /root/.zeek_network_opensearch_debug.log) 2>&1
+
+          cd {{ wazuh_docker_dir }}
+          INDEXER_URL="{{ indexer_url }}"
+          ADMIN_PASS=$(grep -m1 'INDEXER_PASSWORD' docker-compose.yml | sed 's/.*=//')
+          ROLE="{{ zn_role_name }}"
+          USER="{{ zn_user_name }}"
+          ZN_INDEX_PATTERN="{{ zn_index_pattern }}"
+
+          INFISICAL_ADDRESS="{{ infisical_address }}"
+          INFISICAL_ENV_SLUG="{{ infisical_env }}"
+          INFISICAL_SECRET_PATH="{{ infisical_secret_path }}"
+          INFISICAL_FOLDER_NAME="{{ infisical_secret_path | regex_replace('^/', '') }}"
+
+          : "${INFISICAL_PROJECT_ID:?missing}"
+          : "${INFISICAL_CLIENT_ID:?missing}"
+          : "${INFISICAL_CLIENT_SECRET:?missing}"
+
+          NEW_PASS=$(openssl rand -base64 48 | tr -dc 'A-Za-z0-9' | cut -c1-32)
+
+          # --- create the scoped role: read+write+create_index on
+          # ai-rdr-network-events-* only, nothing else, no cluster_permissions ---
+          role_code=$(curl -sk -o /root/.zeek_network_role_resp.log -w '%{http_code}' \
+            -X PUT "${INDEXER_URL}/_plugins/_security/api/roles/${ROLE}" \
+            -u "admin:${ADMIN_PASS}" -H 'Content-Type: application/json' \
+            -d '{
+              "cluster_permissions": [],
+              "index_permissions": [
+                {"index_patterns": ["'"${ZN_INDEX_PATTERN}"'"], "allowed_actions": ["read", "write", "create_index"]}
+              ]
+            }')
+          if [ "$role_code" != "200" ] && [ "$role_code" != "201" ]; then
+            echo '{"status":"error","reason":"role create/update failed (http '"$role_code"') - see /root/.zeek_network_role_resp.log"}'
+            exit 1
+          fi
+          rm -f /root/.zeek_network_role_resp.log
+
+          # --- create the internal user, mapped to that role only ---
+          user_code=$(curl -sk -o /root/.zeek_network_user_resp.log -w '%{http_code}' \
+            -X PUT "${INDEXER_URL}/_plugins/_security/api/internalusers/${USER}" \
+            -u "admin:${ADMIN_PASS}" -H 'Content-Type: application/json' \
+            -d "$(python3 -c 'import json,sys; print(json.dumps({"password": sys.argv[1], "opendistro_security_roles": [sys.argv[2]], "description": "Zeek network-events - read+write+create_index on ai-rdr-network-events-* only"}))' "$NEW_PASS" "$ROLE")")
+          if [ "$user_code" != "200" ] && [ "$user_code" != "201" ]; then
+            echo '{"status":"error","reason":"user create/update failed (http '"$user_code"') - see /root/.zeek_network_user_resp.log","role_created":true}'
+            exit 1
+          fi
+          rm -f /root/.zeek_network_user_resp.log
+
+          # --- verify: new user can write+read-back a test doc in
+          # ai-rdr-network-events-{date} (create_index covers it not existing
+          # yet), and is rejected for out-of-scope indices ---
+          TEST_INDEX="ai-rdr-network-events-verification"
+          write_check=$(curl -sk -o /dev/null -w '%{http_code}' -u "${USER}:${NEW_PASS}" \
+            -X PUT "${INDEXER_URL}/${TEST_INDEX}/_doc/__credential_verification__" \
+            -H 'Content-Type: application/json' \
+            -d '{"host_id": "verification", "ts": 0}')
+          read_check=$(curl -sk -o /dev/null -w '%{http_code}' -u "${USER}:${NEW_PASS}" \
+            "${INDEXER_URL}/${TEST_INDEX}/_doc/__credential_verification__")
+          scope_check_wazuh=$(curl -sk -o /dev/null -w '%{http_code}' -u "${USER}:${NEW_PASS}" "${INDEXER_URL}/wazuh-alerts-*/_search?size=0")
+          scope_check_kibana=$(curl -sk -o /dev/null -w '%{http_code}' -u "${USER}:${NEW_PASS}" "${INDEXER_URL}/.kibana/_search?size=0")
+
+          curl -sk -o /dev/null -X DELETE -u "admin:${ADMIN_PASS}" "${INDEXER_URL}/${TEST_INDEX}" || true
+
+          if [ "$write_check" != "200" ] && [ "$write_check" != "201" ]; then
+            echo '{"status":"error","reason":"new user cannot write to '"$TEST_INDEX"' (http '"$write_check"') - scope is wrong"}'
+            exit 1
+          fi
+          if [ "$read_check" != "200" ]; then
+            echo '{"status":"error","reason":"new user cannot read back from '"$TEST_INDEX"' (http '"$read_check"') - scope is wrong"}'
+            exit 1
+          fi
+          if [ "$scope_check_wazuh" = "200" ]; then
+            echo '{"status":"error","reason":"new user CAN read wazuh-alerts-* - role is too broad, not scoped correctly"}'
+            exit 1
+          fi
+          if [ "$scope_check_kibana" = "200" ]; then
+            echo '{"status":"error","reason":"new user CAN read .kibana - role is too broad, not scoped correctly"}'
+            exit 1
+          fi
+
+          infisical_login() {
+            local resp token
+            resp=$(curl -s -X POST "${INFISICAL_ADDRESS}/api/v1/auth/universal-auth/login" \
+              -H "Content-Type: application/json" \
+              -d "$(python3 -c 'import json,sys; print(json.dumps({"clientId": sys.argv[1], "clientSecret": sys.argv[2]}))' "$INFISICAL_CLIENT_ID" "$INFISICAL_CLIENT_SECRET")" 2>/dev/null)
+            token=$(echo "$resp" | python3 -c 'import sys,json; print(json.load(sys.stdin)["accessToken"])' 2>/dev/null)
+            echo "$token"
+          }
+
+          access_token=$(infisical_login)
+          if [ -z "$access_token" ]; then
+            echo '{"status":"error","reason":"infisical universal-auth login failed - credential was NOT pushed (but is live on the indexer)"}'
+            exit 1
+          fi
+
+          # ensure the target folder (and its parent, e.g. /airdr) exists
+          set +e
+          for folder_spec in "$(dirname "$INFISICAL_SECRET_PATH")" "$INFISICAL_SECRET_PATH"; do
+            [ "$folder_spec" = "/" ] && continue
+            curl -s -o /dev/null -X POST "${INFISICAL_ADDRESS}/api/v1/folders" \
+              -H "Authorization: Bearer ${access_token}" -H "Content-Type: application/json" \
+              -d "$(python3 -c 'import json,sys,posixpath; p=sys.argv[3]; print(json.dumps({"workspaceId": sys.argv[1], "environment": sys.argv[2], "name": posixpath.basename(p), "path": posixpath.dirname(p) or "/"}))' "$INFISICAL_PROJECT_ID" "$INFISICAL_ENV_SLUG" "$folder_spec")"
+          done
+          set -e
+
+          secrets_body=$(NEW_PASS="$NEW_PASS" python3 - "$INFISICAL_SECRET_PATH" "$INFISICAL_ENV_SLUG" "$INFISICAL_PROJECT_ID" "$USER" <<'PYEOF'
+          import json
+          import os
+          import sys
+
+          secret_path, env_slug, project_id, user = sys.argv[1:5]
+          new_secrets = {
+              "ZEEK_NETWORK_OPENSEARCH_USER": user,
+              "ZEEK_NETWORK_OPENSEARCH_PASSWORD": os.environ["NEW_PASS"],
+              "ZEEK_NETWORK_OPENSEARCH_HOST": "{{ hostvars[\'airdr-siem\'].ansible_host }}",
+              "ZEEK_NETWORK_OPENSEARCH_PORT": "9200",
+          }
+          body = {
+              "workspaceId": project_id,
+              "environment": env_slug,
+              "secretPath": secret_path,
+              "secrets": [{"secretKey": k, "secretValue": v} for k, v in new_secrets.items()],
+          }
+          print(json.dumps(body))
+          PYEOF
+          )
+
+          http_code=$(curl -s -o /root/.zeek_network_infisical_resp.log -w '%{http_code}' \
+            -X POST "${INFISICAL_ADDRESS}/api/v3/secrets/batch/raw" \
+            -H "Authorization: Bearer ${access_token}" \
+            -H "Content-Type: application/json" \
+            -d "$secrets_body")
+
+          if [ "$http_code" = "400" ] && grep -q 'Secret already exist' /root/.zeek_network_infisical_resp.log; then
+            http_code=$(curl -s -o /root/.zeek_network_infisical_resp.log -w '%{http_code}' \
+              -X PATCH "${INFISICAL_ADDRESS}/api/v3/secrets/batch/raw" \
+              -H "Authorization: Bearer ${access_token}" \
+              -H "Content-Type: application/json" \
+              -d "$secrets_body")
+          fi
+
+          if [ "$http_code" != "200" ]; then
+            echo '{"status":"error","reason":"infisical push failed (http '"$http_code"') - credential is live but NOT recorded - see /root/.zeek_network_infisical_resp.log"}'
+            exit 1
+          fi
+          rm -f /root/.zeek_network_infisical_resp.log
+          echo '{"status":"success","role":"'"$ROLE"'","user":"'"$USER"'","write_check_http":"'"$write_check"'","read_check_http":"'"$read_check"'","scope_check_wazuh_http":"'"$scope_check_wazuh"'","scope_check_kibana_http":"'"$scope_check_kibana"'"}'
+
+    - name: Provision the role+user and push the credential to Infisical
+      ansible.builtin.command: "bash {{ provision_script_path }}"
+      environment:
+        INFISICAL_PROJECT_ID: "{{ INFISICAL_PROJECT_ID }}"
+        INFISICAL_CLIENT_ID: "{{ INFISICAL_CLIENT_ID }}"
+        INFISICAL_CLIENT_SECRET: "{{ INFISICAL_CLIENT_SECRET }}"
+      register: provision_result
+      changed_when: "'\"status\":\"success\"' in provision_result.stdout"
+      no_log: true
+
+    - name: Fail loudly if provisioning failed
+      ansible.builtin.fail:
+        msg: "zeek-network-agent provisioning failed: {{ provision_result.stdout }}"
+      when: "'\"status\":\"success\"' not in provision_result.stdout"
+
+    - name: Show what was granted (for audit)
+      ansible.builtin.debug:
+        msg:
+          zn_user: "{{ zn_user_name }}"
+          zn_role: "{{ zn_role_name }}"
+          scope: "read+write+create_index on {{ zn_index_pattern }} only — verified (write+read-back succeeded, other indices correctly denied)"
+          infisical_path: "{{ infisical_secret_path }}"
+
+- name: Fetch the zeek-network credentials into zeek_network.env on airdr-target and airdr-detect
+  hosts: airdr-target:airdr-detect
+  become: true
+  gather_facts: false
+
+  vars:
+    infisical_address: "{{ airdr_infisical_address }}"
+    infisical_env: "{{ airdr_infisical_env }}"
+    infisical_secret_path: "/airdr/zeek-network"
+    # Different destination per host - airdr-target has no
+    # /opt/airdr-detect checkout (it never runs the backend code).
+    zeek_network_env_path: "{{ '/opt/airdr-detect/zeek_network.env' if inventory_hostname == 'airdr-detect' else '/opt/zeek_network.env' }}"
+    env_owner: "{{ hostvars[inventory_hostname]['ssh_user'] if inventory_hostname == 'airdr-detect' else 'root' }}"
+
+  tasks:
+    - name: Fail fast if Infisical machine-identity credentials aren't set
+      ansible.builtin.assert:
+        that:
+          - infisical_project_id_var is defined
+          - infisical_client_id_var is defined
+          - infisical_client_secret_var is defined
+        fail_msg: >-
+          INFISICAL_PROJECT_ID / INFISICAL_CLIENT_ID / INFISICAL_CLIENT_SECRET must be set via
+          extra-vars from a vars file / environment (see README) - never as plain -e on a shared/logged CLI.
+      vars:
+        infisical_project_id_var: "{{ INFISICAL_PROJECT_ID | default(omit) }}"
+        infisical_client_id_var: "{{ INFISICAL_CLIENT_ID | default(omit) }}"
+        infisical_client_secret_var: "{{ INFISICAL_CLIENT_SECRET | default(omit) }}"
+
+    - name: Write the Infisical fetch script (credentials never touch this playbook's own stdout/log)
+      ansible.builtin.copy:
+        dest: /root/.fetch_zeek_network_from_infisical.sh
+        mode: "0700"
+        owner: root
+        group: root
+        content: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          INFISICAL_ADDRESS="{{ infisical_address }}"
+          INFISICAL_ENV_SLUG="{{ infisical_env }}"
+          INFISICAL_SECRET_PATH="{{ infisical_secret_path }}"
+          ENV_FILE="{{ zeek_network_env_path }}"
+
+          : "${INFISICAL_PROJECT_ID:?missing}"
+          : "${INFISICAL_CLIENT_ID:?missing}"
+          : "${INFISICAL_CLIENT_SECRET:?missing}"
+
+          resp=$(curl -s -X POST "${INFISICAL_ADDRESS}/api/v1/auth/universal-auth/login" \
+            -H "Content-Type: application/json" \
+            -d "$(python3 -c 'import json,sys; print(json.dumps({"clientId": sys.argv[1], "clientSecret": sys.argv[2]}))' "$INFISICAL_CLIENT_ID" "$INFISICAL_CLIENT_SECRET")")
+          access_token=$(echo "$resp" | python3 -c 'import sys,json; print(json.load(sys.stdin)["accessToken"])')
+
+          raw=$(curl -s -G "${INFISICAL_ADDRESS}/api/v3/secrets/raw" \
+            --data-urlencode "workspaceId=${INFISICAL_PROJECT_ID}" \
+            --data-urlencode "environment=${INFISICAL_ENV_SLUG}" \
+            --data-urlencode "secretPath=${INFISICAL_SECRET_PATH}" \
+            -H "Authorization: Bearer ${access_token}")
+
+          RAW="$raw" python3 - > "$ENV_FILE" <<'PYEOF'
+          import json
+          import os
+
+          d = json.loads(os.environ["RAW"])
+          for s in d.get("secrets", []):
+              print(f"{s['secretKey']}={s['secretValue']}")
+          PYEOF
+          chmod 0600 "$ENV_FILE"
+          chown {{ env_owner }}:{{ env_owner }} "$ENV_FILE"
+          echo "wrote $(wc -l < "$ENV_FILE") keys to $ENV_FILE"
+      no_log: true
+
+    - name: Run the fetch script
+      ansible.builtin.command: "bash /root/.fetch_zeek_network_from_infisical.sh"
+      environment:
+        INFISICAL_PROJECT_ID: "{{ INFISICAL_PROJECT_ID }}"
+        INFISICAL_CLIENT_ID: "{{ INFISICAL_CLIENT_ID }}"
+        INFISICAL_CLIENT_SECRET: "{{ INFISICAL_CLIENT_SECRET }}"
+      register: fetch_result
+      changed_when: true
+      failed_when: false
+      no_log: true
+
+    # The fetch task is no_log (its output could echo secret material),
+    # which would also hide any real error. This explicit fail task shows
+    # only the script's own last line ("wrote N keys..." or a bash error,
+    # never a secret value) so failures stay debuggable.
+    - name: Fail loudly if the fetch script failed (its own output is never a secret value, see above)
+      ansible.builtin.fail:
+        msg: "zeek_network.env fetch failed on {{ inventory_hostname }}: {{ fetch_result.stdout }} / {{ fetch_result.stderr }}"
+      when: fetch_result.rc != 0
+
+    - name: Show the fetch result (key count only, never values)
+      ansible.builtin.debug:
+        msg: "{{ fetch_result.stdout }}"

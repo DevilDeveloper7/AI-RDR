@@ -1,0 +1,187 @@
+---
+# AI-RDR - honeyfile-scoped Falco rule on airdr-target.
+#
+# Adds "AIRDR Honeyfile access" (CRITICAL): any open/delete/rename touching
+# the seeded decoys under /srv/finance or /srv/records (setup_airdr_target.yml)
+# by a non-infrastructure process. It flows through the same
+# Falco -> Kafka -> Faust -> ARM path as everything else; the Faust app
+# recognises this rule name and sets trigger_payload.honeyfile_triggered=true,
+# which makes ARM force playbook PB-04 / critical tier regardless of the ML
+# score. Directory-scoped, so a new decoy dropped into either directory is
+# covered with no rule change.
+#
+# Two non-obvious details (both caused real failures before being fixed):
+#   1. Separate rules.d file that defines its OWN copy of the
+#      airdr_known_infra_proc macro. Falco reads rules.d/ files in
+#      alphabetical order and resolves macros as each file loads;
+#      airdr_honeyfile_watch.yaml sorts before airdr_ransomware_pattern.yaml,
+#      so referencing that file's macro crash-loops Falco with
+#      "Undefined macro". Duplicating the macro removes the load-order
+#      dependency.
+#   2. fd.name is NULL for the rename/renameat/renameat2 syscall family, and
+#      rename (appending a ransom extension) is exactly what ransomware does
+#      to a decoy. The rule therefore also matches evt.arg.oldpath /
+#      evt.arg.newpath. A rename regression test is part of this playbook.
+#
+# Usage:
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/40_target/setup_airdr_falco_honeyfile_watch.yml
+
+- name: Write the honeyfile-scoped Falco rule and reload Falco
+  hosts: airdr-target
+  become: true
+  gather_facts: false
+
+  tasks:
+    - name: "Write the honeyfile watch rule (own copy of airdr_known_infra_proc - see header)"
+      ansible.builtin.copy:
+        dest: /etc/falco/rules.d/airdr_honeyfile_watch.yaml
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # AIRDR honeyfile watch rule. Defines its own copy of the
+          # airdr_known_infra_proc macro (identical to the one in
+          # airdr_ransomware_pattern.yaml) so it does not depend on rules.d
+          # load order.
+          #
+          # fd.name is NULL for rename-family syscalls, which is the only
+          # operation ransomware typically performs on a decoy (append a
+          # ransom extension). Rename events carry the paths as
+          # evt.arg.oldpath / evt.arg.newpath instead, so the condition
+          # checks both, and the output carries fd.name (open/unlink) and
+          # oldpath/newpath (rename) so output_fields always has the real
+          # path for the M3 watcher to correlate against.
+          - macro: airdr_known_infra_proc
+            condition: >
+              proc.name in (wazuh-syscheckd, wazuh-agentd, wazuh-execd,
+              wazuh-logcollector, wazuh-modulesd, zeek, postgres,
+              xtables-nft-multi, xtables-legacy-multi)
+
+          - macro: airdr_honeyfile_path
+            condition: >
+              (fd.name startswith /srv/finance/ or fd.name startswith /srv/records/ or
+               evt.arg.oldpath startswith /srv/finance/ or evt.arg.oldpath startswith /srv/records/ or
+               evt.arg.newpath startswith /srv/finance/ or evt.arg.newpath startswith /srv/records/)
+
+          - rule: AIRDR Honeyfile access
+            desc: >
+              Any open, delete, or rename touching one of this host's
+              seeded honeyfile decoys (/srv/finance/*, /srv/records/*) -
+              these paths exist ONLY as bait, so any access by anything
+              other than known-infra tooling is itself the detection,
+              independent of the broad, unscoped rules in
+              airdr_ransomware_pattern.yaml. MITRE ATT&CK T1486.
+            condition: >
+              (evt.type in (open, openat, unlink, unlinkat, rename, renameat, renameat2)) and
+              airdr_honeyfile_path and
+              not airdr_known_infra_proc
+            output: >
+              AIRDR honeyfile touch
+              (audit.key=airdr_honeyfile_access
+              audit.exe=%proc.exe audit.pid=%proc.pid
+              file.name=%fd.name oldpath=%evt.arg.oldpath
+              newpath=%evt.arg.newpath proc.cmdline=%proc.cmdline
+              proc.pname=%proc.pname)
+            priority: CRITICAL
+            source: syscall
+            tags: [airdr, honeyfile, ransomware]
+      register: honeyfile_rule_write
+
+    - name: Validate this rule file parses cleanly before reloading (catches a YAML/condition typo here instead of as a silent Falco crash-loop)
+      ansible.builtin.command: falco --validate /etc/falco/rules.d/airdr_honeyfile_watch.yaml
+      register: falco_validate
+      changed_when: false
+
+    - name: Restart Falco to pick up the new rule
+      # Always restart (not `when: changed`): if a previous run wrote the
+      # file but failed before restarting, a retry would otherwise leave the
+      # running Falco on a stale ruleset. A restart is cheap (~5 s).
+      ansible.builtin.systemd:
+        name: falco-modern-bpf
+        state: restarted
+        daemon_reload: true
+
+    - name: Wait for Falco to finish reloading its eBPF probe
+      # systemd reports "active" well before the modern-bpf probe is
+      # attached and capturing again; ~10 s+ was observed, 15 s leaves margin.
+      ansible.builtin.wait_for:
+        timeout: 15
+
+    - name: Confirm Falco is actually active after the restart (not crash-looping)
+      ansible.builtin.command: systemctl is-active falco-modern-bpf
+      register: falco_active
+      changed_when: false
+      failed_when: false
+
+    - name: Fail loudly if Falco isn't active
+      ansible.builtin.assert:
+        that: falco_active.stdout == "active"
+        fail_msg: "Falco is not active after adding the honeyfile rule - check `journalctl -u falco-modern-bpf` before going any further."
+
+    - name: "Verify: read a real honeyfile and confirm Falco catches it"
+      block:
+        - name: Read-open an existing honeyfile (non-destructive - cat, not write/delete, on a REAL decoy so the condition's own evt.type=open branch is exercised for real)
+          ansible.builtin.command: cat /srv/finance/Q3_2026_Payroll_Master.xlsx
+          changed_when: false
+          failed_when: false
+          register: honeyfile_touch
+
+        - name: Wait 2s for Falco to write its own output
+          ansible.builtin.wait_for:
+            timeout: 2
+
+        - name: Check Falco's journal / JSON file for a fresh honeyfile-touch entry
+          ansible.builtin.shell: "{ journalctl -u falco-modern-bpf --no-pager -n 200; tail -n 2000 /var/log/falco/falco_events.json 2>/dev/null; } | grep -c 'AIRDR honeyfile touch' || true"
+          args:
+            executable: /bin/bash
+          register: honeyfile_check
+          changed_when: false
+
+        - name: Fail loudly if Falco caught nothing at all
+          ansible.builtin.assert:
+            that: (honeyfile_check.stdout | trim | int) > 0
+            fail_msg: "Falco produced zero 'AIRDR honeyfile touch' events after a real honeyfile read - the rule/condition may not actually be matching."
+      always:
+        - name: Report honeyfile rule verification result
+          ansible.builtin.debug:
+            msg: "Honeyfile rule match count in Falco's recent journal: {{ honeyfile_check.stdout | default('(check did not run)') | trim }}"
+
+    - name: "Verify (regression test): a RENAME on a honeyfile-scoped path is caught"
+      block:
+        - name: Create a disposable test file inside the honeyfile-scoped directory (not a real decoy - this file is never registered with M3)
+          ansible.builtin.copy:
+            dest: /srv/finance/.falco_rename_verify.tmp
+            content: "falco honeyfile rename-detection verification, not a real decoy\n"
+            mode: "0644"
+
+        - name: Rename it in-scope (rename, not open/unlink)
+          ansible.builtin.command: mv /srv/finance/.falco_rename_verify.tmp /srv/finance/.falco_rename_verify.tmp.renamed
+          changed_when: true
+
+        - name: Wait 2s for Falco to write its own output
+          ansible.builtin.wait_for:
+            timeout: 2
+
+        - name: Check Falco's journal / JSON file for a fresh honeyfile-touch entry carrying the renamed-to path
+          ansible.builtin.shell: "{ journalctl -u falco-modern-bpf --no-pager -n 200; tail -n 2000 /var/log/falco/falco_events.json 2>/dev/null; } | grep -c 'AIRDR honeyfile touch.*falco_rename_verify' || true"
+          args:
+            executable: /bin/bash
+          register: honeyfile_rename_check
+          changed_when: false
+
+        - name: Fail loudly if the rename-specific branch didn't catch it
+          ansible.builtin.assert:
+            that: (honeyfile_rename_check.stdout | trim | int) > 0
+            fail_msg: "Falco produced zero 'AIRDR honeyfile touch' events for a real RENAME on an in-scope path - fd.name is null for rename-family syscalls; the rule must also check evt.arg.oldpath/evt.arg.newpath."
+      always:
+        - name: Clean up the disposable verification file regardless of outcome
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - /srv/finance/.falco_rename_verify.tmp
+            - /srv/finance/.falco_rename_verify.tmp.renamed
+
+        - name: Report rename-verification result
+          ansible.builtin.debug:
+            msg: "Honeyfile RENAME-detection match count in Falco's recent journal: {{ honeyfile_rename_check.stdout | default('(check did not run)') | trim }}"

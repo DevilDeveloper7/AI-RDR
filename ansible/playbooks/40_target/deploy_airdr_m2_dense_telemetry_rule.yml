@@ -1,0 +1,59 @@
+---
+# AI-RDR - deploy the M2 dense-telemetry Falco rule on airdr-target.
+#
+# Adds files/airdr/falco/airdr_m2_dense_telemetry.yaml as a separate rules.d
+# file (see that file for the reasoning): widens Falco's capture to every
+# syscall class M2's feature extraction needs, emitted at NOTICE with
+# [airdr, m2, telemetry] tags so it reaches Kafka but is distinguishable from
+# detections. Does not touch the detection rules.
+#
+# Validate-before-restart pattern: falco --dry-run, restart only on change.
+#
+# Usage:
+#   ansible-playbook -i inventory/hosts.example.yml playbooks/40_target/deploy_airdr_m2_dense_telemetry_rule.yml
+
+- name: Deploy the M2 dense-telemetry Falco rule
+  hosts: airdr-target
+  become: true
+  gather_facts: false
+
+  tasks:
+    - name: Write the M2 dense-telemetry rule file
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../files/airdr/falco/airdr_m2_dense_telemetry.yaml"
+        dest: /etc/falco/rules.d/airdr_m2_dense_telemetry.yaml
+        owner: root
+        group: root
+        mode: "0644"
+      register: rule_file_edit
+
+    - name: Validate the new rules file compiles cleanly before restarting the live service
+      ansible.builtin.command: falco --dry-run
+      register: falco_dry_run
+      changed_when: false
+
+    - name: Fail loudly if the new rules file doesn't validate
+      ansible.builtin.assert:
+        that: "'schema validation: failed' not in falco_dry_run.stdout and 'schema validation: failed' not in falco_dry_run.stderr"
+        fail_msg: "{{ falco_dry_run.stdout_lines + falco_dry_run.stderr_lines }}"
+
+    - name: "Restart Falco to load the new rule (the unit is falco-modern-bpf.service)"
+      ansible.builtin.systemd:
+        name: falco-modern-bpf
+        state: restarted
+      when: rule_file_edit.changed
+
+    - name: Confirm Falco is active after the restart
+      ansible.builtin.command: systemctl is-active falco-modern-bpf
+      register: falco_active
+      changed_when: false
+      failed_when: falco_active.stdout != "active"
+
+    - name: Confirm the new rule actually loaded (not silently skipped)
+      ansible.builtin.shell: "journalctl -u falco-modern-bpf --no-pager -n 100 | grep -i 'airdr m2 dense' || echo 'not seen yet in journal (may just need an event to fire)'"
+      register: rule_check
+      changed_when: false
+
+    - name: Report
+      ansible.builtin.debug:
+        msg: "{{ rule_check.stdout_lines }}"

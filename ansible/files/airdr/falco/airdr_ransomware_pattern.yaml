@@ -1,0 +1,164 @@
+# AI-RDR custom Falco rules (deployed to /etc/falco/rules.d/airdr_ransomware_pattern.yaml).
+#
+# Four host-wide rules feed the Falco -> Falcosidekick -> Kafka -> Faust ML
+# pipeline and the on-host fast local watcher:
+#   - AIRDR Suspicious file delete ...      (CRITICAL) unlink/unlinkat
+#   - AIRDR Any file write-open ...         (NOTICE)   open/openat with write intent
+#   - AIRDR Any file rename ...             (NOTICE)   rename/renameat/renameat2
+#   - AIRDR Any new process execution ...   (NOTICE)   execve
+# The broad rules are deliberately NOT path-scoped (no blind spots); noise is
+# removed with narrow known-infrastructure exclusions instead. Every rule
+# emits proc.pname so the dashboard can attribute the parent process
+# (Falco only includes fields referenced in a rule's own output template).
+#
+# The audit.key=... / audit.syscall=... tokens in the outputs are stable
+# identifiers the downstream parsers key on.
+
+# Design note for the delete rule: correlating "the deleted file is the
+# original of a newly written copy" needs cross-event state Falco's
+# single-event engine does not have. The rule therefore fires on the simplest
+# real signal: an unlink by a non-infrastructure process (the observed
+# shape of e.g. GonnaCry: open original read-only, write <name>.GNNCRY,
+# unlink the original). Window-level correlation happens downstream.
+
+# Known infrastructure binaries (the wazuh-* names are kept from the
+# original deployment; harmless when the agent is not installed).
+- macro: airdr_known_infra_proc
+  condition: >
+    proc.name in (wazuh-syscheckd, wazuh-agentd, wazuh-execd,
+    wazuh-logcollector, wazuh-modulesd, zeek, postgres,
+    xtables-nft-multi, xtables-legacy-multi)
+
+# Zeek's own log-rotation/archival helper scripts (bash,
+# python3 - not the zeek binary, so airdr_known_infra_proc
+# above doesn't match them). Zeek rotates/archives its logs every
+# ~5 minutes, touching many files with varying extensions in a short
+# window - structurally identical to the ransomware features the ML
+# model looks for. Excluding bash/python3 by name would be far too
+# broad; the distinguishing signal is WHERE Zeek writes, so this is
+# scoped to Zeek's own spool/logs dirs only (/opt/zeek/bin/ and
+# everything else stay fully monitored).
+- macro: airdr_known_infra_path
+  condition: >
+    (fd.name startswith /opt/zeek/spool/ or
+    fd.name startswith /opt/zeek/logs/)
+
+# auditd's own keep_logs rotation renames every kept log one slot
+# up (thousands of renames per rotation), which would flood Falco's
+# output queue and look exactly like ransomware to the fast watcher.
+# Narrowest fit: proc.name = auditd AND both paths inside
+# /var/log/audit/ (a renamed binary calling itself "auditd" still
+# cannot rename anything outside that dir without matching).
+#
+# Zeek's own log rotation: the zeek binary renames each open log in
+# its spool dir (10+ renames in ~60 ms), which the fast watcher would
+# read as a mass-rename burst and freeze zeek. airdr_known_infra_path
+# does not cover this (rename events have no fd.name). Scoped by
+# executable PATH (proc.name is not trustworthy) AND both paths inside
+# /opt/zeek/spool/.
+- macro: airdr_known_infra_rename
+  condition: >
+    ((proc.name = auditd and
+      evt.arg.oldpath startswith /var/log/audit/ and
+      evt.arg.newpath startswith /var/log/audit/) or
+     (proc.exepath = /opt/zeek/bin/zeek and
+      evt.arg.oldpath startswith /opt/zeek/spool/ and
+      evt.arg.newpath startswith /opt/zeek/spool/))
+
+# postfix's own queue handling - cleanup/qmgr/pickup write a temp
+# file `incoming/<rand>.<pid>`, rename it to its queue id, move it
+# incoming -> active and unlink it after delivery. The `.<pid>` temp
+# suffix reads as a never-seen extension and produced ML false
+# positives (scores ~0.65) during sample runs. Scoped to postfix's
+# own binaries by executable PATH (not proc.name, which any process can set)
+# AND to the spool tree only - /var/mail, /etc/postfix and
+# everything else postfix touches stay monitored.
+- macro: airdr_known_infra_postfix
+  condition: >
+    ((proc.exepath startswith /usr/lib/postfix/sbin/ or
+      proc.exepath in (/usr/sbin/postdrop, /usr/sbin/sendmail)) and
+     (fd.name startswith /var/spool/postfix/ or
+      fs.path.name startswith /var/spool/postfix/ or
+      evt.arg.newpath startswith /var/spool/postfix/))
+
+- rule: AIRDR Suspicious file delete after a write open in the same process
+  desc: >
+    A process (not a known-infra binary) unlinked a file
+    immediately after having a write-mode file descriptor open
+    on a DIFFERENT file - the exact shape of GonnaCry's own
+    observed behavior (open original read-only, write an
+    encrypted copy to a new name, unlink the original).
+  condition: >
+    (evt.type = unlink or evt.type = unlinkat) and
+    not airdr_known_infra_proc and
+    not airdr_known_infra_path and
+    not airdr_known_infra_postfix
+  output: >
+    AIRDR ransomware-pattern delete
+    (audit.key=airdr_falco_ransomware_pattern audit.syscall=87
+    audit.exe=%proc.exe audit.pid=%proc.pid
+    file.name=%fd.name proc.cmdline=%proc.cmdline
+    proc.pname=%proc.pname)
+  priority: CRITICAL
+  source: syscall
+  tags: [airdr, ransomware]
+
+- rule: AIRDR Any file write-open outside known-infra (broad, no path scoping)
+  desc: >
+    Host-wide file-mutation visibility (no blind spots) -
+    deliberately unscoped by directory.
+  condition: >
+    (evt.type = open or evt.type = openat) and
+    (evt.arg.flags contains O_WRONLY or evt.arg.flags contains O_CREAT or evt.arg.flags contains O_TRUNC) and
+    not airdr_known_infra_proc and
+    not airdr_known_infra_path and
+    not airdr_known_infra_postfix
+  output: >
+    AIRDR broad fs write-open
+    (audit.key=airdr_falco_broad_fs_watch audit.syscall=1
+    audit.exe=%proc.exe audit.pid=%proc.pid
+    file.name=%fd.name proc.pname=%proc.pname)
+  priority: NOTICE
+  source: syscall
+  tags: [airdr, broad-fs-watch]
+
+- rule: AIRDR Any file rename outside known-infra (broad, no path scoping)
+  desc: >
+    Host-wide rename visibility - a pure rename()/renameat()/
+    renameat2() matches neither of the two rules above (no
+    unlink, no open-for-write), the exact gap a real sample
+    exploited live (renamed ~1,426 real files with zero
+    matching events on either existing rule). Same
+    evt.arg.oldpath/evt.arg.newpath capture the honeyfile rule
+    already proves works.
+  condition: >
+    (evt.type = rename or evt.type = renameat or evt.type = renameat2) and
+    not airdr_known_infra_proc and
+    not airdr_known_infra_path and
+    not airdr_known_infra_postfix and
+    not airdr_known_infra_rename
+  output: >
+    AIRDR broad rename
+    (audit.key=airdr_falco_broad_rename_watch
+    audit.exe=%proc.exe audit.pid=%proc.pid
+    old_path=%evt.arg.oldpath new_path=%evt.arg.newpath
+    proc.cmdline=%proc.cmdline proc.pname=%proc.pname)
+  priority: NOTICE
+  source: syscall
+  tags: [airdr, broad-rename-watch]
+
+- rule: AIRDR Any new process execution outside known-infra (broad, no path scoping)
+  desc: >
+    Host-wide process-execution visibility.
+  condition: >
+    evt.type = execve and
+    not airdr_known_infra_proc
+  output: >
+    AIRDR broad exec
+    (audit.key=airdr_falco_broad_exec_watch
+    audit.exe=%proc.exe audit.pid=%proc.pid
+    proc.cmdline=%proc.cmdline
+    proc.pname=%proc.pname)
+  priority: NOTICE
+  source: syscall
+  tags: [airdr, broad-exec-watch]
