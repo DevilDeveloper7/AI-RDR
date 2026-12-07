@@ -23,6 +23,10 @@ visible to an analyst.
 
 CSIT321 Capstone Project · University of Wollongong in Dubai · Team 6
 
+[🌐 Project Website](https://ai-rdr.netlify.app/) ·
+[📄 Project Poster](docs/media/Poster.pdf) ·
+[🖼️ Roll-up Banner](docs/media/Roll-up%20banner.pdf)
+
 [Quick start](#quick-start) ·
 [How it works](#how-it-works) ·
 [Installation guide](docs/INSTALL.md) ·
