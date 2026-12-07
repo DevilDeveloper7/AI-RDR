@@ -19,6 +19,7 @@ visible to an analyst.
 ![OpenSearch](https://img.shields.io/badge/storage-OpenSearch-005EB8?logo=opensearch)
 ![Ansible](https://img.shields.io/badge/IaC-Ansible-EE0000?logo=ansible)
 ![Docker](https://img.shields.io/badge/run-Docker%20Compose-2496ED?logo=docker&logoColor=white)
+[![License](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 
 CSIT321 Capstone Project · University of Wollongong in Dubai · Team 6
 
@@ -209,6 +210,11 @@ See [Known limitations](docs/system-architecture.md#known-limitations) for the f
 | Kiana | M4: threat-intelligence enrichment |
 | Rost | M5: automated response prototype |
 | Alam | M6: dashboard design and integration prototype |
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE); see [NOTICE](NOTICE). The
+`m2/` package declares its own MIT license in `m2/pyproject.toml`.
 
 ## Responsible use
 

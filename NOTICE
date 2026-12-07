@@ -1,0 +1,8 @@
+AI-RDR — AI-Based Ransomware Detection and Response
+Copyright 2026 The AI-RDR Team 6 contributors
+(CSIT321 Capstone Project, University of Wollongong in Dubai)
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The m2/ package declares its own MIT license (m2/pyproject.toml); that
+declaration applies to the m2/ directory.
