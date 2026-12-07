@@ -23,6 +23,7 @@ visible to an analyst.
 
 CSIT321 Capstone Project · University of Wollongong in Dubai · Team 6
 
+[🎬 Demo Video](https://youtu.be/xWOMCELJG-k) ·
 [🌐 Project Website](https://ai-rdr.netlify.app/) ·
 [📄 Project Poster](docs/media/Poster.pdf) ·
 [🖼️ Roll-up Banner](docs/media/Roll-up%20banner.pdf)
@@ -41,6 +42,16 @@ CSIT321 Capstone Project · University of Wollongong in Dubai · Team 6
   <img src="docs/images/response.png" alt="A ransomware process frozen by the fast local watcher, confirmed by the ML pipeline and terminated" width="900">
   <br>
   <sub>A mass-encrypting process frozen on the host by the fast local watcher, confirmed by the ML model and terminated, all without an analyst.</sub>
+</p>
+
+## Demo video
+
+<p align="center">
+  <a href="https://youtu.be/xWOMCELJG-k">
+    <img src="https://img.youtube.com/vi/xWOMCELJG-k/maxresdefault.jpg" alt="AI-RDR demo video on YouTube" width="720">
+  </a>
+  <br>
+  <sub>AI-RDR in 2.5 minutes: deception, containment in seconds, explainable AI and threat intelligence (YouTube).</sub>
 </p>
 
 ## Highlights
@@ -87,6 +98,9 @@ $ docker compose exec airdr-target /opt/airdr-test/attack_demo.sh
 
 Requirements, the step-by-step walkthrough and troubleshooting are in
 [INSTALL.md, Part D](docs/INSTALL.md#part-d--full-pipeline-in-docker-compose-one-linux-machine).
+What to do next in the dashboard (investigate the alert, read its SHAP explanation,
+approve, deny or undo actions, administer) is in
+[INSTALL.md, Part E](docs/INSTALL.md#part-e--using-the-system-end-to-end-analyst-walkthrough).
 To build the full five-VM lab with Ansible, see
 [Part B](docs/INSTALL.md#part-b--full-lab-deployment).
 

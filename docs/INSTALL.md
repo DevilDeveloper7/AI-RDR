@@ -1,6 +1,6 @@
 # AI-RDR — Installation and Running Guide
 
-There are four ways to run AI-RDR:
+There are four ways to run AI-RDR, and one walkthrough of using it:
 
 - **[Part A](#part-a--local-quick-start-no-lab) — local quick start.** Runs the backend,
   dashboard and tests on one machine in about 10 minutes. No VMs are needed and there is
@@ -14,6 +14,9 @@ There are four ways to run AI-RDR:
   pipeline in Docker Compose.** OpenSearch, Kafka, Falco, the ML pipeline, the fast local
   watcher, the backend, the dashboard and a protected target container on one Linux
   machine, with a safe attack demo that ends in automatic containment. The quickest way to see the whole system working.
+- **[Part E](#part-e--using-the-system-end-to-end-analyst-walkthrough) — using the system.**
+  The analyst and administrator walkthrough after an attack: investigate, approve, deny,
+  undo and administer.
 
 Architecture background is in [system-architecture.md](system-architecture.md).
 
@@ -204,7 +207,10 @@ ARM responded. On the dashboard you should see:
 
 1. a honeyfile alert and an ML detection for the same process,
 2. the process frozen by the fast local watcher (PB-FAST-FREEZE), within about a second,
-3. a case in Cases, with the response actions listed and undo available.
+3. on **Response Actions** for that alert, the evidence, the actions taken and undo
+   available.
+
+Part E walks through the dashboard step by step.
 
 Release or kill a frozen process:
 
@@ -388,6 +394,7 @@ Open <http://localhost:3000> and log in as `demo-analyst` / `demo-analyst-passwo
 **Integrations** page should show the detection pipeline, Kafka and M4 as active and the
 fast local watcher as enabled.
 
+
 ### D3. Run the attack demo (safe)
 
 ```bash
@@ -472,6 +479,122 @@ docker compose stop falco faust-app   # pause telemetry, keep everything else
 docker compose stop                   # stop everything, keep the data
 docker compose down -v                # remove containers and all data (indices, topics, keys, event file)
 ```
+
+## Part E — Using the system end to end (analyst walkthrough)
+
+This part continues from the attack demo (D3 in Docker Compose, or B7 in the VM lab) and
+walks through everything an analyst and an administrator do in the dashboard. Addresses are
+for Docker Compose; in the VM lab use `http://10.20.0.63:3000`.
+
+### E1. Sign in
+
+Open <http://localhost:3000>. Two roles exist:
+
+| Account | Role | Sees |
+|---|---|---|
+| `demo-analyst` | analyst | Dashboard, Alerts, Hosts, Live Event Stream, Honey Files, Threat Intelligence, Integrations; can approve, deny and undo actions |
+| `demo-admin` | administrator | Everything above plus the **Control Panel**, and can add or edit decoy files |
+
+Passwords are in D2 (Docker) or in Infisical under `/airdr/dashboard-auth` (lab, see B6).
+The session token is valid for 8 hours; **Sign out** is in the top bar.
+
+### E2. Check that the system is healthy (before the attack)
+
+1. **Integrations:** the detection pipeline, Kafka, M4 and the fast local watcher are
+   active, and OpenSearch is reachable.
+2. **Hosts:** every host is up and none is marked *Isolated*. In Docker Compose these are
+   the containers; in the lab, the five VMs.
+3. **Dashboard:** the summary cards (*Active Alerts*, *Critical Alerts*, *Honey Files*,
+   *Systems Monitored*) and the latest alerts. Each card opens the matching page.
+
+### E3. Run the attack and watch it arrive
+
+Start the demo (`docker compose exec airdr-target /opt/airdr-test/attack_demo.sh`, or the
+B7 playbook in the lab) and switch to the dashboard:
+
+1. **Live Event Stream** shows the incident as it happens, tagged by pipeline stage:
+   DECEPT (decoy touches), ML (model verdicts), INTEL (threat-intelligence lookups), FUSE
+   (risk fusion), PRED (PathPredict), RESP (freeze, kill and other actions) and COLLECT.
+   It updates without a reload.
+2. The **Dashboard** alert list and the *Active Alerts* card update at the same time.
+
+### E4. Investigate an alert
+
+1. Open **Alerts**. Filter by severity, detection type (*Honey-File Trigger*, *ML
+   Behavioural Detection*, *Threat Intelligence Match*), response state or host.
+2. Click the row for the demo process (**PB-FAST-FREEZE**). The **Response Actions** page
+   shows:
+   - **Alert summary:** host, process name and PID, severity, playbook;
+   - **What happened to the process:** frozen by the fast local watcher, then confirmed by
+     the ML verdict and terminated, with the time of each step;
+   - **Evidence:** the signals that fired (ML score, honeyfile, threat intelligence, host
+     burst), the threat-intelligence result for the payload's hash, and the **SHAP
+     explanation**, the features that pushed the ML score up (file modification rate,
+     rename rate, write/read ratio and others).
+3. Open one of the **PB-04 Honey-File Trigger** alerts. It names the decoy that was touched
+   and the process that touched it, and says whether it links to the frozen process.
+
+### E5. Decide: approve, deny, undo
+
+Automatic actions (the fast freeze and the confirmed kill) are already done. Host-level
+actions (isolate host, lock directory, block an IP or hash) **always wait for an analyst**.
+On the Response Actions page of an alert in state *pending approval*:
+
+- **Approve** runs the playbook's remaining steps. For PB-04 this isolates the host, and
+  **Hosts** then shows it as *Isolated by response action*. In Docker Compose isolation only
+  affects the target container's own network.
+- **Deny** asks for a reason: *False positive* (the detection was wrong; only this reason
+  is kept as an ML training signal), *wrong playbook*, *confirmed authorised activity* (for
+  example your own decoy edit) or *other*.
+- **Undo response** reverses an executed action using its recorded undo step, for example
+  bringing an isolated host back. On a **PB-FAST-FREEZE** that has not been confirmed yet,
+  the button is **Release process now** (`SIGCONT`). A process that was confirmed and killed
+  has nothing left to undo.
+
+Every decision and its result is written to the response audit trail.
+
+### E6. Context pages
+
+- **Threat Intelligence:** every indicator M4 looked up (hash, IP or domain), its
+  reputation, malware family, source and cache expiry, and the alert it belongs to.
+- **Honey Files:** each decoy's status (present or missing) and its recent triggers. An
+  administrator can add a decoy here; decoys declared by Ansible are managed in the
+  playbooks instead.
+- **Hosts:** reachability, latency and isolation state of each host.
+
+### E7. Administration (log in as `demo-admin`)
+
+**Control Panel** shows:
+
+- **Pending Approvals** across all alerts; **Review** opens each one's Response Actions
+  page to approve or deny it;
+- the **critical-asset allow-list** (hosts and paths that never get an automatic action);
+- the **risk-tier and safety settings**: the ML anomaly threshold, the honeyfile
+  correlation window and whether single-signal (honeyfile-only) containment is allowed
+  (off by design);
+- the dashboard **users** and their roles.
+
+The settings are read-only on the page. They are changed in configuration
+(`platform/backend/critical_assets.yml`, the backend's environment) and deployed by
+Ansible, so every change is reviewed in Git.
+
+### E8. Check the records directly (optional)
+
+```bash
+cd docker; set -a; . ./.env; set +a
+# all actions for the demo, newest first
+curl -sk -u "admin:$OPENSEARCH_ADMIN_PASSWORD" \
+  "https://localhost:9200/ai-rdr-arm-action-state/_search?size=5&pretty"
+# the audit trail of analyst decisions
+curl -sk -u "admin:$OPENSEARCH_ADMIN_PASSWORD" \
+  "https://localhost:9200/ai-rdr-response-audit-*/_search?size=5&pretty"
+```
+
+### E9. Repeat or reset
+
+Run the demo again at any time; each run creates new alerts. To start from a clean state,
+`docker compose down -v` and D2 again (see D5). In the lab, release any held process with
+`airdr_quarantine_admin.yml` (B7) and undo any approved isolation from the dashboard.
 
 ---
 
