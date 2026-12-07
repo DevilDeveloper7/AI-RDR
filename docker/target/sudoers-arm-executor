@@ -1,0 +1,78 @@
+# Rendered from ansible/playbooks/40_target/setup_airdr_arm_executor.yml
+# (same least-privilege rule the lab target uses).
+# arm-executor: least-privilege NOPASSWD rule scoped to exactly the
+# shell commands ARM's SSHHostController (backend/host_controller.py)
+# issues against this host. Do not widen this to ALL — see
+# setup_airdr_arm_executor.yml.
+
+# isolate()/release_host(): quarantine-bridge firewall chain
+Cmnd_Alias ARM_ISOLATE = \
+    /usr/sbin/iptables -N airdr_isolate, \
+    /usr/sbin/iptables -F airdr_isolate, \
+    /usr/sbin/iptables -A airdr_isolate -p tcp --dport 22 -j ACCEPT, \
+    /usr/sbin/iptables -A airdr_isolate -j DROP, \
+    /usr/sbin/iptables -C INPUT -j airdr_isolate, \
+    /usr/sbin/iptables -I INPUT -j airdr_isolate, \
+    /usr/sbin/iptables -D INPUT -j airdr_isolate, \
+    /usr/sbin/iptables -X airdr_isolate
+
+# block_ip_hash()/unblock_ip_hash(): IP-based firewall rule path
+Cmnd_Alias ARM_BLOCK_IP = \
+    /usr/sbin/iptables -A INPUT -s * -j DROP, \
+    /usr/sbin/iptables -D INPUT -s * -j DROP
+
+# block_ip_hash()/unblock_ip_hash(): hash-based blocklist-file path
+Cmnd_Alias ARM_BLOCKLIST = \
+    /usr/bin/tee -a /etc/airdr/blocklist.rules, \
+    /usr/bin/sed -i * /etc/airdr/blocklist.rules
+
+# update_policy()/remove_policy(): FW/EDR/IDS policy-rule file
+Cmnd_Alias ARM_POLICY = \
+    /usr/bin/tee -a /etc/airdr/policy.rules, \
+    /usr/bin/sed -i * /etc/airdr/policy.rules
+
+# terminate_process(): no reverse — SDD marks this non-reversible
+Cmnd_Alias ARM_KILL = /usr/bin/kill -9 *
+
+# freeze_process()/unfreeze_process(): SIGSTOP / SIGCONT
+Cmnd_Alias ARM_FREEZE = /usr/bin/kill -STOP *, /usr/bin/kill -CONT *
+
+# hash_process_binary(): reads the live process's own binary for
+# a threat-intel hash lookup - read-only, scoped to exactly
+# /proc/<pid>/exe, never a general sha256sum.
+Cmnd_Alias ARM_HASH = /usr/bin/sha256sum /proc/*/exe
+
+# quarantine_file()/unquarantine_file()
+Cmnd_Alias ARM_QUARANTINE = \
+    /usr/bin/mkdir -p /var/lib/airdr/quarantine, \
+    /usr/bin/mv * /var/lib/airdr/quarantine/, \
+    /usr/bin/mv /var/lib/airdr/quarantine/* *, \
+    /usr/bin/chmod 000 /var/lib/airdr/quarantine/*, \
+    /usr/bin/chmod 644 /var/lib/airdr/quarantine/*
+
+# lock_directory()/unlock_directory(): PathPredict-predicted targets, path is inherently dynamic
+Cmnd_Alias ARM_LOCK = /usr/bin/chattr +i *, /usr/bin/chattr -i *
+
+# snapshot()/remove_snapshot(): file-level backup (no LVM/ZFS assumed)
+Cmnd_Alias ARM_SNAPSHOT = \
+    /usr/bin/mkdir -p /var/lib/airdr/backups/*, \
+    /usr/bin/cp -a /home/. /var/lib/airdr/backups/*, \
+    /usr/bin/rm -rf /var/lib/airdr/backups/*
+
+# create_honeyfile()/delete_honeyfile(): writes/overwrites or removes a decoy
+# file, restricted to the two directories backend/honeyfiles.py's
+# WATCHED_HONEYFILE_DIRS already allow-lists at the application
+# layer (honeyfile_dirs, this file's own vars, mirrors it exactly)
+# - this sudoers rule is the matching OS-layer restriction, not a
+# separate policy decision.
+Cmnd_Alias ARM_HONEYFILE = \
+    /usr/bin/tee /srv/finance/*, \
+    /usr/bin/chown root\:root /srv/finance/*, \
+    /usr/bin/chmod 0640 /srv/finance/*, \
+    /usr/bin/rm -f /srv/finance/*, \
+    /usr/bin/tee /srv/records/*, \
+    /usr/bin/chown root\:root /srv/records/*, \
+    /usr/bin/chmod 0640 /srv/records/*, \
+    /usr/bin/rm -f /srv/records/*
+
+arm-executor ALL=(root) NOPASSWD: ARM_ISOLATE, ARM_BLOCK_IP, ARM_BLOCKLIST, ARM_POLICY, ARM_KILL, ARM_FREEZE, ARM_HASH, ARM_QUARANTINE, ARM_LOCK, ARM_SNAPSHOT, ARM_HONEYFILE

@@ -49,6 +49,18 @@ its own. `platform/` and `ansible/` are where they run together as one system:
 
 ## Getting started
 
+- **See the whole pipeline work on one Linux machine (Docker Compose, about 15 minutes):**
+  [`docs/INSTALL.md`, Part D](docs/INSTALL.md#part-d--full-pipeline-in-docker-compose-one-linux-machine).
+  It brings up OpenSearch, Kafka, Falco, the ML pipeline, the backend, the dashboard and a
+  protected target container, and includes a safe attack demo that ends in automatic
+  containment:
+
+  ```bash
+  cd docker && cp .env.example .env   # set the two secrets in .env
+  docker compose up -d --build
+  docker compose exec airdr-target /opt/airdr-test/attack_demo.sh
+  ```
+
 - **Install and run the full lab:** [`docs/INSTALL.md`](docs/INSTALL.md)
 - **Architecture:** [`docs/system-architecture.md`](docs/system-architecture.md)
 - **Run the tests locally (no lab needed):**

@@ -1,6 +1,6 @@
 # AI-RDR — Installation and Running Guide
 
-There are three ways to run AI-RDR:
+There are four ways to run AI-RDR:
 
 - **[Part A](#part-a--local-quick-start-no-lab) — local quick start.** Runs the backend,
   dashboard and tests on one machine in about 10 minutes. No VMs are needed and there is
@@ -10,6 +10,10 @@ There are three ways to run AI-RDR:
   dashboard. This is the deployment the project was evaluated on.
 - **[Part C](#part-c--docker-images) — Docker images.** Build and run each component as a
   container, on one machine or on your own hosts.
+- **[Part D](#part-d--full-pipeline-in-docker-compose-one-linux-machine) — the full
+  pipeline in Docker Compose.** OpenSearch, Kafka, Falco, the ML pipeline, the backend, the
+  dashboard and a protected target container on one Linux machine, with a safe attack demo
+  that ends in automatic containment. The quickest way to see the whole system working.
 
 Architecture background is in [system-architecture.md](system-architecture.md).
 
@@ -308,6 +312,147 @@ docker run --rm \
 
 ---
 
+## Part D — Full pipeline in Docker Compose (one Linux machine)
+
+[`docker/docker-compose.yml`](../docker/docker-compose.yml) runs the whole detection and
+response pipeline on one machine, without VMs:
+
+```
+airdr-target container ──syscalls──► Falco ──► Falcosidekick ──► Kafka (falco-events)
+  (protected endpoint:                                              │
+   decoys, M3 watcher, sshd,                                        ▼
+   arm-executor user)                                   Faust + model v5 + M4 lookup
+        ▲                                                           │ POST /api/arm/trigger
+        │  SSH: freeze / kill / quarantine / isolate                ▼
+        └────────────────────────────────────────────────── backend (ARM, Risk Fusion, AICM)
+                                                                    │
+                                              OpenSearch ◄──────────┤ detections, actions, audit, cases
+                                                                    ▼
+                                                           dashboard (port 3000)
+```
+
+| Service | What it is |
+|---|---|
+| `opensearch` | OpenSearch 2.19 single node, security plugin on (HTTPS, admin password from `.env`) |
+| `opensearch-init` | One-shot: creates the AI-RDR index templates from `ansible/playbooks/10_siem/setup_airdr_index_mappings.yml` |
+| `kafka` | Apache Kafka 4.x in KRaft mode (no ZooKeeper) |
+| `kafka-init` | One-shot: creates the `falco-events` (6 partitions) and `detections` (3 partitions) topics |
+| `falco` | Falco 0.45 with the modern eBPF probe and only the AI-RDR rules, scoped to the target container |
+| `falcosidekick` | Forwards Falco's JSON events to Kafka |
+| `faust-app` | Stream processor: 30 s windows per process, feature extraction, model v5, M4 enrichment, ARM trigger |
+| `m4-threat-intel` | M4 service (mock IOC data unless you give it an abuse.ch key) |
+| `backend` | Flask API: ARM, Risk Fusion, AICM, IRDP, PathPredict |
+| `dashboard` | Analyst dashboard |
+| `airdr-target` | The protected endpoint: Ubuntu 22.04 with the decoy files, the M3 honeyfile watcher, sshd and the `arm-executor` account with the same least-privilege sudo rule as the lab |
+| `keygen` | One-shot: generates the ARM executor's SSH key into a shared volume |
+
+### D1. Requirements
+
+- A **Linux** host (Falco needs the host kernel: Docker Desktop on macOS or Windows will not
+  work). Kernel 5.8 or newer with BTF, which covers Ubuntu 22.04+, Debian 12+, Fedora and
+  Arch.
+- Docker Engine 24+ with the Compose v2 plugin.
+- 4 CPU cores and 8 GB RAM free (OpenSearch takes 1 GB heap, the ML pipeline about 1.5 GB).
+- Free ports on localhost: 3000 (dashboard), 5000 (API), 9200 (OpenSearch).
+- OpenSearch needs `vm.max_map_count` of at least 262144:
+
+  ```bash
+  sudo sysctl -w vm.max_map_count=262144
+  echo 'vm.max_map_count=262144' | sudo tee /etc/sysctl.d/99-opensearch.conf
+  ```
+
+The `falco` container runs privileged with the host PID namespace, because it loads an eBPF
+probe. Run this on a test machine, not on a production host.
+
+### D2. Configure and start
+
+```bash
+cd docker
+cp .env.example .env
+# edit .env: set OPENSEARCH_ADMIN_PASSWORD (8+ chars with upper, lower, digit and symbol)
+#            and JWT_SECRET_KEY (e.g. the output of: openssl rand -hex 32)
+docker compose up -d --build
+```
+
+The first build takes several minutes. Wait until every long-running service is up and
+the three one-shot jobs have exited with code 0:
+
+```bash
+docker compose ps -a
+# opensearch, kafka, backend, dashboard: "healthy"
+# opensearch-init, kafka-init, keygen:   "Exited (0)"
+```
+
+Open <http://localhost:3000> and log in as `demo-analyst` / `demo-analyst-password-change-me`
+(or `demo-admin` / `demo-admin-password-change-me`). the **Integrations** page should show
+the detection pipeline, Kafka and M4 as active once the first events have flowed (within a
+minute of starting).
+
+### D3. Run the attack demo (safe)
+
+```bash
+docker compose exec airdr-target /opt/airdr-test/attack_demo.sh
+```
+
+The script starts one process that behaves like ransomware **inside the target container
+only**. It touches the seven decoy files, then creates, overwrites with random data and
+renames files in its own scratch folder `/srv/.airdr-mock-scratch`. Expected output:
+
+```
+[demo] starting mock ransomware...
+[demo] mock ransomware running as pid 22
+[demo] CONTAINED: pid 22 was FROZEN by ARM after 38s (...)
+[demo] it stays frozen for the analyst: release it on the dashboard
+```
+
+What happens, step by step:
+
+1. The M3 watcher sees each decoy touch and posts it to ARM. ARM opens a **PB-04 Honey-File
+   Trigger** case for each one. That alone does not contain anything (by design, no single
+   signal acts alone).
+2. Falco reports the process's file syscalls, Falcosidekick publishes them to Kafka and Faust
+   groups them into a 30-second window for that process.
+3. When the window closes, Faust scores it with model v5, adds the honeyfile evidence and
+   the M4 lookup, and calls ARM.
+4. ARM runs **PB-FAST-CONTAIN**: it connects to `airdr-target` over SSH as `arm-executor` and
+   freezes the process with `SIGSTOP`, then checks that the process really is stopped.
+5. The dashboard shows the alert, the PB-04 cases and the containment action. On
+   **Response Actions** the analyst can undo the freeze (`SIGCONT`); to kill the process
+   instead, run `docker compose exec airdr-target kill -9 <pid>`.
+
+Containment usually happens 20–65 seconds after the demo starts: the first 30-second window
+has to close, and Falco needs a few seconds to learn about a freshly started target
+container. If you recreate `airdr-target`, wait about 45 seconds before running the demo.
+
+To check the results from the command line:
+
+```bash
+set -a; . ./.env; set +a
+curl -sk -u "admin:$OPENSEARCH_ADMIN_PASSWORD" \
+  "https://localhost:9200/ai-rdr-arm-action-state/_search?q=playbook_id:PB-FAST-CONTAIN&size=1&pretty"
+```
+
+### D4. Differences from the VM lab
+
+| In the VM lab | In Docker Compose |
+|---|---|
+| Falco watches the whole `airdr-target` VM | Falco watches the Docker host; a rule override (`docker/falco/zz_airdr_docker_scope.yaml`) limits the AI-RDR rules to the target image, and Faust keys processes by the container-local PID (`AIRDR_FALCO_PID_FIELD=proc.vpid`) so ARM can act on them inside the container |
+| Fast local watcher freezes in < 1 s | Not included. Containment comes from the ML path, so it takes one window (about 30–60 s) |
+| Host isolation uses the VM's firewall | The target container has `NET_ADMIN`, so the iptables rules apply to the container's own network, not to your machine |
+| Wazuh and Zeek feed OpenSearch | Not included; the pipeline does not depend on them |
+| Each component has its own least-privilege OpenSearch user | All components use the OpenSearch admin account |
+| Secrets come from Infisical | Secrets come from `docker/.env` (git-ignored) |
+| VM snapshots (PB-01) | No Proxmox, so the snapshot step cannot succeed |
+
+### D5. Stop and reset
+
+```bash
+docker compose stop                 # keep the data
+docker compose down -v              # remove containers and all data (indices, topics, keys)
+```
+
+---
+
 ## Troubleshooting
 
 | Symptom | Cause and fix |
@@ -319,3 +464,6 @@ docker run --rm \
 | A legitimate process got frozen | Release it with `airdr_quarantine_admin.yml -e quarantine_action=release`. Add its executable to the known-infrastructure macros in `deploy_falco_ransomware_rules_update.yml` |
 | `polars` crashes with SIGILL on airdr-detect | The CPU lacks AVX. The requirements pin `polars-lts-cpu` for this reason; keep that pin |
 | Optional M2 second opinion | Train or download an M2 artifact, run `ai-rdr-m2-api` from `m2/` (see `m2/README.md`), and set `M2_BASE_URL` in the backend's environment |
+| Docker: `opensearch` exits right after start | `vm.max_map_count` is too low (see D1), or the admin password in `.env` is too weak |
+| Docker: demo finishes `NOT contained` | Falco had not yet picked up a freshly (re)created target container. Wait 45 s and run the demo again; check `docker compose logs falco` for `airdr-target` events |
+| Docker: `falco` fails to start | The host kernel lacks BTF or is older than 5.8, or the host is not Linux |

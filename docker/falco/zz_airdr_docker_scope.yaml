@@ -1,0 +1,29 @@
+# Docker Compose lab only: Falco watches the whole Docker host, so limit
+# every AI-RDR rule to the protected container (image `airdr-target`).
+# Scoped by image, not container name: Compose recreates a container under
+# a temporary name first, and Falco keeps the name it saw at creation.
+# Loaded last (rules.d is read in alphabetical order).
+- rule: AIRDR Suspicious file delete after a write open in the same process
+  condition: and container.image.repository = "airdr-target"
+  override:
+    condition: append
+- rule: AIRDR Any file write-open outside known-infra (broad, no path scoping)
+  condition: and container.image.repository = "airdr-target"
+  override:
+    condition: append
+- rule: AIRDR Any file rename outside known-infra (broad, no path scoping)
+  condition: and container.image.repository = "airdr-target"
+  override:
+    condition: append
+- rule: AIRDR Any new process execution outside known-infra (broad, no path scoping)
+  condition: and container.image.repository = "airdr-target"
+  override:
+    condition: append
+- rule: AIRDR M2 dense syscall telemetry
+  condition: and container.image.repository = "airdr-target"
+  override:
+    condition: append
+- rule: AIRDR Honeyfile access
+  condition: and container.image.repository = "airdr-target"
+  override:
+    condition: append

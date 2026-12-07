@@ -1,0 +1,276 @@
+# AI-RDR — complete pipeline on one Docker host.
+#
+#   airdr-target (protected container)
+#     └─ Falco (eBPF, host) ─► Falcosidekick ─► Kafka `falco-events`
+#                                                  │
+#                                   Faust ML pipeline (model v5 + M4 threat intel)
+#                                                  │  POST /api/arm/trigger
+#                                                  ▼
+#                          backend (Risk Fusion, ARM, AICM) ─► OpenSearch
+#                                │  SSH (arm-executor): kill / isolate / quarantine
+#                                ▼
+#                          airdr-target            dashboard (http://localhost:3000)
+#
+# Usage (from this folder):  cp .env.example .env && docker compose up -d --build
+# Requires a Linux Docker host (Falco needs the host kernel). See docs/INSTALL.md, Part D.
+
+name: airdr
+
+x-opensearch-admin: &os-admin
+  AIRDR_OPENSEARCH_HOST: opensearch
+  AIRDR_OPENSEARCH_USER: admin
+  AIRDR_OPENSEARCH_PASSWORD: ${OPENSEARCH_ADMIN_PASSWORD:?set in .env}
+  AICM_OPENSEARCH_HOST: opensearch
+  AICM_OPENSEARCH_USER: admin
+  AICM_OPENSEARCH_PASSWORD: ${OPENSEARCH_ADMIN_PASSWORD}
+  RESPONSE_AUDIT_OPENSEARCH_HOST: opensearch
+  RESPONSE_AUDIT_OPENSEARCH_USER: admin
+  RESPONSE_AUDIT_OPENSEARCH_PASSWORD: ${OPENSEARCH_ADMIN_PASSWORD}
+  ML_DETECTIONS_READ_OPENSEARCH_HOST: opensearch
+  ML_DETECTIONS_READ_OPENSEARCH_USER: admin
+  ML_DETECTIONS_READ_OPENSEARCH_PASSWORD: ${OPENSEARCH_ADMIN_PASSWORD}
+  STORAGE_HEALTH_OPENSEARCH_HOST: opensearch
+  STORAGE_HEALTH_OPENSEARCH_USER: admin
+  STORAGE_HEALTH_OPENSEARCH_PASSWORD: ${OPENSEARCH_ADMIN_PASSWORD}
+  THREAT_INTEL_READ_OPENSEARCH_HOST: opensearch
+  THREAT_INTEL_READ_OPENSEARCH_USER: admin
+  THREAT_INTEL_READ_OPENSEARCH_PASSWORD: ${OPENSEARCH_ADMIN_PASSWORD}
+  IRDP_OPENSEARCH_HOST: opensearch
+  IRDP_OPENSEARCH_USER: admin
+  IRDP_OPENSEARCH_PASSWORD: ${OPENSEARCH_ADMIN_PASSWORD}
+  PATHPREDICT_OPENSEARCH_HOST: opensearch
+  PATHPREDICT_OPENSEARCH_USER: admin
+  PATHPREDICT_OPENSEARCH_PASSWORD: ${OPENSEARCH_ADMIN_PASSWORD}
+  PATHPREDICT_READ_OPENSEARCH_HOST: opensearch
+  PATHPREDICT_READ_OPENSEARCH_USER: admin
+  PATHPREDICT_READ_OPENSEARCH_PASSWORD: ${OPENSEARCH_ADMIN_PASSWORD}
+  THREAT_INTEL_OPENSEARCH_HOST: opensearch
+  THREAT_INTEL_OPENSEARCH_USER: admin
+  THREAT_INTEL_OPENSEARCH_PASSWORD: ${OPENSEARCH_ADMIN_PASSWORD}
+
+services:
+  # ---------------------------------------------------------------- storage
+  opensearch:
+    image: opensearchproject/opensearch:2.19.8
+    environment:
+      discovery.type: single-node
+      OPENSEARCH_INITIAL_ADMIN_PASSWORD: ${OPENSEARCH_ADMIN_PASSWORD}
+      OPENSEARCH_JAVA_OPTS: "-Xms1g -Xmx1g"
+      bootstrap.memory_lock: "true"
+    ulimits:
+      memlock: { soft: -1, hard: -1 }
+      nofile: { soft: 65536, hard: 65536 }
+    mem_limit: 2g
+    volumes:
+      - opensearch-data:/usr/share/opensearch/data
+    ports:
+      - "127.0.0.1:9200:9200"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sk -u admin:$$OPENSEARCH_INITIAL_ADMIN_PASSWORD https://localhost:9200/_cluster/health | grep -qE '\"status\":\"(green|yellow)\"'"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  opensearch-init:
+    image: airdr-backend:local
+    build: { context: ../platform, dockerfile: Dockerfile.backend }
+    entrypoint: ["python", "/init/init_indices.py"]
+    environment:
+      OPENSEARCH_ADMIN_PASSWORD: ${OPENSEARCH_ADMIN_PASSWORD}
+    volumes:
+      - ./opensearch/init_indices.py:/init/init_indices.py:ro
+      - ../ansible/playbooks/10_siem/setup_airdr_index_mappings.yml:/ansible/setup_airdr_index_mappings.yml:ro
+    depends_on:
+      opensearch: { condition: service_healthy }
+    restart: "no"
+
+  # ------------------------------------------------------------------ kafka
+  kafka:
+    image: apache/kafka:4.3.2
+    environment:
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      KAFKA_LOG_RETENTION_HOURS: "24"
+      # Faust stores each process window (up to 1000 events) as one changelog
+      # message; allow up to 10 MiB, matching Faust's producer_max_request_size.
+      KAFKA_MESSAGE_MAX_BYTES: "10485760"
+      KAFKA_REPLICA_FETCH_MAX_BYTES: "10485760"
+      KAFKA_HEAP_OPTS: "-Xms512m -Xmx512m"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+    restart: unless-stopped
+
+  kafka-init:
+    image: apache/kafka:4.3.2
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        T=/opt/kafka/bin/kafka-topics.sh
+        $$T --bootstrap-server kafka:9092 --create --if-not-exists --topic falco-events --partitions 6 --replication-factor 1
+        $$T --bootstrap-server kafka:9092 --create --if-not-exists --topic detections --partitions 3 --replication-factor 1
+        echo "Kafka topics ready"
+    depends_on:
+      kafka: { condition: service_healthy }
+    restart: "no"
+
+  # ------------------------------------------------------------ ML pipeline
+  m4-threat-intel:
+    image: airdr-m4:local
+    build: { context: ../platform, dockerfile: m4_threat_intel/Dockerfile }
+    environment:
+      ABUSECH_AUTH_KEY: ${ABUSE_CH_AUTH_KEY:-mock-mode}
+      M4_MOCK_PROVIDERS: ${M4_MOCK_PROVIDERS:-1}
+      M4_CACHE_PATH: /data/m4_cache.sqlite3
+      M4_HOST: 0.0.0.0
+      M4_PORT: "5004"
+    volumes:
+      - m4-cache:/data
+    restart: unless-stopped
+
+  faust-app:
+    image: airdr-ml-pipeline:local
+    build: { context: ../platform, dockerfile: ml_pipeline/Dockerfile }
+    command: ["python", "-m", "ml_pipeline.faust_app.app", "worker", "-l", "info"]
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+      ARM_TRIGGER_URL: http://backend:5000
+      M4_THREAT_INTEL_URL: http://m4-threat-intel:5004
+      AIRDR_FALCO_PID_FIELD: proc.vpid
+      AIRDR_ML_DISABLED: "0"
+    volumes:
+      - faust-data:/app/faust-data
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+      m4-threat-intel: { condition: service_started }
+      backend: { condition: service_healthy }
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  # ---------------------------------------------------- detection & response
+  keygen:
+    image: alpine:3
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        apk add --no-cache openssh-keygen >/dev/null
+        if [ ! -f /keys/id_ed25519 ]; then
+          ssh-keygen -q -t ed25519 -N '' -C arm-executor@airdr -f /keys/id_ed25519
+        fi
+        chown 1000:1000 /keys/id_ed25519 && chmod 0600 /keys/id_ed25519
+        echo "ARM executor key ready"
+    volumes:
+      - arm-keys:/keys
+    restart: "no"
+
+  backend:
+    image: airdr-backend:local
+    build: { context: ../platform, dockerfile: Dockerfile.backend }
+    environment:
+      <<: *os-admin
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?set in .env}
+      CORS_ALLOWED_ORIGINS: http://localhost:3000
+      M4_THREAT_INTEL_URL: http://m4-threat-intel:5004
+      AIRDR_KAFKA_HOST: kafka
+      AIRDR_KAFKA_PORT: "9092"
+      AIRDR_KAFKA_PROBE_PORT: "9092"
+      AIRDR_SSH_USER: arm-executor
+      AIRDR_SSH_KEY_PATH: /run/airdr-keys/id_ed25519
+    volumes:
+      - arm-keys:/run/airdr-keys:ro
+    ports:
+      - "5000:5000"
+    depends_on:
+      opensearch-init: { condition: service_completed_successfully }
+      keygen: { condition: service_completed_successfully }
+    restart: unless-stopped
+
+  dashboard:
+    image: airdr-dashboard:local
+    build:
+      context: ../platform
+      dockerfile: dashboard/Dockerfile
+      args:
+        VITE_API_BASE_URL: http://localhost:5000
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+  # ------------------------------------------------------ protected endpoint
+  airdr-target:
+    image: airdr-target:local
+    build: { context: .., dockerfile: docker/target/Dockerfile }
+    container_name: airdr-target
+    hostname: airdr-target
+    environment:
+      ARM_TRIGGER_URL: http://backend:5000/api/arm/trigger
+    cap_add:
+      - NET_ADMIN            # ARM isolate_host / block_ip (iptables)
+      - LINUX_IMMUTABLE      # ARM lock_directory (chattr +i)
+    volumes:
+      - arm-keys:/run/airdr-keys:ro
+    depends_on:
+      keygen: { condition: service_completed_successfully }
+    restart: unless-stopped
+
+  # ------------------------------------------------------------- telemetry
+  falcosidekick:
+    image: falcosecurity/falcosidekick:2.35.1
+    environment:
+      KAFKA_HOSTPORT: kafka:9092
+      KAFKA_TOPIC: falco-events
+      KAFKA_TOPICCREATION: "false"
+      KAFKA_REQUIREDACKS: ONE
+      KAFKA_COMPRESSION: LZ4
+      KAFKA_ASYNC: "false"
+      KAFKA_MINIMUMPRIORITY: notice
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+    restart: unless-stopped
+
+  falco:
+    image: falcosecurity/falco:0.45.2
+    privileged: true           # loads the modern eBPF probe into the host kernel
+    pid: host
+    environment:
+      FALCO_HOSTNAME: airdr-target   # events are attributed to the protected endpoint
+    # Only the AI-RDR rules (rules.d), not Falco's default ruleset.
+    command: ["falco", "-o", "engine.kind=modern_ebpf", "-r", "/etc/falco/rules.d"]
+    volumes:
+      - /var/run/docker.sock:/host/var/run/docker.sock:ro
+      - /proc:/host/proc:ro
+      - /etc:/host/etc:ro
+      - ./falco/airdr.yaml:/etc/falco/config.d/zz-airdr.yaml:ro
+      - ../ansible/files/airdr/falco/airdr_ransomware_pattern.yaml:/etc/falco/rules.d/airdr_ransomware_pattern.yaml:ro
+      - ../ansible/files/airdr/falco/airdr_m2_dense_telemetry.yaml:/etc/falco/rules.d/airdr_m2_dense_telemetry.yaml:ro
+      - ../ansible/files/airdr/falco/airdr_honeyfile_watch.yaml:/etc/falco/rules.d/airdr_honeyfile_watch.yaml:ro
+      - ./falco/zz_airdr_docker_scope.yaml:/etc/falco/rules.d/zz_airdr_docker_scope.yaml:ro
+    depends_on:
+      falcosidekick: { condition: service_started }
+      airdr-target: { condition: service_started }
+    restart: unless-stopped
+
+volumes:
+  opensearch-data:
+  kafka-data:
+  m4-cache:
+  faust-data:
+  arm-keys:

@@ -1,0 +1,15 @@
+# AI-RDR Falco settings for the Docker Compose lab (loaded from config.d).
+# Same output contract as the lab target: JSON with output_fields, sent to
+# Falcosidekick, which publishes to the Kafka topic `falco-events`.
+json_output: true
+json_include_output_property: true
+json_include_tags_property: true
+http_output:
+  enabled: true
+  url: http://falcosidekick:2801/
+# Containment runs inside the target container's PID namespace, so also
+# send the container-local PID (the ML pipeline keys on proc.vpid here).
+append_output:
+  - extra_fields:
+      - proc.vpid
+      - container.name
