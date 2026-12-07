@@ -2,7 +2,8 @@
 """
 AI-RDR detection-pipeline smoke test — SAFE, non-destructive simulation.
 
-Does NOT encrypt, delete, or damage anything. It exercises the exact filesystem
+Does NOT encrypt or damage anything, and only ever deletes synthetic files it
+created itself in its own scratch directory. It exercises the exact filesystem
 operations the Honey File Deception Layer (SRS REQ-1.1) is specified to watch via
 inotify (IN_ACCESS, IN_MODIFY, IN_CLOSE_WRITE, IN_MOVED_TO/FROM, optionally
 IN_DELETE), against real decoy files, so you can confirm the detection pipeline
@@ -20,6 +21,10 @@ Three independent modes:
                                  exercises the ML engine's entropy_score/
                                  file_mod_rate/rename_rate features. Never touches
                                  anything outside its own scratch directory.
+                                 With --encryption-style copy-delete it instead
+                                 writes an encrypted .locked copy of each synthetic
+                                 file and deletes the original (the common real
+                                 ransomware pattern).
   --measure-directory-order      PathPredict spec S7 validation: creates --file-count
                                  empty files with varied, non-sequential names (NOT
                                  document_0000.txt-style, so creation order and
@@ -111,11 +116,35 @@ def high_entropy_bytes(n: int) -> bytes:
     return secrets.token_bytes(n)
 
 
+def run_copy_delete_encryption_simulation(scratch: Path, file_count: int, files_per_second: float) -> None:
+    """The most common real ransomware pattern: write an encrypted copy of each
+    file next to it, then delete the original. Only ever touches the
+    synthetic files it creates in its own scratch directory."""
+    log("copy_delete_sim_start", scratch_dir=str(scratch), file_count=file_count)
+    delay = 1.0 / files_per_second if files_per_second > 0 else 0
+    created = []
+    for i in range(file_count):  # synthetic "victim" files, created up front
+        fpath = scratch / f"document_{i:04d}.txt"
+        fpath.write_bytes(f"benign placeholder content {i}\n".encode())
+        created.append(fpath)
+    log("copy_delete_files_created", count=len(created))
+    for fpath in created:
+        locked = fpath.with_suffix(fpath.suffix + ".locked")
+        locked.write_bytes(high_entropy_bytes(4096))
+        fpath.unlink()
+        log("file_encrypted_copy_delete", path=str(fpath), new_path=str(locked))
+        time.sleep(delay)
+    log("copy_delete_sim_done", scratch_dir=str(scratch))
+
+
 def run_mass_encryption_simulation(
-    target_dir: Path, file_count: int, files_per_second: float
+    target_dir: Path, file_count: int, files_per_second: float, style: str = "overwrite-rename"
 ) -> None:
     scratch = target_dir / ".airdr-mock-scratch"
     scratch.mkdir(exist_ok=True)
+    if style == "copy-delete":
+        run_copy_delete_encryption_simulation(scratch, file_count, files_per_second)
+        return
     log("mass_encryption_sim_start", scratch_dir=str(scratch), file_count=file_count)
 
     delay = 1.0 / files_per_second if files_per_second > 0 else 0
@@ -213,6 +242,9 @@ def main() -> None:
     parser.add_argument("--measure-directory-order", action="store_true", help="PathPredict spec S7: measure real directory-listing order vs alphabetical order")
     parser.add_argument("--file-count", type=int, default=50, help="Number of synthetic files for the mass-encryption simulation / directory-order measurement")
     parser.add_argument("--files-per-second", type=float, default=10.0, help="Rate for the mass-encryption simulation")
+    parser.add_argument("--encryption-style", choices=("overwrite-rename", "copy-delete"), default="overwrite-rename",
+                        help="overwrite-rename (default): create, overwrite with random data, rename to .locked, in three passes; "
+                             "copy-delete: per file, write an encrypted .locked copy and delete the original (scratch files only)")
     parser.add_argument("--cleanup", action="store_true", help="Remove the scratch directory and exit")
     args = parser.parse_args()
 
@@ -229,7 +261,7 @@ def main() -> None:
         run_honeyfile_tests(args.honeyfiles, args.include_delete_test)
 
     if args.simulate_mass_encryption:
-        run_mass_encryption_simulation(args.target_dir, args.file_count, args.files_per_second)
+        run_mass_encryption_simulation(args.target_dir, args.file_count, args.files_per_second, args.encryption_style)
 
     if args.measure_directory_order:
         run_directory_order_measurement(args.target_dir, args.file_count)

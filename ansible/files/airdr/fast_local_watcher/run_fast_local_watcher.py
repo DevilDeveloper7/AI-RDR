@@ -93,6 +93,9 @@ import falco_file_tail  # noqa: E402  (deployed alongside; see its docstring)
 # file_output, tailed directly. "journal": journalctl -f (slower under load).
 FALCO_EVENT_SOURCE = os.environ.get("FALCO_EVENT_SOURCE", "file")
 FALCO_EVENTS_FILE = os.environ.get("FALCO_EVENTS_FILE", falco_file_tail.DEFAULT_PATH)
+# Falco field holding the PID to contain. proc.pid on a VM; proc.vpid when
+# the watcher runs inside a container and Falco watches from the host.
+FALCO_PID_FIELD = os.environ.get("AIRDR_FALCO_PID_FIELD", "proc.pid")
 
 FALCO_UNIT = "falco-modern-bpf"
 
@@ -690,7 +693,7 @@ def handle_line(line: str) -> None:
         return
 
     fields = event.get("output_fields") or {}
-    pid = fields.get("proc.pid")
+    pid = fields.get(FALCO_PID_FIELD)
     if not isinstance(pid, int) or pid <= 0:
         return
 
