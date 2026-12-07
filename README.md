@@ -1,47 +1,79 @@
-# AI-RDR — AI-Based Ransomware Detection and Response System
+# AI-RDR — AI-Based Ransomware Detection and Response
 
-Capstone diploma project: a layered detection and response pipeline combining SIEM
-telemetry, AI/ML behavioral detection, honey-file deception, threat-intelligence
-enrichment, a risk-fusion decision engine, automated graded response, and incident
-case management.
+CSIT321 Capstone Project · University of Wollongong in Dubai · Team 6
 
-## Repository contents
+AI-RDR detects ransomware on Linux hosts from live kernel telemetry, decides how
+confident it is by fusing several independent signals, and contains the attacking
+process automatically — then shows every step to an analyst on a web dashboard.
 
-- **`docs/system-architecture.md`** — current-state architecture diagrams: infra
-  topology, the full detect → decide → respond pipeline, the proven end-to-end
-  detect/respond/reverse loop, credential architecture, and known gaps — stated
-  plainly, not just the design-on-paper version.
-- **`ansible/`** — the Ansible playbooks used to provision the test environment's 3
-  VMs from scratch: base OS hardening/bootstrap, Wazuh SIEM manager setup, the
-  detection host (ARM backend + IRDP + ML + Risk Fusion + AICM), the simulated
-  protected endpoint (honey-files + auditd), and the credential-provisioning
-  playbooks for each component's least-privilege identity.
-- **`m2/`** — Pavel's reproducible behavioural-ML package: Lifecycle dataset
-  normalization, leakage-safe windowing, parity-safe features, Logistic
-  Regression/Random Forest/XGBoost evaluation, TreeSHAP, an alert-only inference
-  API, tests, model documentation, and compact evaluation reports. Raw datasets,
-  virtual environments, and generated model binaries are intentionally excluded.
+```
+ protected host (airdr-target)                 detection & response
+ ┌───────────────────────────────┐            ┌──────────────────────────────────┐
+ │ Falco (eBPF syscalls)  ───────┼──► Kafka ──┼─► Faust ML pipeline (airdr-ml)   │
+ │ M3 honeyfile watcher  ────────┼────────────┼─► • v5 RF+XGBoost behaviour model│
+ │ Zeek (network)        ────────┼──► SIEM    │   • M4 threat-intel enrichment   │
+ │ fast local watcher            │  (OpenSearch)  • honeyfile corroboration     │
+ │   (freeze in < 1 s)           │            │            │                     │
+ └──────────────▲────────────────┘            │            ▼                     │
+                │   freeze / kill / isolate   │  Risk Fusion → ARM response      │
+                └─────────────────────────────┼── (airdr-detect, Flask)          │
+                                              │            │                     │
+                                              │  AICM cases + analyst dashboard  │
+                                              └──────────────────────────────────┘
+```
 
-## Layered architecture
+## Repository layout
 
-1. **SIEM / Intelligent Data Pipeline** — Wazuh + OpenSearch, IRDP (poll, normalize,
-   deduplicate, write)
-2. **Detection** — honey-file deception (auditd-based), AI/ML behavioral engine
-   (Random Forest + XGBoost ensemble), PathPredict (directory-order prediction)
-3. **Decision** — Risk Fusion (corroborates ML anomaly score + threat-intelligence
-   match into a single risk tier)
-4. **Response** — Automated Response Module (graded containment playbooks, approval
-   gating for disruptive actions, full undo support)
-5. **Case Management** — AI Incident Case Manager (correlation, lifecycle tracking,
-   ranked recommendations)
-6. **Dashboard** — React/Flask operational UI (scaffold only, not yet built out)
+| Path | What it is | Main contributors |
+|---|---|---|
+| [`platform/`](platform/) | The integrated, deployed system: Flask backend (ARM response engine, Risk Fusion, IRDP pipeline, PathPredict, AICM case manager), event-driven ML pipeline (Kafka + Faust), M4 threat-intel service, trained models, analyst dashboard (React + TypeScript) and ~1,150 automated tests | Vadim |
+| [`ansible/`](ansible/) | Infrastructure as code: builds the five-VM lab from bare Ubuntu hosts | Vadim |
+| [`m2/`](m2/) | Behavioural ML research package: dataset normalisation, leakage-safe windowing, feature engineering, model comparison, TreeSHAP | Pavel |
+| [`m3/`](m3/) | Adaptive deception: honeyfile placement and inotify monitoring | Habiba |
+| [`m4/`](m4/) | Threat-intelligence enrichment (abuse.ch, OTX) | Kiana |
+| [`m5/`](m5/) | Automated response actions and risk matrix | Rost |
+| [`m6/`](m6/) | Dashboard design and module-integration prototype | Alam |
+| [`docs/`](docs/) | Architecture and the installation guide | Team |
 
-See `docs/system-architecture.md` for exactly what's live and independently verified
-versus still in progress.
+The `m2/`–`m6/` folders hold each member's module as developed and evaluated on
+its own. `platform/` and `ansible/` are where they run together as one system:
 
-## Running the Ansible playbooks against your own environment
+- M2's model contract and feature design underpin the platform's ML scoring.
+- M3's honeyfile watcher is deployed on the protected host by Ansible, and its
+  alerts feed risk fusion.
+- M4 is vendored as a service (`platform/m4_threat_intel/`) that is consulted on
+  every detection.
+- The dashboard uses M6's visual design.
+- M5 is a standalone prototype of the response actions; the platform's ARM
+  engine implements its own graded playbooks along the same lines.
 
-The playbooks in `ansible/` reference your own infrastructure's variables (git
-remotes, secrets-manager address, inventory host IPs) — none of this project's own
-specific infrastructure values are committed here. Replace the placeholder values
-(marked clearly in each file) with your own before running.
+## Getting started
+
+- **Install and run the full lab:** [`docs/INSTALL.md`](docs/INSTALL.md)
+- **Architecture:** [`docs/system-architecture.md`](docs/system-architecture.md)
+- **Run the tests locally (no lab needed):**
+
+  ```bash
+  cd platform
+  python3.10 -m venv .venv
+  .venv/bin/pip install -r backend/requirements.txt -r ml_pipeline/requirements.txt \
+      -r ml_pipeline/faust_app/requirements.txt -r m4_threat_intel/requirements.txt pytest
+  .venv/bin/python -m pytest -q backend pipeline ml_pipeline m4_threat_intel
+  ```
+
+## Results in brief
+
+- **Model v5** (Random Forest + XGBoost ensemble on 30-second per-process
+  windows) is trained on real Linux ransomware (ELFEN), real Windows samples
+  (EN2025), simulated attack stages (recon, exfiltration, encryption) and
+  paired benign activity. It scored a real LockBit 5.0 Linux sample as
+  ransomware.
+- **Fast local containment:** in live tests the watcher on the protected host
+  froze a mass-encrypting process in about 0.8 s. Every freeze is held for an
+  analyst to release or kill.
+- **No single signal acts alone:** a honeyfile touch or a threat-intel match on
+  its own is reported but never isolates a host. Containment needs
+  corroboration from the ML model.
+
+Known limits are documented in
+[`docs/system-architecture.md`](docs/system-architecture.md#known-limitations).

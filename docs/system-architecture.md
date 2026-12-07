@@ -1,172 +1,120 @@
-# AI-RDR — System Architecture & Interaction Diagrams
+# AI-RDR — System Architecture
 
-Real, current-state diagrams of how the test environment's hosts actually talk to each
-other — grounded in what's been built and independently verified in this project, not
-just the design on paper. Where something isn't live yet, it's marked as such.
+This describes the system as deployed in the final lab (December 2026). Lab
+addresses use the example subnet `10.20.0.0/24`; substitute your own.
 
-## 1. Infrastructure topology
+## 1. Lab topology
 
-```
- AI-RDR TEST ENVIRONMENT (3 VMs, flat LAN, no VLAN isolation yet)
- --------------------------------------------------------------------------------------
-
-   +------------------+   auditd events,        +------------------+
-   |  airdr-target    |   rules 100100/100103    |   airdr-siem     |
-   |  192.168.70.64   |------------------------->|   192.168.70.62  |
-   |  Wazuh agent,    |                          |  Wazuh Manager + |
-   |  honeyfiles,     |<-------------------------|  Indexer         |
-   |  auditd          |   SSH (arm-executor,     +------------------+
-   +------------------+   scoped sudoers)                 |
-            ^                                              | active-response POST
-            |  real actions (isolate,                      | on honey-file rule match
-            |  quarantine, kill, backup)                   v
-            |                                     +------------------+
-            +-------------------------------------|   airdr-detect   |
-                                                   |   192.168.70.63  |
-                                                   |  Flask backend   |
-                                                   |  (ARM + IRDP +   |
-                                                   |   Risk Fusion +  |
-                                                   |   AICM)          |
-                                                   |  React dashboard |
-                                                   |  (scaffold only) |
-                                                   +------------------+
-
- Provisioning: Ansible playbooks, run via SemaphoreUI --> all 3 VMs above.
- Secrets: a dedicated secrets manager (Infisical) --> read by airdr-detect and by
-          the provisioning playbooks themselves. Never hardcoded into any playbook.
-```
-
-**Status**: all three `airdr-*` VMs are live and independently verified. No VLAN/
-firewall isolation between them yet (flat LAN) — deferred by design until live
-detonation testing is actually greenlit.
-
-## 2. The proven detect → respond → reverse loop (independently verified live)
-
-This is the core loop, including a real disruptive action executed and reversed —
-not just designed on paper.
-
-```
-mock_ransomware_       airdr-target        airdr-siem         airdr-detect        Analyst
-behavior.py                                (Wazuh)             (ARM backend)      (approval gate)
-     |                     |                    |                    |                  |
-     |--touch decoy file-->|                    |                    |                  |
-     |  (e.g. /srv/finance/|                    |                    |                  |
-     |  Q3_2026_Payroll_   |                    |                    |                  |
-     |  Master.xlsx)       |                    |                    |                  |
-     |                     |--auditd event----->|                    |                  |
-     |                     |  (audit key        |                    |                  |
-     |                     |  airdr_honeyfile_  |                    |                  |
-     |                     |  access)            |                    |                  |
-     |                     |                    |--rule 100100/103   |                  |
-     |                     |                    |  match (level 12,  |                  |
-     |                     |                    |  MITRE T1486)      |                  |
-     |                     |                    |--active-response-->|                  |
-     |                     |                    |  POST /api/arm/    |                  |
-     |                     |                    |  trigger           |                  |
-     |                     |                    |                    |--selects PB-04-->|
-     |                     |                    |                    |  (Honey-File     |
-     |                     |                    |                    |   Trigger)       |
-     |                     |                    |                    |--writes          |
-     |                     |                    |                    |  pending_approval |
-     |                     |                    |                    |  record, NOT     |
-     |                     |                    |                    |  executed        |
-     |                     |                    |                    |                  |
-     |     [ disruptive playbooks PB-01/03/04 always stop here for a human decision ]    |
-     |                     |                    |                    |                  |
-     |                     |                    |                    |<--POST approve---|
-     |                     |<---SSH (arm-executor, scoped sudoers)----|                  |
-     |                     |    iptables airdr_isolate chain          |                  |
-     |                     |--isolate_host: success------------------>|                  |
-     |                     |  (mgmt channel on :22 preserved)         |                  |
-     |                     |                    |                    |--opens real AICM-|
-     |                     |                    |                    |  case record     |
-     |                     |                    |                    |<--POST undo------|
-     |                     |<---SSH: remove airdr_isolate chain-------|                  |
-     |                     |--reversed, INPUT back to normal UFW----->|                  |
-```
-
-**Verified live**: real alert (`rule_id 100100`) → real `pending_approval` → approved →
-real `iptables` isolation chain created on `airdr-target` (confirmed via live packet
-counters, not just the API's success response) → SSH access preserved through the
-isolation (the quarantine-bridge design) → released → chain confirmed fully removed.
-
-**PB-02 (Suspicious Behaviour)** is the one playbook that auto-executes without the
-approval gate — both its actions (backup, throttle) are reversible/low-blast-radius.
-Also proven live multiple times through real, non-synthetic Wazuh telemetry.
-
-## 3. Full detection → decision → response pipeline (current state)
-
-```
-[LIVE] SIEM (Wazuh)         -> [LIVE] IRDP            -> [LIVE] AI/ML Engine
-  airdr-siem, real alerts      poll+normalize+dedup       real v3 ensemble (RF+XGB),
-                                real OpenSearch writes     real ai-rdr-ml-detections-*
-
-[LIVE] AI/ML Engine         -> [LIVE] Risk Fusion       -> [LIVE] ARM
-  anomaly_score per entity     ML + threat-intel           graded playbooks PB-01..04,
-                                corroboration table         real approve/execute/undo
-
-[LIVE] Threat Intelligence  -> [LIVE] Risk Fusion
-  VirusTotal public API v3     (capped at "medium" until
-  + caching layer               a real match occurs -
-                                 zero real alerts recently,
-                                 so untested against a real
-                                 positive hit yet)
-
-[LIVE] ARM (PB-01/03/04)    -> [LIVE] AICM
-  real playbook execution      real correlated case records,
-                                lifecycle tracking, ranked
-                                recommendations (templated,
-                                no LLM call)
-
-[WIP]  PathPredict           -> ARM / dashboard (display-only)
-  directory-order prediction   code live-wired into IRDP;
-  (within-directory ranking,   empirical validation against
-  live per-incident accuracy   the real Linux filesystem
-  tracking)                    still pending - deliberately
-                                never wired into any
-                                automated action until that
-                                validation passes
-
-[TODO] Operational Dashboard -> (everything above)
-  React scaffold only, no
-  real case/alert UI yet
-```
-
-`[LIVE]` = live and independently verified against real, non-synthetic data.
-`[WIP]` = code written, unit-tested, and live-wired; one empirical validation step
-still open before it can feed any automated action. `[TODO]` = not started.
-
-## 4. Credential/access architecture (least-privilege, per-purpose)
-
-A deliberate pattern this project settled on rather than reusing one broad credential
-everywhere: every automated component that touches live infrastructure gets its own
-narrowly-scoped identity, stored in a secrets manager, never the shared bootstrap key.
-
-| Credential | Scope | Used by |
+| Host | Example IP | Runs |
 |---|---|---|
-| Shared bootstrap key | Passwordless sudo, all 3 VMs | Ansible provisioning only, never a running service |
-| `arm-executor` | Sudoers scoped to exactly ARM's action commands (`iptables`, `kill -9`, `mv`/`chmod`, `chattr`, `cp`, `ls`) on `airdr-target` | ARM + PathPredict's `SSHHostController`, live |
-| `irdp-writer` | Read `wazuh-alerts-*`, write `ai-rdr-*` only, no cluster-admin | IRDP's OpenSearch access, live |
-| `threat-intel-cache-agent` | Read/write/create-index on exactly one cache index, nothing else | Threat-intel caching layer, live |
-| OpenSearch `admin` | Full cluster access | Manual verification only, never a running service |
+| `airdr-siem` | 10.20.0.62 | OpenSearch (single node): detections, response audit, AICM cases, threat-intel cache, Zeek network logs |
+| `airdr-detect` | 10.20.0.63 | `airdr-flask` backend (ARM, Risk Fusion, IRDP, PathPredict, AICM, REST API) and `airdr-dashboard` (React, port 3000) |
+| `airdr-target` | 10.20.0.64 | The protected endpoint: Falco (eBPF), M3 honeyfile watcher, fast local watcher, Zeek, ARM executor (quarantine operator) |
+| `airdr-ml` | 10.20.0.66 | `ml_pipeline` Docker stack: Faust stream processor, model v5, M4 threat-intel service (port 5004), Redis |
+| `airdr-kafka` | 10.20.0.67 | Kafka broker (port 9092, reachable only from `airdr-target` and `airdr-ml`) |
 
-Every credential above was independently verified live: each new role's scope was
-tested against a real out-of-scope index/host and confirmed denied, not just assumed
-correct from the role definition.
+All hosts are Ubuntu Server VMs on Proxmox VE. They are built by the
+playbooks in [`ansible/`](../ansible/); see [INSTALL.md](INSTALL.md).
 
-## Known gaps, stated plainly
+## 2. Detection → decision → response
 
-- No VLAN/network isolation between the 3 `airdr-*` VMs yet.
-- PathPredict's core assumption (alphabetical file-touch order, empirically validated
-  on Windows sandbox data) has **not yet been re-checked against real Linux/ext4
-  behavior** on `airdr-target` — Linux's default htree directory indexing doesn't
-  guarantee the same ordering NTFS's enumeration API does. Runs display-only (feeds no
-  automated action) until that validation happens.
-- Risk Fusion's threat-intel path is live end-to-end but has never processed a real
-  positive match yet — real monitored activity has been quiet, so every real trigger
-  observed so far has been capped at `medium` (the expected result with no threat-intel
-  corroboration, not a bug).
-- The Operational Dashboard (React) is a bare scaffold — no real alert feed, case view,
-  or analyst controls built yet.
-- AICM's case-management logic is real and tested but not yet wired into the live ARM
-  deployment (code-complete, deployment pending).
+```
+airdr-target                       airdr-kafka        airdr-ml                         airdr-detect
+────────────                       ───────────        ────────                         ────────────
+Falco syscall events ──JSON──────► falco topic ─────► Faust: group by (host, PID),
+  (open/write/rename/unlink,                          30 s windows
+   ransomware + honeyfile rules)                        │
+                                                        ├─ features → v5 RF+XGBoost ──┐
+M3 honeyfile watcher ─────────────────────────────────► ├─ honeyfile evidence         ├─► POST /arm/trigger
+                                                        ├─ host-burst corroboration   │     │
+                                                        └─ M4 threat-intel (hash/IP)──┘     ▼
+                                                                                      Risk Fusion → tier
+Fast local watcher (on host):                                                           │
+  rename/write-delete/ransom-note burst                                                 ▼
+  → freeze process (cgroup) in < 1 s ─── report ─────────────────────────────────────► ARM playbook
+                                                                                        │ PB-01..04,
+◄───────────── SSH: freeze / kill / quarantine / isolate (with undo) ───────────────────┘ PB-FAST-*
+                                                                                        │
+                                                                     OpenSearch ◄───────┤ audit + AICM case
+                                                                                        ▼
+                                                                                  Analyst dashboard
+```
+
+### Signals
+
+| Signal | Source | Strength |
+|---|---|---|
+| ML behaviour score | Model v5: Random Forest + XGBoost ensemble over 10 file-activity features (modification and rename rates, write/read ratio, entropy, new-extension rate, distinct paths, …) per 30 s process window | Primary detector |
+| Honeyfile access | M3 decoy files, watched by Falco rules and the M3 inotify watcher | Deterministic, but on its own only opens a case |
+| Threat intelligence | M4: abuse.ch MalwareBazaar, ThreatFox and URLhaus (plus OTX), cached locally | Context; raises the tier when it corroborates |
+| Host burst | Several processes on one host crossing the threshold together | Corroboration |
+| Network | Zeek connection logs in OpenSearch | Context |
+
+### Risk Fusion and response playbooks
+
+Risk Fusion combines the signals into one tier, and the ARM (Automated
+Response Module) runs the matching playbook:
+
+| Playbook | Trigger | Actions |
+|---|---|---|
+| PB-01 Ransomware Containment | Critical: ML plus corroboration | Isolate the host, terminate the process, lock the targeted directory, snapshot the VM, block the IP/hash, open a critical case |
+| PB-02 Suspicious Behaviour | Medium: ML anomaly alone | Snapshot the VM, throttle the process, open a prioritised case |
+| PB-03 Known-Bad Indicator | High: threat-intel match | Block the IP/hash, quarantine the file, isolate the host, open a high case |
+| PB-04 Honey-File Trigger | Any honeyfile access | Open a high-priority case; isolate only when a PID-bearing signal corroborates |
+| PB-FAST-FREEZE / PB-FAST-CONTAIN | Fast local watcher trip | The process is already frozen on the host; ARM adopts the case and the analyst releases or kills it |
+
+Design rules:
+
+- **No single signal isolates a host.** A honeyfile hit or a threat-intel
+  match alone opens a case; containment needs ML corroboration.
+- **Disruptive actions are reversible.** Every action is written to the
+  response audit index with its undo step, and the dashboard can roll it back.
+- **The fast path never touches system binaries.** The local watcher skips
+  processes whose executable lives in system directories, and known
+  infrastructure (auditd and Zeek log rotation) is excluded in the Falco rules.
+- **Degraded mode.** If the ML service is unavailable (`AIRDR_ML_DISABLED`),
+  the backend keeps running on the remaining signals and says so on the
+  dashboard.
+
+## 3. Case management and dashboard
+
+- **AICM** correlates alerts into cases per host and campaign, tracks their
+  lifecycle and ranks recommended actions.
+- The **dashboard** offers: live alert feed (server-sent events), alert detail
+  with SHAP explanation, response actions with approve and undo, cases, hosts
+  (liveness and isolation state), threat-intel matches, honeyfile management,
+  integrations and pipeline health, and storage health. It has two roles,
+  analyst and administrator (JWT authentication).
+
+## 4. Credentials
+
+Each component has its own least-privilege OpenSearch identity (writer,
+reader, audit, threat intel, PathPredict, …) and the ARM executor has a
+dedicated SSH key restricted to the containment commands. Secrets are kept in
+a secrets manager and injected at deploy time; none are committed to this
+repository. The Ansible playbooks generate them on first run.
+
+## 5. Model training data (v5)
+
+| Dataset | Content |
+|---|---|
+| ELFEN | Real Linux ransomware (32 samples, 16 families) and a paired benign counterpart |
+| EN2025 | 733 Windows samples from CAPE sandbox reports; mostly encryptors, with a small share of RATs and stealers that the dataset files under its ransomware set |
+| Ransomware Lifecycle | 578 simulated runs covering recon, exfiltration and encryption stages |
+| LID-DS 2019 / 2021, Linux APT 2024 | Benign system-call traces as training negatives; exploit and APT recordings as non-ransomware attacks |
+| Fleet telemetry | Benign process and file activity collected from real servers |
+| Lab feedback | Analyst-labelled live detections and controlled detonations in the lab |
+
+The model is binary (ransomware vs benign). Its features are file and
+process activity only, so in practice it is an encryption-behaviour detector.
+
+## Known limitations
+
+- The model cannot recognise quiet malware (RATs, stealers) that does not
+  churn files. That is outside the project's scope.
+- On very short windows (a few events) the ML score is weak. This is why the
+  fast local watcher exists and why honeyfiles corroborate.
+- `airdr-detect` monitors the other hosts; if `airdr-detect` itself goes down,
+  the dashboard goes down with it.
+- OpenSearch is a single node, so it reports yellow health (replica shards
+  cannot be assigned). This is expected in the lab.
