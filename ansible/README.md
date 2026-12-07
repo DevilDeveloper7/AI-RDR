@@ -135,19 +135,18 @@ safe. Every playbook is idempotent or checks whether its work is already done.
 | 20 | `40_target/mirror_falcosidekick_image.yml` | control node, target | pull Falcosidekick 2.35.1 on the control node and `docker load` it on the target (no registry egress needed) |
 | 21 | `40_target/setup_airdr_falco_json_and_falcosidekick.yml` | target | Falcosidekick on 127.0.0.1:2801 -> Kafka `falco-events` |
 | 22 | `40_target/setup_airdr_falco_honeyfile_watch.yml` | target | Falco honeyfile rule (open, rename, unlink on decoys, with process attribution) |
-| 23 | `40_target/deploy_airdr_m2_dense_telemetry_rule.yml` | target | dense syscall telemetry rule for the behavioural model features |
-| 24 | `40_target/setup_airdr_arm_executor.yml` | target, detect | `arm-executor` account with a narrow sudoers allow-list; key pushed to Infisical and installed for ARM |
-| 25 | `40_target/setup_airdr_m3_honeyfile_watcher.yml` | target | team M3 inotify honeyfile watcher -> ARM, correlated with Falco for the PID |
-| 26 | `40_target/setup_airdr_falco_fast_output_path.yml` | target | Falco hot path = `file_output` only + async `airdr-falco-forwarder` -> Sidekick |
-| 27 | `40_target/setup_airdr_fast_local_watcher.yml` | target | local burst/ransom-note/mass-rename detector with layered containment (signal, cgroup, BPF, fanotify), observe-only by default |
-| 28 | `40_target/setup_airdr_zeek_network_opensearch.yml` | siem, target | Zeek shipper OpenSearch credential |
-| 29 | `40_target/setup_airdr_zeek_network_monitoring.yml` | target | Zeek + shipper to `ai-rdr-network-*` |
-| 30 | `50_ml/setup_airdr_ml_pipeline_credentials.yml` | ml | write `ml_pipeline/.env` from Infisical (IRDP writer, abuse.ch, optional enrichments, ARM URL) |
-| 31 | `50_ml/deploy_ml_pipeline.yml` | ml, kafka | checkout, `docker compose build/up`, aggregator health check, compacted Faust changelog topic |
-| 32 | `50_ml/setup_airdr_ml_pipeline_firewall.yml` | ml | UFW: M4 :5004 from airdr-detect only |
-| 33 | `50_ml/wire_m4_threat_intel_into_airdr_flask.yml` | detect | `M4_THREAT_INTEL_URL` for ARM (refuses unless M4 /health = 200) |
-| 34 | `40_target/configure_airdr_target_firewall.yml` | proxmox (optional) | hypervisor default-deny firewall for the target: in 22 (controller, detect); out 9200, 9092, 5000; no DNS |
-| 35 | `50_ml/configure_airdr_ml_firewall.yml` | proxmox (optional) | hypervisor default-deny firewall for airdr-ml (Kafka, ARM, git, Infisical/DNS; in 22, 5004) |
+| 23 | `40_target/setup_airdr_arm_executor.yml` | target, detect | `arm-executor` account with a narrow sudoers allow-list; key pushed to Infisical and installed for ARM |
+| 24 | `40_target/setup_airdr_m3_honeyfile_watcher.yml` | target | team M3 inotify honeyfile watcher -> ARM, correlated with Falco for the PID |
+| 25 | `40_target/setup_airdr_falco_fast_output_path.yml` | target | Falco hot path = `file_output` only + async `airdr-falco-forwarder` -> Sidekick |
+| 26 | `40_target/setup_airdr_fast_local_watcher.yml` | target | local burst/ransom-note/mass-rename detector with layered containment (signal, cgroup, BPF, fanotify), observe-only by default |
+| 27 | `40_target/setup_airdr_zeek_network_opensearch.yml` | siem, target | Zeek shipper OpenSearch credential |
+| 28 | `40_target/setup_airdr_zeek_network_monitoring.yml` | target | Zeek + shipper to `ai-rdr-network-*` |
+| 29 | `50_ml/setup_airdr_ml_pipeline_credentials.yml` | ml | write `ml_pipeline/.env` from Infisical (IRDP writer, abuse.ch, optional enrichments, ARM URL) |
+| 30 | `50_ml/deploy_ml_pipeline.yml` | ml, kafka | checkout, `docker compose build/up`, aggregator health check, compacted Faust changelog topic |
+| 31 | `50_ml/setup_airdr_ml_pipeline_firewall.yml` | ml | UFW: M4 :5004 from airdr-detect only |
+| 32 | `50_ml/wire_m4_threat_intel_into_airdr_flask.yml` | detect | `M4_THREAT_INTEL_URL` for ARM (refuses unless M4 /health = 200) |
+| 33 | `40_target/configure_airdr_target_firewall.yml` | proxmox (optional) | hypervisor default-deny firewall for the target: in 22 (controller, detect); out 9200, 9092, 5000; no DNS |
+| 34 | `50_ml/configure_airdr_ml_firewall.yml` | proxmox (optional) | hypervisor default-deny firewall for airdr-ml (Kafka, ARM, git, Infisical/DNS; in 22, 5004) |
 
 The two hypervisor firewalls run last. They block registry and package egress, so
 everything has to be installed and verified before they are applied. Both are skipped

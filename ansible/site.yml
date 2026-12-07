@@ -43,7 +43,6 @@
 - import_playbook: playbooks/40_target/mirror_falcosidekick_image.yml
 - import_playbook: playbooks/40_target/setup_airdr_falco_json_and_falcosidekick.yml
 - import_playbook: playbooks/40_target/setup_airdr_falco_honeyfile_watch.yml
-- import_playbook: playbooks/40_target/deploy_airdr_m2_dense_telemetry_rule.yml
 - import_playbook: playbooks/40_target/setup_airdr_arm_executor.yml
 - import_playbook: playbooks/40_target/setup_airdr_m3_honeyfile_watcher.yml
 - import_playbook: playbooks/40_target/setup_airdr_falco_fast_output_path.yml
