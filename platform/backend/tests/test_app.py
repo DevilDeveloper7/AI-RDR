@@ -1962,3 +1962,32 @@ def test_system_health_lists_live_components_and_retired_ones(tmp_path):
     assert {c["id"] for c in body["components"]} == {"detection_pipeline", "kafka", "m4_threat_intel", "fast_local_watcher"}
     assert any("Wazuh" in r["name"] for r in body["retired"])
     assert "opensearch" in body  # old keys kept
+
+
+def test_decisions_record_the_signed_in_user(client, tmp_path):
+    """Approve, deny and undo record who decided: the JWT `sub` of the
+    caller ("test-user" from _bearer_header), on the action record and in
+    the audit trail."""
+    approved = client.post(
+        "/api/arm/trigger",
+        json={"host": "airdr-target", "entity": "app-who-1", "risk_tier": "critical"},
+    ).get_json()["action_id"]
+    denied = client.post(
+        "/api/arm/trigger",
+        json={"host": "airdr-target", "entity": "app-who-2", "risk_tier": "high", "indicator": "1.2.3.4"},
+    ).get_json()["action_id"]
+
+    client.post(f"/api/actions/{approved}/approve")
+    client.post(f"/api/actions/{approved}/undo")
+    client.post(f"/api/actions/{denied}/deny", json={"denial_reason": "false_positive"})
+
+    records = {a["action_id"]: a for a in client.get("/api/actions").get_json()["actions"]}
+    assert records[approved]["approved_by"] == "test-user"
+    assert records[approved]["undone_by"] == "test-user"
+    assert records[denied]["denied_by"] == "test-user"
+
+    events = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_text().splitlines()]
+    actors = {(e["event"], e["action_id"]): e.get("actor") for e in events if "action_id" in e}
+    assert actors[("action_approved", approved)] == "test-user"
+    assert actors[("action_undone", approved)] == "test-user"
+    assert actors[("action_denied", denied)] == "test-user"

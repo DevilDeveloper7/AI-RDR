@@ -551,7 +551,9 @@ On the Response Actions page of an alert in state *pending approval*:
   the button is **Release process now** (`SIGCONT`). A process that was confirmed and killed
   has nothing left to undo.
 
-Every decision and its result is written to the response audit trail.
+Every decision is recorded with the username of the analyst who made it: on the alert
+(*Analyst decision ... by demo-analyst*, *Undone by*) and in the response audit trail
+(`executed_by`). Actions ARM takes on its own are recorded as `system`.
 
 ### E6. Context pages
 

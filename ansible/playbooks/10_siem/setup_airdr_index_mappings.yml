@@ -122,6 +122,9 @@
           created_at: { type: date }
           executed_at: { type: date }
           undone_at: { type: date }
+          approved_by: { type: keyword } # signed-in user (JWT sub), or "system"
+          denied_by: { type: keyword }
+          undone_by: { type: keyword }
           trigger_timestamp: { type: date }
           allow_listed: { type: boolean }
           results: { type: object }

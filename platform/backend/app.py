@@ -945,7 +945,7 @@ def create_app(
     @app.post("/api/actions/<action_id>/approve")
     @require_auth()
     def approve(action_id: str) -> Any:
-        result = arm.approve(action_id)
+        result = arm.approve(action_id, actor=g.current_user["username"])
         return jsonify(result), 404 if result.get("status") == "not_found" else 200
 
     @app.post("/api/actions/<action_id>/deny")
@@ -957,13 +957,13 @@ def create_app(
         # as a small choice (false_positive/wrong_playbook/other) next to
         # the Deny button - see backend/arm.py's DENIAL_REASON_* constants.
         body: Dict[str, Any] = request.get_json(silent=True) or {}
-        result = arm.deny(action_id, denial_reason=body.get("denial_reason"))
+        result = arm.deny(action_id, denial_reason=body.get("denial_reason"), actor=g.current_user["username"])
         return jsonify(result), 404 if result.get("status") == "not_found" else 200
 
     @app.post("/api/actions/<action_id>/undo")
     @require_auth()
     def undo(action_id: str) -> Any:
-        result = arm.undo(action_id)
+        result = arm.undo(action_id, actor=g.current_user["username"])
         return jsonify(result), 404 if result.get("status") == "not_found" else 200
 
     @app.get("/api/actions")

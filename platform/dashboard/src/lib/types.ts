@@ -141,6 +141,11 @@ export interface ActionRecord {
   denial_reason?: string;
   denied_at?: string;
   executed_at?: string;
+  // Who made the decision: the signed-in username, or "system" for ARM itself.
+  approved_by?: string;
+  denied_by?: string;
+  undone_by?: string;
+  undone_at?: string;
   // Task "fast-path freeze" (2026-12-02) - present ONLY on PB-FAST-FREEZE
   // records (backend/arm.py's ARM.handle_fast_freeze_signal()/
   // _confirm_fast_freeze()/sweep_expired_fast_freezes()). `status` itself

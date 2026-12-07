@@ -207,6 +207,16 @@ export function ResponsePage() {
                   <dd>
                     {action.human_decision}
                     {action.denial_reason ? ` · ${action.denial_reason}` : ''}
+                    {(action.approved_by ?? action.denied_by) ? ` · by ${action.approved_by ?? action.denied_by}` : ''}
+                  </dd>
+                </>
+              )}
+              {action.undone_by && (
+                <>
+                  <dt>Undone by</dt>
+                  <dd>
+                    {action.undone_by}
+                    {action.undone_at ? ` · ${new Date(action.undone_at).toLocaleString()}` : ''}
                   </dd>
                 </>
               )}

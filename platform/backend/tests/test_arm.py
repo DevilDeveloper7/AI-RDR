@@ -1723,3 +1723,18 @@ def test_containment_records_themselves_have_no_linked_containment(arm, controll
     _local_case(arm, monkeypatch, entity="airdr-target:4011", pid=4011)
     case = next(r for r in arm.store.all() if r["playbook_id"] == "PB-FAST-FREEZE")
     assert related_containment(case, arm.store.all()) == []
+
+
+def test_decision_without_an_actor_is_recorded_as_system(arm, controller):
+    """Direct calls (ARM acting on its own, e.g. the fast-freeze sweep's
+    undo) carry no user, so the record says "system", never blank."""
+    action_id = arm.handle_trigger(
+        {"host": "airdr-target", "entity": "e-who", "risk_tier": "critical", "process_id": 103}
+    )["action_id"]
+
+    arm.approve(action_id)
+    arm.undo(action_id)
+
+    record = arm.store.get(action_id)
+    assert record["approved_by"] == "system"
+    assert record["undone_by"] == "system"

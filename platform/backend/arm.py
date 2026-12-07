@@ -933,6 +933,9 @@ class ResponseAuditWriter:
 # (see setup_airdr_index_mappings.yml's own "judgment call" comments for
 # action_id/action_type/target_entity/executed_by/rollback_status - none of
 # these 5 are typed OR given a value vocabulary in the SDD either).
+#: `executed_by`/`*_by` value for anything ARM does without an analyst.
+ACTOR_SYSTEM = "system"
+
 _EVENT_ACTION_STATUS = {
     "trigger_logged_only": "logged_only",
     "trigger_deduped": "deduped",
@@ -971,12 +974,10 @@ def _event_to_response_audit_doc(event: Dict[str, Any]) -> Dict[str, Any]:
     schema (setup_airdr_index_mappings.yml: action_id/action_type/
     action_status/target_entity/executed_by/rollback_status/playbook_id).
 
-    `executed_by` is a disclosed stand-in, always `"system"` - no analyst/
-    operator identity concept exists anywhere in ARM today (the real
-    `/api/actions/<id>/approve`/`/deny` HTTP calls carry no user_id, unlike
-    AICM's own already-disclosed `context.get("user_id")` stand-in
-    elsewhere in this codebase); this is the honest value until a real
-    identity mechanism exists, not a fabricated name.
+    `executed_by` is the event's `actor`: the signed-in user for an
+    analyst's approve/deny/undo (the JWT `sub` the HTTP route passes in),
+    `"system"` for everything ARM does on its own (triggers, automatic
+    playbooks, fast-freeze sweeps) and for events that carry no actor.
 
     `target_entity` falls back through `entity` -> `host` -> the nested
     `trigger` payload's own `entity`/`host` (the `trigger_logged_only`/
@@ -991,7 +992,7 @@ def _event_to_response_audit_doc(event: Dict[str, Any]) -> Dict[str, Any]:
         "action_status": _EVENT_ACTION_STATUS.get(event_type, event_type),
         "playbook_id": event.get("playbook_id"),
         "target_entity": target_entity,
-        "executed_by": "system",
+        "executed_by": event.get("actor") or ACTOR_SYSTEM,
         "rollback_status": _rollback_status_from_undo_results(event.get("undo_results")),
     }
 
@@ -2040,7 +2041,10 @@ class ARM:
             return
         aicm.update_case(case_id, results)
 
-    def approve(self, action_id: str) -> Dict[str, Any]:
+    def approve(self, action_id: str, actor: Optional[str] = None) -> Dict[str, Any]:
+        """`actor` is the signed-in user who made the decision (the JWT
+        `sub`, passed by the HTTP route); None means ARM itself, recorded as
+        "system". Same for `deny()` and `undo()`."""
         record = self.store.get(action_id)
         if record is None:
             return {"status": "not_found", "action_id": action_id}
@@ -2060,6 +2064,7 @@ class ARM:
         # for why this exact distinction is what makes the eventual
         # training export trustworthy instead of guessed.
         record["human_decision"] = "approved"
+        record["approved_by"] = actor or ACTOR_SYSTEM
         self._execute(record)
         self.audit.write(
             {
@@ -2068,13 +2073,14 @@ class ARM:
                 "playbook_id": record["playbook_id"],
                 "entity": record["entity"],
                 "host": record["host"],
+                "actor": record["approved_by"],
             }
         )
         if self.event_bus is not None:
             self.event_bus.publish({"type": "action_updated", "action_id": action_id})
         return {"status": "executed", "action_id": action_id, "results": record["results"]}
 
-    def deny(self, action_id: str, denial_reason: Optional[str] = None) -> Dict[str, Any]:
+    def deny(self, action_id: str, denial_reason: Optional[str] = None, actor: Optional[str] = None) -> Dict[str, Any]:
         """`denial_reason` is free-form (an analyst's own note is still
         useful audit trail even when it isn't one of the 3 named
         constants) - defaults to `DENIAL_REASON_OTHER` when omitted, never
@@ -2094,6 +2100,7 @@ class ARM:
         record["denied_at"] = actions.now_iso()
         record["human_decision"] = "denied"
         record["denial_reason"] = denial_reason or DENIAL_REASON_OTHER
+        record["denied_by"] = actor or ACTOR_SYSTEM
         self.store.put(record)
         self.audit.write(
             {
@@ -2103,13 +2110,14 @@ class ARM:
                 "entity": record["entity"],
                 "host": record["host"],
                 "denial_reason": record["denial_reason"],
+                "actor": record["denied_by"],
             }
         )
         if self.event_bus is not None:
             self.event_bus.publish({"type": "action_updated", "action_id": action_id})
         return {"status": "denied", "action_id": action_id, "denial_reason": record["denial_reason"]}
 
-    def undo(self, action_id: str) -> Dict[str, Any]:
+    def undo(self, action_id: str, actor: Optional[str] = None) -> Dict[str, Any]:
         record = self.store.get(action_id)
         if record is None:
             return {"status": "not_found", "action_id": action_id}
@@ -2154,6 +2162,7 @@ class ARM:
         record["status"] = "undone"
         record["undone_at"] = actions.now_iso()
         record["undo_results"] = undo_results
+        record["undone_by"] = actor or ACTOR_SYSTEM
         self.store.put(record)
         self.audit.write(
             {
@@ -2163,6 +2172,7 @@ class ARM:
                 "playbook_id": record["playbook_id"],
                 "entity": record["entity"],
                 "host": record["host"],
+                "actor": record["undone_by"],
             }
         )
         if self.event_bus is not None:

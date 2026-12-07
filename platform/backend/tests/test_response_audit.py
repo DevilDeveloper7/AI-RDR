@@ -213,3 +213,16 @@ def test_audit_log_with_writer_also_calls_the_real_writer(tmp_path):
     assert doc["action_type"] == "action_approved"
     assert doc["action_status"] == "approved"
     assert doc["action_id"] == "a1"
+
+
+def test_executed_by_is_the_deciding_user():
+    doc = _event_to_response_audit_doc(
+        {"event": "action_approved", "action_id": "a1", "playbook_id": "PB-04", "entity": "e", "actor": "alice"}
+    )
+    assert doc["executed_by"] == "alice"
+    assert doc["action_status"] == "approved"
+
+
+def test_executed_by_falls_back_to_system_without_an_actor():
+    doc = _event_to_response_audit_doc({"event": "action_undone", "action_id": "a2", "entity": "e"})
+    assert doc["executed_by"] == "system"
